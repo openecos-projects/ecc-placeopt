@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native Multi-Tier & Hold3 v2 RepairHold engine:
+//   - Same-width strong-drive multi-tier hold buffer selection (prevents weak
+//     0.5x hold buffers from beating strong 1.4x buffers at identical footprint)
+//   - Dedicated narrow strong-drive buffer selector (`selectNarrowStrongHoldBuffer`)
+//   - 3-Zone priority closure:
+//       1) Zone-1 zero-harm multi-load spatially clustered endpoint buffering
+//       2) 1..3-hop Upstream Short-Branch Isolation through single-output merge gates
+//          with sibling-cap protection (0.000 ps Setup damage to converging long paths)
+//       3) Zone-2/3 scoring-guided narrow-buffer tradeoff layer with cumulative
+//          Setup WNS firewall anchored to initial Setup WNS
+//   - Liberty/SDC max-slew rollback guard + bounded Abacus displacement & quarantining
+//   - Multi-pass outer loop refreshing RoutingView::updateDirtyNets() / Parasitics
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include "ecc_placeopt/analysis/parasitic_estimator.hpp"
+#include "ecc_placeopt/analysis/tech_design_scale.hpp"
+#include "ecc_placeopt/legalizer/incremental_abacus.hpp"
+#include "ieco/eco_session.hpp"
+
+namespace ecc_placeopt::opt {
+
+struct RepairHoldOptions {
+  float hold_margin_s = 0.0f;    // target hold slack >= hold_margin_s (seconds)
+  float setup_margin_s = 0.0f;   // do not regress late setup below setup_margin_s
+  bool allow_setup_violations = false;
+  bool enable_shared_upstream_cut = true;
+  bool enable_upstream_isolation = true;
+  bool enable_zone23_tradeoff = true;
+  double max_buffer_percent = 0.20;  // max hold buffers as fraction of alive insts
+  double max_utilization = 0.968;
+  // Positive-margin cushion buffering (`hold >= 0`) must never push utilization
+  // past this ceiling (prevents dense-die hold cushion bloat like axi_ad7606x).
+  double positive_margin_max_utilization = 0.960;
+  uint32_t max_passes = 3;
+  uint32_t max_buffers_per_pass = 600;  // refresh 3D GR RC every <=600 buffers!
+  uint32_t max_iters_per_pass = 200;
+  uint32_t max_upstream_hops = 3;
+  float max_disp_rows = 12.0f;       // reject hold moves exceeding this Abacus displacement
+  float zone23_tns_stop_s = 0.25e-9f;
+  float max_tradeoff_wns_drop_s = 25e-12f;
+  bool shared_fanin_buffering = true;
+  bool zero_area_first = true;       // exhaust 0-area/shrinking VT+downsize (comb+launch FF) first
+  uint32_t max_zero_area_swaps = 1024;
+  bool respect_dont_use = true;
+  bool respect_dont_touch = true;
+  // More delay per insertion can avoid long chains on short scan paths.
+  bool include_wider_hold_buffers = false;
+  // Optional search for a free site farther from the sink for a *new*
+  // buffer. The displacement limit for existing neighbors is unchanged.
+  uint32_t extra_site_radius_rows = 0;
+};
+
+struct ZeroAreaHoldResult {
+  uint32_t swaps = 0;
+  uint32_t ff_swaps = 0;
+  uint32_t tradeoff_swaps = 0;
+  uint32_t culprits_skipped = 0;
+  bool converged = false;
+  float hold_wns_before_s = 0.0f;
+  float hold_wns_after_s = 0.0f;
+};
+
+struct RepairHoldResult {
+  uint32_t inserted_buffers = 0;
+  uint32_t zero_area_swaps = 0;
+  uint32_t zero_area_ff_swaps = 0;
+  uint32_t tier_fallbacks = 0;
+  uint32_t slew_rollbacks = 0;
+  uint32_t setup_rollbacks = 0;
+  uint32_t hold_no_gain_rollbacks = 0;
+  uint32_t disp_rollbacks = 0;
+  uint32_t shared_insertions = 0;
+  uint32_t upstream_isolated = 0;
+  uint32_t tradeoff_insertions = 0;
+  float hold_wns_before_s = 0.0f;
+  float hold_wns_after_s = 0.0f;
+  float hold_tns_before_s = 0.0f;
+  float hold_tns_after_s = 0.0f;
+  float setup_wns_before_s = 0.0f;
+  float setup_wns_after_s = 0.0f;
+  ieco::MasterId narrow_strong_buf = ieco::kInvalidId;
+  std::vector<ieco::MasterId> hold_tiers;
+};
+
+/// Select the strongest-drive, lowest loaded-delay non-delay buffer among the
+/// narrowest physical cell widths (e.g. BUFX1P4 over weak BUFX0P5 at identical
+/// site width). Used for Zone-2/3 tight-setup hold buffering and finest tier.
+ieco::MasterId selectNarrowStrongHoldBuffer(const ieco::DesignView& design,
+                                            const ieco::TimingView& timing,
+                                            const analysis::TechDesignScale& scale,
+                                            bool respect_dont_use = true);
+
+/// Build multi-tier hold buffer candidates ordered from largest delay/area
+/// hold buffer down to fast narrow strong-drive standard buffers (with >=15%
+/// distinct delay steps and same-width strong-drive tie-breaking).
+std::vector<ieco::MasterId> buildMultiTierHoldBuffers(const ieco::DesignView& design,
+                                                      const ieco::TimingView& timing,
+                                                      const analysis::TechDesignScale& scale,
+                                                      bool respect_dont_use = true,
+                                                      bool include_wider = false);
+
+namespace detail {
+
+struct EffectiveHoldBudget {
+  bool emergency_dense = false;
+  double eff_max_utilization = 0.968;
+  uint32_t eff_max_bufs = 0;
+};
+
+inline EffectiveHoldBudget computeEffectiveHoldBudget(uint32_t alive_insts, double start_util,
+                                                      float hold_wns_s, double opt_max_util,
+                                                      uint32_t max_bufs) {
+  EffectiveHoldBudget b;
+  b.emergency_dense = (alive_insts >= 256u) && (opt_max_util >= 0.95) && (start_util >= 0.95) &&
+                      (hold_wns_s < -1.0e-12f) && (start_util >= opt_max_util - 1e-4) &&
+                      (start_util < 0.991);
+  b.eff_max_utilization = b.emergency_dense ? std::min(0.992, start_util + 0.006) : opt_max_util;
+  b.eff_max_bufs = b.emergency_dense ? std::min<uint32_t>(max_bufs, 64u) : max_bufs;
+  return b;
+}
+
+// Compute effective hold target for the current iteration:
+//   - While active (non-quarantined) negative-hold endpoints (< -1ps) remain, focus strictly on
+//     closing negative hold (target = 0.0s) before spending sites on positive-margin cushion.
+//   - Once all active negative-hold endpoints are closed (or quarantined), step up to the
+//     density-capped positive margin target so 1 quarantined pin NEVER starves OCV/SPEF cushion
+//     across the rest of the chip!
+inline float computeEffectiveHoldTarget(bool has_active_neg_hold, bool emergency_dense,
+                                        double cur_util, float hold_margin_s) {
+  if (emergency_dense || has_active_neg_hold) return 0.0f;
+  float t = std::max(0.0f, hold_margin_s);
+  if (cur_util >= 0.935 && t > 15e-12f) {
+    t = 15e-12f;
+  } else if (cur_util >= 0.90 && t > 25e-12f) {
+    t = 25e-12f;
+  }
+  return t;
+}
+
+struct HoldBatchTnsGuards {
+  float safe_batch_tol_s = 12e-12f;
+  float safe_cum_budget_s = 350e-12f;
+  float tradeoff_cum_budget_s = 1200e-12f;
+};
+
+// Keep internal RepairHold batch/cumulative setup-TNS spend strictly inside route_opt_unified's
+// outer GrWaveGuard tolerances (hold_gcfg: max(600ps, 5% |TNS|), hold_pareto: max(2000ps, 40%))
+// so multi-hundred-buffer waves isolate offending pins instead of triggering 100% outer rollback!
+inline HoldBatchTnsGuards computeHoldBatchTnsGuards(float initial_setup_tns_s) {
+  const float abs_tns = std::isfinite(initial_setup_tns_s) ? std::abs(initial_setup_tns_s) : 0.0f;
+  HoldBatchTnsGuards g;
+  g.safe_batch_tol_s = std::max(12e-12f, 0.004f * abs_tns);
+  g.safe_cum_budget_s = std::max(350e-12f, 0.035f * abs_tns);
+  g.tradeoff_cum_budget_s = std::max(1200e-12f, 0.28f * abs_tns);
+  return g;
+}
+
+/// Compute unclamped raw-setup protection floor for hold closure:
+/// In cushion-only mode (`is_cushion_only == true`, i.e. endpoint hold >= 0) on a setup-met
+/// chip or positive `reg2reg` group (`raw_setup_wns_s > 0`), raises the setup floor above
+/// `raw_setup_wns_s + extra_margin_s` so positive-hold cushion sweeps NEVER erode positive
+/// frequency headroom (`min T`). Real negative hold (`is_cushion_only == false`) is NEVER blocked.
+float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
+                               bool is_cushion_only, float extra_margin_s = 2.0e-12f);
+
+/// Compute the unclamped worst late slack across all constrained non-ICG sequential (`reg2reg`)
+/// endpoints. Prefers authoritative O(1) path-group metrics (`timing.groupMetrics().reg2reg`)
+/// so `in2reg` paths never pollute `reg2reg`, falling back to endpoint scan only on backends
+/// without path-group classification.
+inline float computeRawReg2RegSetupWns(const ieco::DesignView& design,
+                                       const ieco::TimingView& timing) {
+  const auto gm = timing.groupMetrics();
+  if (gm.valid) {
+    return std::isfinite(gm.reg2reg.raw_setup_wns)
+               ? gm.reg2reg.raw_setup_wns
+               : std::numeric_limits<float>::infinity();
+  }
+  float worst_r2r = std::numeric_limits<float>::infinity();
+  for (ieco::PinId ep : timing.allEndpointPins()) {
+    if (!design.isPinAlive(ep) || design.pinIsIoPort(ep)) continue;
+    const ieco::InstId inst = design.pinInst(ep);
+    if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
+    if (!design.isInstSequential(inst)) continue;
+    if (timing.isMasterClockGating(design.instMaster(inst))) continue;
+    const float slk = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+    if (std::isfinite(slk)) worst_r2r = std::min(worst_r2r, slk);
+  }
+  return worst_r2r;
+}
+
+/// Effective raw setup WNS for cushion-only hold/VT and AreaRecovery Fmax protection:
+/// takes `max(global_raw_setup_wns, raw_reg2reg_setup_wns)` when finite so positive `reg2reg`
+/// frequency headroom is NEVER cannibalized just because a `reg2icg` or I/O path is negative.
+inline float effectiveRawSetupProtectionWns(float global_raw_setup_wns_s,
+                                            float raw_reg2reg_setup_wns_s) {
+  const bool has_g = std::isfinite(global_raw_setup_wns_s);
+  const bool has_r = std::isfinite(raw_reg2reg_setup_wns_s);
+  if (has_g && has_r) return std::max(global_raw_setup_wns_s, raw_reg2reg_setup_wns_s);
+  if (has_r) return raw_reg2reg_setup_wns_s;
+  return has_g ? global_raw_setup_wns_s : 0.0f;
+}
+
+/// True when non-ICG `reg2reg` setup WNS requires explicit protection independent of global WNS
+/// (either positive `reg2reg` Fmax headroom, or negative `reg2reg` masked by a worse `reg2icg`/I/O
+/// global WNS).
+inline bool hasReg2RegSetupGuard(float raw_r2r_wns_s, float global_wns_s) {
+  if (!std::isfinite(raw_r2r_wns_s)) return false;
+  return (raw_r2r_wns_s > 0.0f) ||
+         (std::isfinite(global_wns_s) && raw_r2r_wns_s > global_wns_s + 2.0e-12f);
+}
+
+/// Per-pin setup-slack protection floor for zero-area hold VT/downsize swaps (`za` & zero-disp
+/// VT polish) so `reg2icg`/I/O-masked global WNS NEVER allows an FF or combinational VT downgrade
+/// to erode `reg2reg` Fmax or turn a positive-slack `reg2reg` pin negative (letting clean hold
+/// buffering fix the data pin instead). Returns `-infinity` when `reg2reg` is unmasked and already
+/// negative (governed directly by global WNS guards).
+inline float zaReg2RegLocalSetupFloor(float orig_pin_slack_s, float raw_r2r_wns_s,
+                                      float global_wns_s, float tol_s = 1.5e-12f) {
+  if (!std::isfinite(orig_pin_slack_s) || !std::isfinite(raw_r2r_wns_s)) {
+    return -std::numeric_limits<float>::infinity();
+  }
+  const float eff_tol = std::max(tol_s, 1.0e-12f);
+  if (raw_r2r_wns_s > 0.0f) {
+    if (orig_pin_slack_s >= 0.0f) {
+      const float target = std::min(orig_pin_slack_s, raw_r2r_wns_s);
+      return std::max(0.0f, target - eff_tol);
+    }
+    return -std::numeric_limits<float>::infinity();
+  }
+  if (std::isfinite(global_wns_s) && (raw_r2r_wns_s > global_wns_s + 2.0e-12f)) {
+    if (orig_pin_slack_s >= 0.0f) {
+      return 0.0f;
+    }
+    if (orig_pin_slack_s >= raw_r2r_wns_s - eff_tol) {
+      return raw_r2r_wns_s - eff_tol;
+    }
+  }
+  return -std::numeric_limits<float>::infinity();
+}
+
+/// Physical hold-buffering `reg2reg` floor check for batch & pass firewalls:
+/// prevents `reg2icg`/I/O-masked global WNS from letting physical hold buffers cannibalize
+/// non-ICG `reg2reg` setup WNS (either turning positive `reg2reg` negative, eroding positive
+/// Fmax in cushion-only mode, or pushing masked negative `reg2reg` down toward a worse `reg2icg`).
+inline bool physHoldReg2RegViolated(float initial_raw_r2r_wns_s, float initial_global_wns_s,
+                                    float cur_raw_r2r_wns_s, float setup_margin_s,
+                                    bool is_tradeoff, bool is_cushion_only,
+                                    float allowed_tradeoff_drop_s, float tol_s = 1.5e-12f) {
+  if (!hasReg2RegSetupGuard(initial_raw_r2r_wns_s, initial_global_wns_s)) return false;
+  if (!std::isfinite(cur_raw_r2r_wns_s)) return true;
+  const float eff_tol = std::max(tol_s, 1.0e-12f);
+  if (initial_raw_r2r_wns_s > 0.0f) {
+    if (is_cushion_only) {
+      return cur_raw_r2r_wns_s < initial_raw_r2r_wns_s - eff_tol;
+    }
+    const float pos_floor = std::max(0.0f, std::min(initial_raw_r2r_wns_s, setup_margin_s)) - eff_tol;
+    return cur_raw_r2r_wns_s < pos_floor;
+  }
+  const float drop = is_tradeoff ? std::max(allowed_tradeoff_drop_s, eff_tol) : eff_tol;
+  const float masked_floor = std::min(initial_raw_r2r_wns_s, setup_margin_s) - drop;
+  return cur_raw_r2r_wns_s < masked_floor;
+}
+
+/// Authoritative physical sign classification for hold slack (astra_report_8 §7.5):
+/// S_h < 0 => kViolating, S_h >= 0 => kMet, non-finite => kUnresolved / kUnconstrained.
+/// Shared across zero-area repair, buffer insertion, tradeoff, admission, rollback & reporting.
+enum class HoldState : uint8_t {
+  kViolating = 0,
+  kMet,
+  kUnresolved,
+  kUnconstrained,
+};
+
+inline HoldState classifyHoldSlack(float hold_slack_s, bool is_constrained = true) {
+  if (!is_constrained) return HoldState::kUnconstrained;
+  if (!std::isfinite(hold_slack_s)) return HoldState::kUnresolved;
+  return (hold_slack_s < 0.0f) ? HoldState::kViolating : HoldState::kMet;
+}
+
+inline bool isHoldViolating(float hold_slack_s) {
+  return classifyHoldSlack(hold_slack_s) == HoldState::kViolating;
+}
+
+/// Physical sign boundary (0.0s): any finite slack < 0.0s is HoldState::kViolating.
+inline constexpr float kActiveNegHoldEpsS = 0.0f;
+
+/// Local physical site-availability & congestion gate for optional positive-margin hold cushion
+/// buffering: genuine negative hold (`is_neg_hold_plan == true`) is always allowed to
+/// search legal sites; optional cushion buffering (`!is_neg_hold_plan`) is gated strictly by local
+/// free placement headroom, zero local GR overflow, and tight buffer/neighbor displacement so new
+/// cells are never injected into saturated pockets regardless of global chip utilization.
+inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_site,
+                                        double local_density, float local_gr_ovf,
+                                        int64_t buf_disp_dbu, int64_t max_neighbor_disp_dbu,
+                                        int64_t row_h_dbu, double max_free_local_dens = 0.92) {
+  if (is_neg_hold_plan) return true;
+  if (!has_abacus_site) return false;
+  const int64_t rh = std::max<int64_t>(1, row_h_dbu);
+  if (local_density > max_free_local_dens) return false;
+  if (std::isfinite(local_gr_ovf) && local_gr_ovf > 0.0f) return false;
+  if (buf_disp_dbu > 4 * rh) return false;
+  if (max_neighbor_disp_dbu > 2 * rh) return false;
+  return true;
+}
+
+/// Binary-search chunk bisection for zero-area hold closure: given `count` edits [0, count)
+/// whose combined batch failed a global timing/DRV guard, recursively split failing sub-ranges
+/// down to individual culprits, committing every valid sub-range via `try_commit_range(lo, hi)`
+/// and skipping ONLY offending culprit(s) (bounded by `max_evals` guard checks per chunk).
+/// Returns {committed_edits, skipped_culprits}.
+template <typename TryCommitRangeFn>
+inline std::pair<uint32_t, uint32_t> bisectValidChunkEdits(size_t count,
+                                                           TryCommitRangeFn&& try_commit_range,
+                                                           uint32_t max_evals = 28u) {
+  uint32_t committed = 0u;
+  uint32_t culprits = 0u;
+  uint32_t evals = 0u;
+  std::function<void(size_t, size_t, bool)> bisect =
+      [&](size_t lo, size_t hi, bool already_failed) {
+        if (lo >= hi || evals >= max_evals) return;
+        const size_t len = hi - lo;
+        if (!already_failed) {
+          ++evals;
+          if (try_commit_range(lo, hi)) {
+            committed += static_cast<uint32_t>(len);
+            return;
+          }
+        }
+        if (len == 1u) {
+          ++culprits;
+          return;
+        }
+        const size_t mid = lo + len / 2u;
+        bisect(lo, mid, /*already_failed=*/false);
+        bisect(mid, hi, /*already_failed=*/false);
+      };
+  bisect(0u, count, /*already_failed=*/true);
+  return {committed, culprits};
+}
+
+}  // namespace detail
+
+/// Exhaust strictly non-widening slower-VT (LVT->RVT->HVT) and area-shrinking drive downsizes
+/// across both combinational gates and sequential launch FFs on hold-violating paths with zero
+/// buffer insertion and zero overlap risk.
+ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
+                                          analysis::ParasiticEstimator& parasitics,
+                                          const analysis::TechDesignScale& scale,
+                                          legalizer::IncrementalAbacus* abacus = nullptr,
+                                          const RepairHoldOptions& opts = {});
+
+RepairHoldResult runRepairHold(ieco::EcoSession& session,
+                               analysis::ParasiticEstimator& parasitics,
+                               const analysis::TechDesignScale& scale,
+                               legalizer::IncrementalAbacus* abacus = nullptr,
+                               const RepairHoldOptions& opts = {});
+
+}  // namespace ecc_placeopt::opt

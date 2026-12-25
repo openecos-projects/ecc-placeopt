@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit tests for standalone flow-wide CapTable3DModel + ParasiticEstimator integration.
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ecc_placeopt/parasitics/captbl_3d_model.hpp"
+
+namespace {
+
+using namespace ecc_placeopt::parasitics;
+
+void check(bool cond, const char* msg) {
+  if (!cond) {
+    throw std::runtime_error(std::string("FAIL: ") + msg);
+  }
+}
+
+bool approx(double a, double b, double tol) { return std::abs(a - b) <= tol; }
+
+// Self-contained synthetic 5-layer CapTable matching standard CapTable syntax
+// (zero external filesystem dependency so CTest passes in any isolated environment).
+constexpr const char* kSyntheticCapTbl = R"(
+# Synthetic 5-layer CapTable for unit testing 3D electrostatics
+VersionNumber 1.1
+NominalTemperature 25
+
+PROCESS_VARIATION ...
+LAYER M1
+   MinWidth    0.08100
+   MinSpace    0.08100
+#  Height      0.56700
+   Thickness   0.19800
+   Resistance  0.08270
+END
+LAYER M2
+   MinWidth    0.09000
+   MinSpace    0.09000
+#  Height      0.83100
+   Thickness   0.23100
+   Resistance  0.06530
+END
+LAYER M3
+   MinWidth    0.09000
+   MinSpace    0.09000
+#  Height      1.12800
+   Thickness   0.23100
+   Resistance  0.06530
+END
+LAYER M4
+   MinWidth    0.09000
+   MinSpace    0.09000
+#  Height      1.42500
+   Thickness   0.23100
+   Resistance  0.06530
+END
+LAYER M5
+   MinWidth    0.09000
+   MinSpace    0.09000
+#  Height      1.72200
+   Thickness   0.23100
+   Resistance  0.06530
+END
+VIA V1
+   TopLayer    M2
+   BottomLayer M1
+   Resistance  2.00000
+END
+VIA V2
+   TopLayer    M3
+   BottomLayer M2
+   Resistance  2.00000
+END
+VIA V3
+   TopLayer    M4
+   BottomLayer M3
+   Resistance  2.00000
+END
+VIA V4
+   TopLayer    M5
+   BottomLayer M4
+   Resistance  2.00000
+END
+END_PROCESS_VARIATION
+
+BASIC_CAP_TABLE ...
+M1
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.081 0.065 0.3151 0.1059 0.0618 0.0207
+0.081 0.081 0.2979 0.0902 0.0618 0.0278
+0.081 0.243 0.2028 0.0185 0.0618 0.0520
+0.081 0.405 0.1978 0.0052 0.0618 0.0628
+0.081 0.567 0.2060 0.0016 0.0618 0.0704
+0.081 0.729 0.2059 0.0005 0.0618 0.0716
+0.081 0.891 0.1974 0.0001 0.0618 0.0677
+0.081 1.053 0.1974 0.0000 0.0618 0.0678
+
+M2
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.090 0.072 0.3713 0.1011 0.0996 0.0348
+0.090 0.090 0.3161 0.0722 0.0996 0.0361
+0.090 0.270 0.2698 0.0110 0.0996 0.0740
+0.090 0.450 0.2559 0.0019 0.0996 0.0763
+0.090 0.630 0.2559 0.0003 0.0996 0.0778
+0.090 0.810 0.2680 0.0001 0.0996 0.0841
+0.090 0.990 0.2559 0.0000 0.0996 0.0781
+0.090 1.170 0.2559 0.0000 0.0996 0.0781
+
+M3
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.090 0.072 0.3771 0.1000 0.0996 0.0387
+0.090 0.090 0.3218 0.0712 0.0996 0.0399
+0.090 0.270 0.2774 0.0106 0.0996 0.0783
+0.090 0.450 0.2631 0.0018 0.0996 0.0800
+0.090 0.630 0.2630 0.0003 0.0996 0.0814
+0.090 0.810 0.2757 0.0001 0.0996 0.0880
+0.090 0.990 0.2630 0.0000 0.0996 0.0817
+0.090 1.170 0.2630 0.0000 0.0996 0.0817
+
+M4
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.090 0.072 0.3771 0.1000 0.0996 0.0387
+0.090 0.090 0.3218 0.0712 0.0996 0.0399
+0.090 0.270 0.2774 0.0106 0.0996 0.0783
+0.090 0.450 0.2631 0.0018 0.0996 0.0800
+0.090 0.630 0.2630 0.0003 0.0996 0.0814
+0.090 0.810 0.2757 0.0001 0.0996 0.0880
+0.090 0.990 0.2630 0.0000 0.0996 0.0817
+0.090 1.170 0.2630 0.0000 0.0996 0.0817
+
+M5
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.090 0.072 0.3514 0.1209 0.0563 0.0261
+0.090 0.090 0.2941 0.0919 0.0563 0.0267
+0.090 0.270 0.2165 0.0276 0.0563 0.0522
+0.090 0.450 0.1981 0.0120 0.0563 0.0588
+0.090 0.630 0.1961 0.0058 0.0563 0.0639
+0.090 0.810 0.2035 0.0032 0.0563 0.0704
+0.090 0.990 0.1955 0.0016 0.0563 0.0680
+0.090 1.170 0.1955 0.0008 0.0563 0.0687
+END_BASIC_CAP_TABLE
+)";
+
+void testParseAndShieldDerivation() {
+  CapTable3DModel model;
+  std::string err;
+  check(model.parseFromString(kSyntheticCapTbl, &err), "parseFromString must succeed");
+  check(model.isLoaded(), "model must report loaded");
+  check(model.numCapTableLayers() == 5u, "must parse all 5 layers");
+  check(model.capTableVias().size() == 4u, "must parse all 4 VIAs");
+
+  // Verify H_gap parsed directly from commented `# Height` + `Thickness`: 0.831 - (0.567 + 0.198) = 0.066um
+  check(approx(model.capTableLayers()[0].h_gap_above_um, 0.066, 1e-6),
+        "M1->M2 H_gap must be parsed as 0.066 um");
+  check(approx(model.capTableLayers()[2].h_gap_above_um, 0.066, 1e-6),
+        "M3->M4 H_gap must be parsed as 0.066 um");
+
+  // Verify open-plate vs dual-plate shielding floors derived directly from M5/M4 ratio (zero hardcodes)
+  check(approx(model.dualAreaFloor(), 0.1305, 0.01),
+        "dual_area_floor derived from M5/M4 Carea ratio must be ~0.13");
+  check(approx(model.openAreaFloor(), 0.2309, 0.02),
+        "open_area_floor derived from M5/M4 Carea ratio must be ~0.22-0.23");
+  check(model.dualFrgFloor() >= 0.65 && model.dualFrgFloor() <= 0.75,
+        "dual_frg_floor derived from M5/M4 Cfrg ratio must be ~0.69-0.70");
+  check(model.openFrgFloor() >= 0.78 && model.openFrgFloor() <= 0.88,
+        "open_frg_floor derived from M5/M4 Cfrg ratio must be ~0.82-0.84");
+
+  // Bind design layers with MET1..MET5 naming and nominal widths (0.09 / 0.10 um) + 0.20 um pitch
+  std::vector<LayerGeometry> geom = {
+      {"MET1", 0.09, 0.20, true},
+      {"MET2", 0.10, 0.20, false},
+      {"MET3", 0.10, 0.20, true},
+      {"MET4", 0.10, 0.20, false},
+      {"MET5", 0.10, 0.20, true},
+  };
+  model.bindLayerGeometry(geom);
+  check(model.numBoundLayers() == 5u, "must bind 5 design layers via numeric metal match");
+  check(approx(model.viaResOhm(0, 2), 4.0, 1e-6), "VIA1+VIA2 resistance must sum to 4.0 Ohm");
+  check(approx(model.viaCapF(1, 3, 1), 0.0, 1e-18),
+        "Uncharacterized viaCapF must default to 0.0 fF (astra_rc_m3 §4.4 & §9.3)");
+  {
+    auto p = model.params();
+    p.via_cut_cap_ff = 0.02;
+    model.setParams(p);
+    check(approx(model.viaCapF(1, 3, 1), 0.04e-15, 1e-18),
+          "Explicitly characterized via_cut_cap_ff=0.02 must yield 2 * 0.02 fF = 0.04 fF");
+    p.via_cut_cap_ff = 0.0;
+    model.setParams(p);
+  }
+  check(approx(model.layerResOhmPerM(2), 0.0653 / 0.10 * 1e6, 1.0),
+        "layerResOhmPerM must match sheet_res / nom_width");
+  std::cout << "[PASS] CapTable3DModel parse, H_gap, open/dual shield derivation & layer binding\n";
+}
+
+void testElectrostaticPhysicsAndGridIntegration() {
+  CapTable3DModel model;
+  check(model.parseFromString(kSyntheticCapTbl), "parse failed");
+  std::vector<LayerGeometry> geom = {
+      {"MET1", 0.09, 0.20, true},
+      {"MET2", 0.10, 0.20, false},
+      {"MET3", 0.10, 0.20, true},
+      {"MET4", 0.10, 0.20, false},
+      {"MET5", 0.10, 0.20, true},
+  };
+  model.bindLayerGeometry(geom);
+
+  // Sparse vs Moderate vs Congested on M3 (layer 2) and M5 (layer 4)
+  const double m3_sparse_sig = model.capPerMicronForUtilFf(2, 0.05, 0.05, 0.05, false);
+  const double m3_mid_sig = model.capPerMicronForUtilFf(2, 0.45, 0.45, 0.45, false);
+  const double m3_dense_sig = model.capPerMicronForUtilFf(2, 0.90, 0.90, 0.90, false);
+  check(m3_sparse_sig < m3_mid_sig && m3_mid_sig < m3_dense_sig,
+        "M3 signal cap/um must increase strictly from sparse -> moderate -> congested");
+  check(m3_sparse_sig > 0.12 && m3_sparse_sig < 0.20,
+        "Sparse M3 signal cap/um must reflect open-plate reduction (~0.15-0.18 fF/um)");
+  check(m3_dense_sig > 0.27 && m3_dense_sig < 0.34,
+        "Congested M3 signal cap/um must capture dual-plate + minSp coupling (~0.29-0.32 fF/um)");
+
+  // Clock net (u_clk = u^2) vs Signal net (u_sig = u^0.90) at moderate occupancy u=0.5
+  const double m3_mid_clk = model.capPerMicronForUtilFf(2, 0.50, 0.50, 0.50, true);
+  const double m3_mid_sig50 = model.capPerMicronForUtilFf(2, 0.50, 0.50, 0.50, false);
+  check(m3_mid_clk < m3_mid_sig50 - 0.01,
+        "Clock net (u^2 clearance) must have strictly lower lateral coupling cap than signal net (u^0.90)");
+
+  // Top open-plate layer M5 must stay lower than interior dual-plate M4 at equal utilization
+  const double m4_mid = model.capPerMicronForUtilFf(3, 0.50, 0.50, 0.50, false);
+  const double m5_mid = model.capPerMicronForUtilFf(4, 0.50, 0.50, 0.00, false);
+  check(m5_mid < m4_mid, "Open-top M5 cap/um must be lower than dual-plate M4 at equal utilization");
+
+  // 3D GCell Grid heterogeneity + multi-GCell segment integration
+  // 2x1 grid spanning x=[0, 20000] DBU (dbu_per_um=1000 => 20 um), y=[0, 10000] DBU:
+  //   left GCell (gx=0): sparse (u=0.05)
+  //   right GCell (gx=1): congested (u=0.95)
+  auto grid = Grid3DUtil::makeUniform(5, 0, 0, 20000, 10000, 2, 1, 0.05f);
+  for (int32_t l = 0; l < 5; ++l) {
+    grid.at(l, 0, 1) = 0.95f;
+  }
+  model.updateUtilizationGrid(grid);
+  check(model.hasUtilizationGrid(), "model must report active utilization grid");
+
+  const double c_left = model.capPerMicronFf(2, 0, 0, false);
+  const double c_right = model.capPerMicronFf(2, 0, 1, false);
+  check(c_right > c_left * 1.45,
+        "Congested GCell cap/um must exceed sparse GCell cap/um by >1.45x");
+
+  // Segment from x=5000 (5 um inside left GCell) to x=15000 (5 um inside right GCell):
+  // exact integral = 5 um * c_left + 5 um * c_right
+  const double seg_cap_f = model.segmentCapF(2, 5000, 5000, 15000, 5000, 1000.0, false);
+  const double expected_f = (5.0 * c_left + 5.0 * c_right) * 1e-15;
+  check(approx(seg_cap_f, expected_f, 1e-18),
+        "segmentCapF must integrate exact GCell-by-GCell path lengths across GCell boundaries");
+
+  // Clock segment across the same heterogeneous corridor must be strictly lower than signal
+  const double clk_seg_f = model.segmentCapF(2, 5000, 5000, 15000, 5000, 1000.0, true);
+  check(clk_seg_f < seg_cap_f, "Clock segment cap must be strictly lower than signal segment cap");
+
+  // Fallback check: invalid file returns false without crashing and leaves isLoaded() == false
+  CapTable3DModel bad;
+  std::string bad_err;
+  check(!bad.loadFromFile("/nonexistent/does_not_exist.captbl", &bad_err) && !bad.isLoaded() &&
+            !bad_err.empty(),
+        "Missing captbl file must cleanly fail and leave model unloaded for LEF fallback");
+
+  // Sub-layer spacing interpolation & directional horizontal gap verification:
+  // 1) Exact neighbor-track edge-to-edge spacing s_j = j*P - W: wider track pitch P=0.22um
+  //    must yield strictly lower lateral coupling cap than tighter P=0.18um at equal width W=0.09um!
+  CapTable3DModel tight_pitch, wide_pitch;
+  check(tight_pitch.parseFromString(kSyntheticCapTbl), "tight parse failed");
+  check(wide_pitch.parseFromString(kSyntheticCapTbl), "wide parse failed");
+  std::vector<LayerGeometry> g_tight = {
+      {"MET1", 0.081, 0.18, true}, {"MET2", 0.09, 0.18, false}, {"MET3", 0.09, 0.18, true},
+      {"MET4", 0.09, 0.18, false}, {"MET5", 0.09, 0.18, true},
+  };
+  std::vector<LayerGeometry> g_wide = {
+      {"MET1", 0.081, 0.22, true}, {"MET2", 0.09, 0.22, false}, {"MET3", 0.09, 0.22, true},
+      {"MET4", 0.09, 0.22, false}, {"MET5", 0.09, 0.22, true},
+  };
+  tight_pitch.bindLayerGeometry(g_tight);
+  wide_pitch.bindLayerGeometry(g_wide);
+  const double c_tight = tight_pitch.capPerMicronForUtilFf(2, 0.80, 0.50, 0.50, false);
+  const double c_wide = wide_pitch.capPerMicronForUtilFf(2, 0.80, 0.50, 0.50, false);
+  check(c_wide < c_tight - 0.005,
+        "Exact s_j = j*P - W interpolation must reduce lateral coupling when track pitch widens");
+
+  // 2) Directional vertical dielectric gap H_{l,l-1} vs H_{l,l+1}: verify an asymmetric thick
+  //    dielectric gap above M3 (0.50um vs 0.066um below) produces weaker upward shielding than
+  //    equal-utilization downward shielding!
+  std::string asym_tbl = std::string(kSyntheticCapTbl);
+  const std::string needle = "#  Height      1.42500";
+  const auto pos = asym_tbl.find(needle);
+  check(pos != std::string::npos, "needle not found");
+  asym_tbl.replace(pos, needle.size(), "#  Height      1.85900");  // M3->M4 gap = 0.500um (vs 0.066um M2->M3)
+  CapTable3DModel asym;
+  check(asym.parseFromString(asym_tbl), "asym parse failed");
+  asym.bindLayerGeometry(geom);
+  check(approx(asym.capTableLayers()[2].h_gap_below_um, 0.066, 1e-6) &&
+            approx(asym.capTableLayers()[2].h_gap_above_um, 0.500, 1e-6),
+        "Directional vertical gaps H_{l,l-1} and H_{l,l+1} must be parsed independently");
+  const double c_shield_below = asym.capPerMicronForUtilFf(2, 0.50, 0.80, 0.00, false);
+  const double c_shield_above = asym.capPerMicronForUtilFf(2, 0.50, 0.00, 0.80, false);
+  check(c_shield_below > c_shield_above + 0.005,
+        "Closer lower layer (0.066um) must provide stronger vertical shielding than distant upper layer (0.500um)");
+
+  std::cout << "[PASS] CapTable3DModel 3D electrostatics, signal vs clock, GCell integration, s_j & directional H_gap\n";
+}
+
+void testDrawnWidthTemperatureResistance() {
+  // Verify temperature-dependent sheet resistance parsing + drawn-width R_sq(T) / W_drawn
+  // formula vs technology-effective width (R_sq(T) / MinWidth).
+  constexpr const char* kThermalCapTbl = R"(
+VersionNumber 1.1
+NominalTemperature 25.0
+
+PROCESS_VARIATION ...
+LAYER M1
+   MinWidth    0.08100
+   MinSpace    0.08100
+#  Height      0.56700
+   Thickness   0.19800
+   Resistance  0.08270
+   ThermalC1   3.100e-3
+   ThermalC2   2.100e-6
+END
+LAYER M2
+   MinWidth    0.09000
+   MinSpace    0.09000
+#  Height      0.83100
+   Thickness   0.23100
+   Resistance  0.11750
+   ThermalC1   3.126e-3
+   ThermalC2   2.349e-6
+END
+VIA V1
+   TopLayer    M2
+   BottomLayer M1
+   Resistance  2.00000
+END
+END_PROCESS_VARIATION
+
+BASIC_CAP_TABLE ...
+M1
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.081 0.081 0.2800 0.0800 0.0600 0.0250
+M2
+width(um) space(um) Ctot(Ff/um) Cc(Ff/um) Carea(Ff/um) Cfrg(Ff/um)
+0.090 0.090 0.2900 0.0900 0.0550 0.0260
+END_BASIC_CAP_TABLE
+)";
+  CapTable3DModel model;
+  std::string err;
+  check(model.parseFromString(kThermalCapTbl, &err), "thermal captbl parse failed");
+  std::vector<LayerGeometry> geom = {
+      {"MET1", 0.090, 0.20, true},
+      {"MET2", 0.100, 0.20, false},  // drawn width 0.10um vs tech MinWidth 0.09um
+  };
+  model.bindLayerGeometry(geom);
+  const auto& m2 = model.capTableLayers()[1];
+  check(approx(m2.sheet_res.nominal_temperature_c, 25.0, 1e-9),
+        "NominalTemperature must parse from CapTable header");
+  check(approx(m2.sheet_res.thermal_c1_per_c, 3.126e-3, 1e-9) &&
+            approx(m2.sheet_res.thermal_c2_per_c2, 2.349e-6, 1e-12),
+        "Per-layer ThermalC1 and ThermalC2 must parse cleanly");
+
+  // At T = 25 C: drawn width 0.10um => 0.1175 / 0.10 = 1.175 Ohm/um = 1.175e6 Ohm/m
+  const double r_drawn_25 = model.layerResOhmPerM(1, 25.0, ResistanceWidthConvention::kDrawnWidth);
+  check(approx(r_drawn_25, 1.175e6, 1.0),
+        "25C drawn-width layerResOhmPerM must equal R_sq / W_drawn * 1e6");
+  // At T = -40 C (dT = -65 C):
+  //   R_sq(-40) = 0.1175 * (1 - 65*3.126e-3 + 4225*2.349e-6) = 0.0947913066875 Ohm/sq
+  //   R_drawn(-40) = R_sq(-40) / 0.10 um = 0.947913066875 Ohm/um = 947913.066875 Ohm/m
+  const double expected_m40_drawn =
+      0.1175 * (1.0 + (-65.0) * 3.126e-3 + 4225.0 * 2.349e-6) / 0.10 * 1e6;
+  const double r_drawn_m40 =
+      model.layerResOhmPerM(1, -40.0, ResistanceWidthConvention::kDrawnWidth);
+  check(approx(r_drawn_m40, expected_m40_drawn, 1.0),
+        "-40C drawn-width layerResOhmPerM must match exact quadratic TCR formula");
+  // Technology-effective width (0.09um) must be strictly higher (10/9x) than drawn width (0.10um)
+  const double r_tech_m40 =
+      model.layerResOhmPerM(1, -40.0, ResistanceWidthConvention::kTechnologyEffectiveWidth);
+  check(approx(r_tech_m40 / r_drawn_m40, 0.10 / 0.09, 1e-6),
+        "Technology-effective width resistance must scale by W_drawn / W_min over drawn width");
+
+  // Solid fixed PG-stripe metal coverage (`fixed_area_frac`) must strengthen vertical shielding
+  // on adjacent routing layers over signal-only wire duty (W_nom / P) at equal total utilization.
+  CapTable3DModel pg_m;
+  check(pg_m.parseFromString(kSyntheticCapTbl), "pg parse failed");
+  std::vector<LayerGeometry> pg_geom = {
+      {"MET1", 0.09, 0.20, true}, {"MET2", 0.10, 0.20, false}, {"MET3", 0.10, 0.20, true},
+      {"MET4", 0.10, 0.20, false}, {"MET5", 0.10, 0.20, true},
+  };
+  pg_m.bindLayerGeometry(pg_geom);
+  auto g_sig = Grid3DUtil::makeUniform(5, 0, 0, 20000, 10000, 2, 1, 0.35f);
+  pg_m.updateUtilizationGrid(g_sig);
+  const double c_m3_sig_only = pg_m.capPerMicronFf(2, 0, 0, false);
+  auto g_pg = g_sig;
+  g_pg.fixed_area_frac.assign(g_pg.util.size(), 0.0f);
+  // Put 25% solid PG stripes on M2 and M4 (adjacent below & above M3) at equal total u=0.35
+  g_pg.fixed_area_frac[1 * 2 + 0] = 0.25f;
+  g_pg.fixed_area_frac[3 * 2 + 0] = 0.25f;
+  pg_m.updateUtilizationGrid(g_pg);
+  const double c_m3_with_pg = pg_m.capPerMicronFf(2, 0, 0, false);
+  check(c_m3_with_pg > c_m3_sig_only + 0.002,
+        "Solid PG-stripe vertical shielding (fixed_area_frac) must increase adjacent-layer cap over signal-only grating");
+
+  std::cout << "[PASS] CapTable3DModel drawn-width temperature-dependent resistance & PG vertical shielding\n";
+}
+
+}  // namespace
+
+int main() {
+  try {
+    testParseAndShieldDerivation();
+    testElectrostaticPhysicsAndGridIntegration();
+    testDrawnWidthTemperatureResistance();
+    std::cout << "ALL test_captbl_3d_model PASSED\n";
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+}

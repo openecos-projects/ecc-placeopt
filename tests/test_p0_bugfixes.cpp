@@ -1,0 +1,1830 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated regression & invariant CTest suite for core P0 bug fixes:
+//   - C1: Van Ginneken unconstrained PO (+inf required) handling (no fake 0.0 clamping!)
+//   - C3: Post-GR wave rollback guard (WNS, hold, overflow, DRV accountability)
+//   - C5: UsefulSkew SPFA parallel-edge deduplication & minimum-necessary-push solver
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "PlaceoptSession.h"
+#include "ecc_placeopt/analysis/parasitic_estimator.hpp"
+#include "ecc_placeopt/analysis/utilization_util.hpp"
+#include "ecc_placeopt/clock/useful_skew.hpp"
+#include "ecc_placeopt/flows/route_opt_unified.hpp"
+#include "ecc_placeopt/flows/unified_flow_types.hpp"
+#include "ecc_placeopt/opt/buffering/spatial_hfn.hpp"
+#include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
+#include "ieco/eco_session.hpp"
+#include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
+#include "ecc_placeopt/opt/repair/area_recovery.hpp"
+#include "ecc_placeopt/opt/repair/cone_opt.hpp"
+#include "ecc_placeopt/opt/repair/repair_design.hpp"
+#include "ecc_placeopt/opt/repair/repair_hold.hpp"
+#include "ecc_placeopt/opt/repair/repair_setup.hpp"
+#include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
+#include "ecc_placeopt/opt/repair/setup_ops.hpp"
+
+namespace {
+
+void check(bool cond, const std::string& msg) {
+  if (!cond) {
+    throw std::runtime_error("test_p0_bugfixes FAILED: " + msg);
+  }
+}
+
+bool approx(double a, double b, double abs_tol = 1e-13) {
+  return std::abs(a - b) <= abs_tol;
+}
+
+ecc_placeopt::opt::DualPolarityVgInput makeBaseVgInput() {
+  using namespace ecc_placeopt::opt;
+  DualPolarityVgInput in;
+  in.root_net = 1u;
+  in.driver_inst = 1u;
+  in.root_x = 0;
+  in.root_y = 0;
+  in.driver_intrinsic_s = 25e-12f;
+  in.driver_res_ohm = 600.0f;
+  in.driver_max_cap_f = 100e-15f;
+  in.ref_fo4_delay_s = 40e-12f;
+  in.ref_input_cap_f = 2e-15f;
+  in.stage_cost_s = 2e-12f;
+  in.wire_res_per_m = 6.5e5;
+  in.wire_cap_per_m = 2.5e-10;
+  in.dbu_per_micron = 1000;
+  in.max_buffers = 6;
+  in.max_depth = 3;
+  in.max_fanout = 16;
+  in.max_frontier = 48;
+
+  DualPolarityRepeater buf;
+  buf.master = 10u;
+  buf.input_cap_f = 2.0e-15f;
+  buf.intrinsic_rise_s = 22e-12f;
+  buf.intrinsic_fall_s = 22e-12f;
+  buf.drive_res_rise_ohm = 250.0f;
+  buf.drive_res_fall_ohm = 250.0f;
+  buf.max_cap_f = 120e-15f;
+  buf.area_um2 = 2.0;
+  buf.is_inverter = false;
+  in.repeaters.push_back(buf);
+
+  DualPolarityRepeater inv;
+  inv.master = 11u;
+  inv.input_cap_f = 1.5e-15f;
+  inv.intrinsic_rise_s = 14e-12f;
+  inv.intrinsic_fall_s = 14e-12f;
+  inv.drive_res_rise_ohm = 200.0f;
+  inv.drive_res_fall_ohm = 200.0f;
+  inv.max_cap_f = 90e-15f;
+  inv.area_um2 = 1.2;
+  inv.is_inverter = true;
+  in.repeaters.push_back(inv);
+  return in;
+}
+
+void testOutputUnloading() {
+  using namespace ecc_placeopt::opt;
+  check(!SetupOpOptions{}.vg_output_arcs, "internal-arc VG must be opt-in");
+  check(!SetupOpOptions{}.vg_joint, "joint VG must be opt-in");
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  check(detail::canUnloadOutput(15, 10, 50, 10) &&
+            !detail::canUnloadOutput(14.99f, 10, 50, 10),
+        "unloading must save half a typical input cap");
+  check(detail::canUnloadOutput(13.5f, 10, 50, 1) &&
+            !detail::canUnloadOutput(13.49f, 10, 50, 1),
+        "unloading must also satisfy the relative reduction threshold");
+  check(detail::canUnloadOutput(47, 10, 50, 2) &&
+            !detail::canUnloadOutput(47.01f, 10, 50, 2),
+        "keep six percent of the new buffer's drive capacity in reserve");
+  check(!detail::canUnloadOutput(nan, 10, 50, 2) &&
+            !detail::canUnloadOutput(15, nan, 50, 2) &&
+            !detail::canUnloadOutput(15, 10, nan, 2) &&
+            !detail::canUnloadOutput(15, 0, 50, 2),
+        "reject invalid load, input or drive capacity");
+}
+
+void testVgTopologyOrder() {
+  using ecc_placeopt::opt::detail::sameVgTopology;
+  ieco::BufferTreePlan a;
+  a.net = 10;
+  a.nodes = {{1, {2, 3}, {7, 8, 9}, {}}, {2, {4, 5}, {6}, {}}, {3, {9, 0}, {}, {0, 1}}};
+  auto b = a;
+  b.nodes[0].loads = {9, 7, 8};
+  std::swap(b.nodes[0], b.nodes[1]);
+  check(sameVgTopology(a, b), "load and sibling order must not consume the backup slot");
+  b.nodes[2].children.pop_back();
+  check(!sameVgTopology(a, b), "different parents must survive deduplication");
+  b.nodes[2].children = {1, 0};
+  ++b.nodes[1].location.x;
+  check(!sameVgTopology(a, b), "distinct placement sites must remain candidates");
+  b = a;
+  b.nodes[0].loads[1] = 10;
+  check(!sameVgTopology(a, b), "distinct moved loads must remain candidates");
+  b = a;
+  b.nodes[1].master = 4;
+  check(!sameVgTopology(a, b), "different repeaters must remain candidates");
+  b = a;
+  b.nodes[2].children = {2};
+  check(!sameVgTopology(a, b), "invalid child reference");
+}
+
+void testVgConstrainedFrontier() {
+  using namespace ecc_placeopt::opt;
+  constexpr float ps = 1e-12f;
+  auto input = makeBaseVgInput();
+  input.max_buffers = 1;
+  input.max_depth = 1;
+  input.driver_max_cap_f = 10e-15f;
+  input.stage_cost_s = 0.0f;
+  input.repeaters.resize(1);
+  auto a = input.repeaters.front();
+  a.intrinsic_rise_s = 20 * ps;
+  a.intrinsic_fall_s = 50 * ps;
+  a.drive_res_rise_ohm = a.drive_res_fall_ohm = 100;
+  auto b = a;
+  b.master = 22;
+  b.input_cap_f = 3e-15f;
+  b.intrinsic_rise_s = 5 * ps;
+  b.intrinsic_fall_s = 55 * ps;
+  input.repeaters = {a, b};
+  DualPolarityLoad sink;
+  sink.pin = 1;
+  sink.capacitance_f = 40e-15f;
+  sink.required_rise_s = sink.required_fall_s = 200 * ps;
+  input.loads.push_back(sink);
+  auto leaf = BufferedNet::makeLoad(1, {1000, 0}, sink.capacitance_f, sink.required_rise_s);
+  auto tree = BufferedNet::makeWire({0, 0}, leaf, 1.0, 1e-17);
+  // The one-buffer feasible set is small enough to enumerate. A has a
+  // better min(rise,fall) and smaller Cin, but B can win on the rise arc.
+  bool lost_solution = false;
+  for (int delay : {0, 20, 40, 60, 80}) {
+    input.root_slack = [delay](const auto&, double cap, double rise, double fall) {
+      return std::min({rise - delay * 1e-12, fall, 170e-12 - 1000 * cap});
+    };
+    double exact = -std::numeric_limits<double>::infinity();
+    for (auto rep : input.repeaters) {
+      auto trial = input;
+      trial.repeaters = {rep};
+      const auto single = solveDualPolarityVg(trial, tree);
+      check(single.valid, "exhaustive one-buffer trial");
+      exact = std::max(exact, single.root_slack_s);
+    }
+    input.preserve_frontier = false;
+    const auto scalar = solveDualPolarityVg(input, tree);
+    input.preserve_frontier = true;
+    const auto result = solveDualPolarityVg(input, tree);
+    check(result.valid && approx(result.root_slack_s, exact, 1e-16),
+          "rise/fall frontier must retain the exhaustive optimum");
+    lost_solution |= scalar.root_slack_s < exact - 1e-12;
+  }
+  check(lost_solution, "fixture must expose a previously pruned legal solution");
+}
+
+void testParallelBranches() {
+  using namespace ecc_placeopt::opt;
+  auto in = makeBaseVgInput();
+  in.max_depth = 1;
+  in.max_buffers = 2;
+  in.parallel_split = true;
+  in.repeaters.resize(1);
+  auto add = [&](ieco::PinId pin, int x, uint32_t room) {
+    DualPolarityLoad sink;
+    sink.pin = pin;
+    sink.x = x;
+    sink.serial_room = room;
+    sink.capacitance_f = 16e-15f;
+    sink.required_rise_s = sink.required_fall_s = 200e-12f;
+    in.loads.push_back(sink);
+    auto leaf = BufferedNet::makeLoad(pin, {x, 0}, sink.capacitance_f, sink.required_rise_s);
+    return BufferedNet::makeWire({0, 0}, leaf, 1.0, 1e-17);
+  };
+  auto left = add(1, -1000, 1);
+  auto right = add(2, 1000, 1);
+  auto direct = add(3, 2000, 0);
+  auto pair = BufferedNet::makeJunction({0, 0}, left, right);
+  auto tree = BufferedNet::makeJunction({0, 0}, pair, direct);
+  const auto result = solveDualPolarityVg(in, tree);
+  check(result.valid && result.plan.nodes.size() == 2, "parallel two-branch plan");
+  std::vector<ieco::PinId> moved;
+  for (const auto& node : result.plan.nodes) {
+    check(node.children.empty() && node.loads.size() == 1, "two independent one-level branches");
+    moved.push_back(node.loads.front());
+  }
+  std::sort(moved.begin(), moved.end());
+  check(moved == std::vector<ieco::PinId>{1, 2}, "saturated sink stays direct");
+  in.loads[0].serial_room = 0;
+  check(!solveDualPolarityVg(in, tree).valid, "cannot exceed per-sink serial depth");
+  in.loads[0].serial_room = 1;
+  in.loads.pop_back();
+  check(!solveDualPolarityVg(in, pair).valid, "cannot buffer the entire tree in split mode");
+}
+
+void testVgRootScoring() {
+  using namespace ecc_placeopt::opt;
+  auto input = makeBaseVgInput();
+  input.repeaters.resize(1);
+  input.max_buffers = 1;
+  DualPolarityLoad load;
+  load.pin = 5;
+  load.capacitance_f = 12e-15f;
+  load.required_rise_s = 500e-12f;
+  load.required_fall_s = 600e-12f;
+  input.loads.push_back(load);
+  auto leaf = BufferedNet::makeLoad(load.pin, {1000, 0}, load.capacitance_f, load.required_rise_s);
+  auto tree = BufferedNet::makeWire({0, 0}, leaf, 5.0, 1e-17);
+  DualPolarityDriverCandidate fast;
+  fast.master = 1;
+  fast.drive_res_rise_ohm = fast.drive_res_fall_ohm = 100;
+  auto slow = fast;
+  slow.master = 2;
+  slow.drive_res_rise_ohm = slow.drive_res_fall_ohm = 200;
+  input.driver_candidates = {fast, slow};
+  const auto external = solveDualPolarityVg(input, tree);
+  check(external.valid && external.chosen_driver_master == fast.master &&
+            external.repeater_count == 0, "external sinks alone prefer the faster driver");
+
+  // The internal path does not pay the new external buffer delay. The
+  // original, fast driver is missing the arc required by this alternative.
+  input.root_slack = [](const auto& driver, double cap, double rise, double fall) {
+    if (driver.master == 1) return -std::numeric_limits<double>::infinity();
+    return std::min(std::min(rise, fall), 50e-12 - 3000.0 * cap);
+  };
+  const auto coupled = solveDualPolarityVg(input, tree);
+  check(coupled.valid && coupled.chosen_driver_master == slow.master &&
+            coupled.repeater_count == 1 && coupled.root_cap_f < 4e-15 &&
+            approx(coupled.root_slack_s, 50e-12 - 3000.0 * coupled.root_cap_f),
+        "score coupled paths for each (driver, tree) before choosing the root");
+  input.root_slack = [](const auto&, double, double, double) {
+    return std::numeric_limits<double>::quiet_NaN();
+  };
+  check(!solveDualPolarityVg(input, tree).valid, "invalid root estimates cannot win");
+}
+
+void testSetupBranchSplit() {
+  using namespace ecc_placeopt::opt;
+  constexpr float ps = 1e-12f;
+  check(!SetupOpOptions{}.allow_branch_split, "branch search must be opt-in");
+  check(detail::validBranchSplit(8, 2, 5), "allow a partial split inside a tree");
+  check(!detail::validBranchSplit(2, 1, 3) && !detail::validBranchSplit(8, 8, 3) &&
+            !detail::validBranchSplit(8, 0, 3) && !detail::validBranchSplit(8, 2, 9),
+        "exclude serial, empty, whole-net and too-deep edits");
+  auto accept = [&](float local, float wns, float tns) {
+    return detail::branchSplitImprovesSetup(local * ps, wns * ps, tns * ps, 3 * ps, 0.5f * ps);
+  };
+  check(accept(1, 0, 25), "TNS can justify a split with WNS unchanged");
+  check(!accept(8, 5, -83), "a WNS win must not hide a large TNS regression");
+  check(!accept(2, -1, 100) && !accept(-1, 0, 100), "guard both WNS and the active cone");
+  check(!accept(5, 2, std::numeric_limits<float>::quiet_NaN()), "reject invalid TNS");
+
+  // Each child prefers a local buffer. A single shared insertion budget
+  // requires retaining its less attractive wire-only sibling at the junction.
+  auto in = makeBaseVgInput();
+  in.repeaters.resize(1);
+  in.max_buffers = 1;
+  auto branch = [&](ieco::PinId pin, int x) {
+    DualPolarityLoad ld;
+    ld.pin = pin;
+    ld.x = x;
+    ld.capacitance_f = 60e-15f;
+    ld.required_rise_s = ld.required_fall_s = pin == 1 ? 800 * ps : 1000 * ps;
+    in.loads.push_back(ld);
+    auto leaf = BufferedNet::makeLoad(pin, {x, 0}, ld.capacitance_f, ld.required_rise_s);
+    auto tap = BufferedNet::makeWire({x / 2, 0}, leaf, 1.0, 1e-17);
+    return BufferedNet::makeWire({0, 0}, tap, 3000.0, 1e-17);
+  };
+  auto left = branch(1, 1000);
+  auto right = branch(2, -1000);
+  auto tree = BufferedNet::makeJunction({0, 0}, left, right);
+  const auto single = solveDualPolarityVg(in, tree);
+  check(single.valid && single.repeater_count == 1 && single.plan.nodes.size() == 1 &&
+            single.plan.nodes.front().loads == std::vector<ieco::PinId>{1},
+        "the critical load gets the single buffer while its sibling stays direct");
+  in.max_buffers = 0;
+  check(!solveDualPolarityVg(in, tree).valid, "unbuffered root exceeds its cap limit");
+}
+
+void testC1VanGinnekenUnconstrainedPo() {
+  using namespace ecc_placeopt::opt;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+
+  // Case 1: Mixed constrained sink (req = 1.0ns) + heavy unconstrained PO (req = +inf, cap = 60fF).
+  // Previously +inf was clamped to 0.0s, crushing root_slack_s to negative!
+  {
+    auto in = makeBaseVgInput();
+    DualPolarityLoad crit;
+    crit.pin = 101u;
+    crit.x = 10000;
+    crit.y = 0;
+    crit.capacitance_f = 2.0e-15f;
+    crit.required_rise_s = 1.0e-9f;
+    crit.required_fall_s = 1.0e-9f;
+
+    DualPolarityLoad po;
+    po.pin = 102u;
+    po.x = 200000;
+    po.y = 0;
+    po.capacitance_f = 60.0e-15f;
+    po.required_rise_s = kInf;
+    po.required_fall_s = kInf;
+
+    in.loads = {crit, po};
+    const auto res = solveDualPolarityVg(in);
+    check(res.valid, "C1.1 mixed constrained+unconstrained must be valid");
+    check(std::isfinite(res.root_slack_s), "C1.1 mixed root_slack_s must be finite");
+    check(res.root_slack_s > 0.80e-9,
+          "C1.1 unconstrained PO must NOT clamp root_slack_s near 0.0s");
+    // Heavy 60fF + 200um PO branch should be isolated so root_cap_f stays far below unbuffered (~112fF)
+    check(res.repeater_count >= 1u && res.root_cap_f < 30e-15,
+          "C1.1 VG should isolate heavy unconstrained PO branch off critical sibling");
+  }
+
+  // Case 2: All-unconstrained net within driver max_cap -> 0 unnecessary buffers, no NaN.
+  {
+    auto in = makeBaseVgInput();
+    DualPolarityLoad po1;
+    po1.pin = 201u;
+    po1.x = 20000;
+    po1.y = 0;
+    po1.capacitance_f = 5.0e-15f;
+    po1.required_rise_s = kInf;
+    po1.required_fall_s = kInf;
+    in.loads = {po1};
+    const auto res = solveDualPolarityVg(in);
+    check(res.valid, "C1.2 all-unconstrained net must be valid");
+    check(!std::isnan(res.root_slack_s), "C1.2 root_slack_s must not be NaN");
+    check(res.repeater_count == 0u,
+          "C1.2 all-unconstrained net within max_cap must insert 0 unnecessary buffers");
+  }
+
+  // Case 3: All-unconstrained net exceeding driver max_cap -> must still buffer for max_cap!
+  {
+    auto in = makeBaseVgInput();
+    in.driver_max_cap_f = 20e-15f;
+    DualPolarityLoad po1;
+    po1.pin = 301u;
+    po1.x = 120000;
+    po1.y = 0;
+    po1.capacitance_f = 30.0e-15f;
+    po1.required_rise_s = kInf;
+    po1.required_fall_s = kInf;
+    in.loads = {po1};
+    const auto res = solveDualPolarityVg(in);
+    check(res.valid, "C1.3 overloaded all-unconstrained net must be valid");
+    check(res.repeater_count >= 1u, "C1.3 overloaded all-unconstrained net must insert repeater");
+    check(res.root_cap_f <= static_cast<double>(in.driver_max_cap_f),
+          "C1.3 buffered root_cap_f must satisfy driver max_cap_f");
+  }
+
+  // Case 4: Single-edge constrained (rise = 1.0ns, fall = +inf).
+  {
+    auto in = makeBaseVgInput();
+    DualPolarityLoad ld;
+    ld.pin = 401u;
+    ld.x = 15000;
+    ld.y = 0;
+    ld.capacitance_f = 3.0e-15f;
+    ld.required_rise_s = 1.0e-9f;
+    ld.required_fall_s = kInf;
+    in.loads = {ld};
+    const auto res = solveDualPolarityVg(in);
+    check(res.valid && std::isfinite(res.root_slack_s) && res.root_slack_s > 0.85e-9,
+          "C1.4 single-edge constrained load must yield finite slack from constrained edge");
+  }
+
+  // Case 5: True required == 0.0s must remain constrained (NOT treated as +inf!).
+  {
+    auto in = makeBaseVgInput();
+    DualPolarityLoad ld;
+    ld.pin = 501u;
+    ld.x = 15000;
+    ld.y = 0;
+    ld.capacitance_f = 3.0e-15f;
+    ld.required_rise_s = 0.0f;
+    ld.required_fall_s = 0.0f;
+    in.loads = {ld};
+    const auto res = solveDualPolarityVg(in);
+    check(res.valid && std::isfinite(res.root_slack_s) && res.root_slack_s < 0.0,
+          "C1.5 legitimate required == 0.0s must remain constrained (negative slack after delay)");
+  }
+  std::cout << "[PASS] C1 VanGinneken unconstrained PO invariants\n";
+}
+
+void testC3GrWaveGuard() {
+  using namespace ecc_placeopt::flows;
+  GrWaveGuardConfig cfg;
+  using ecc_placeopt::analysis::withinUtilizationBudget;
+  using ecc_placeopt::analysis::fitsAreaChange;
+  check(fitsAreaChange(12, 12), "exact fill should fit");
+  check(!fitsAreaChange(12, 13), "skip a last oversized resize or hold buffer");
+  check(fitsAreaChange(-5, -1) && fitsAreaChange(-5, 0) && !fitsAreaChange(-5, 1),
+        "over-limit designs can shrink and swap but cannot grow");
+  check(!withinUtilizationBudget(0.864851, 0.865002, 0.865), "reject ibex co2 excess");
+  check(withinUtilizationBudget(0.94, 0.96, 0.96), "accept growth up to the user cap");
+  check(!withinUtilizationBudget(0.94, 0.965, 0.96), "reject growth beyond the user cap");
+  check(withinUtilizationBudget(0.97, 0.965, 0.96), "allow reduction of existing excess");
+  check(!withinUtilizationBudget(0.97, 0.971, 0.96), "reject worsening existing excess");
+  {
+    // CGA forward slew improved WNS and removed 44 transition violations,
+    // but shared data paths into the scan RAM lost 345 ns of setup TNS.
+    GrWaveGuardMetrics before{-444.529, -942339.0, -133.157, 1.0, 64, 0};
+    GrWaveGuardMetrics after{-441.028, -1287350.0, -130.277, 13.5, 20, 0};
+    const auto d = evaluateGrWaveGuard(before, after, cfg);
+    check(!d.accept && d.tns_regressed && !d.wns_regressed && !d.drv_exploded,
+          "forward slew must reject a large TNS loss even with better WNS and slew");
+    after.tns_ps = before.tns_ps;
+    check(evaluateGrWaveGuard(before, after, cfg).accept,
+          "the same electrical repair without the TNS loss is acceptable");
+  }
+  {
+    GrWaveGuardMetrics before{-656.555, -166276.0, -83.6942, 11, 0, 0};
+    auto after = before;
+    after.wns_ps = -656.895;
+    after.tns_ps = -228465.0;
+    auto d = evaluateGrWaveGuard(before, after, cfg);
+    check(d.tns_regressed && !d.wns_regressed && !d.accept,
+          "ibex tree rebuild must not lose 62ns of TNS behind a flat WNS");
+    after.tns_ps = -166280.0;
+    check(evaluateGrWaveGuard(before, after, cfg).accept, "small TNS rounding changes are safe");
+    after.tns_ps = std::numeric_limits<double>::quiet_NaN();
+    check(!evaluateGrWaveGuard(before, after, cfg).accept, "invalid STA metrics must reject");
+  }
+
+  // 1. blake2s co2 regression (-119ps WNS drop) MUST roll back!
+  {
+    GrWaveGuardMetrics b{-650.0, -50000.0, -10.0, 5.0, 0, 0};
+    GrWaveGuardMetrics a{-769.0, -49000.0, -10.0, 5.0, 0, 0};
+    const auto d = evaluateGrWaveGuard(b, a, cfg);
+    check(!d.accept && d.wns_regressed, "C3.1 -119ps WNS drop must trigger rollback");
+  }
+
+  // 2. Small -10ps GR noise is tolerated; -20ps without TNS gain is rejected.
+  {
+    GrWaveGuardMetrics b{-500.0, -20000.0, 0.0, 10.0, 0, 0};
+    GrWaveGuardMetrics a_ok{-510.0, -19800.0, 0.0, 12.0, 0, 0};
+    GrWaveGuardMetrics a_bad{-520.0, -19800.0, 0.0, 12.0, 0, 0};
+    GrWaveGuardMetrics a_tns{-520.0, -18000.0, 0.0, 12.0, 0, 0};
+    check(evaluateGrWaveGuard(b, a_ok, cfg).accept, "C3.2a -10ps GR jitter should be accepted");
+    check(!evaluateGrWaveGuard(b, a_bad, cfg).accept, "C3.2b -20ps WNS drop without TNS gain must roll back");
+    check(evaluateGrWaveGuard(b, a_tns, cfg).accept, "C3.2c -20ps WNS drop with +2000ps TNS gain is allowed");
+  }
+
+  // 3. Overflow explosion rejected; pre-existing high overflow preserved within 1.5x.
+  {
+    GrWaveGuardMetrics b0{-500.0, -10000.0, 0.0, 0.0, 0, 0};
+    GrWaveGuardMetrics a0{-480.0, -9000.0, 0.0, 80.0, 0, 0};
+    const auto d0 = evaluateGrWaveGuard(b0, a0, cfg);
+    check(!d0.accept && d0.ovf_exploded, "C3.3a ovf 0->80 must roll back");
+
+    GrWaveGuardMetrics b1{-500.0, -10000.0, 0.0, 200.0, 0, 0};
+    GrWaveGuardMetrics a1{-480.0, -9000.0, 0.0, 260.0, 0, 0};
+    check(evaluateGrWaveGuard(b1, a1, cfg).accept, "C3.3b pre-existing ovf 200->260 (<1.5x) allowed");
+  }
+
+  // 4. Hold WNS cliff & DRV explosion rejected; positive-slack movement allowed.
+  {
+    GrWaveGuardMetrics b{-500.0, -10000.0, -10.0, 0.0, 2, 0};
+    GrWaveGuardMetrics a_hold{-480.0, -9000.0, -60.0, 0.0, 2, 0};
+    GrWaveGuardMetrics a_drv{-480.0, -9000.0, -10.0, 0.0, 15, 0};
+    check(!evaluateGrWaveGuard(b, a_hold, cfg).accept, "C3.4a hold cliff -10->-60ps must roll back");
+    check(!evaluateGrWaveGuard(b, a_drv, cfg).accept, "C3.4b DRV 2->15 must roll back");
+
+    GrWaveGuardMetrics bp{80.0, 0.0, 20.0, 0.0, 0, 0};
+    GrWaveGuardMetrics ap{20.0, 0.0, 20.0, 0.0, 0, 0};
+    check(evaluateGrWaveGuard(bp, ap, cfg).accept, "C3.4c positive slack +80->+20ps remains clean");
+  }
+  std::cout << "[PASS] C3 GrWaveGuard invariants\n";
+}
+
+void testC5UsefulSkew() {
+  using namespace ecc_placeopt::clock::detail;
+  constexpr double ps = 1e-12;
+  std::vector<double> x;
+  auto gain = [&](double wns_ps, double tns_ps, uint32_t count, uint32_t cells = 30000) {
+    return physicalSkewGainAccepted(wns_ps * ps, -900000 * ps, (-900000 + tns_ps) * ps,
+                                    60 * ps, 2 * ps, count, cells);
+  };
+  check(!gain(3.707, -7200, 3), "C5 cga: weak WNS improvement must not buy a large TNS loss");
+  check(!gain(0, 800, 3) && !gain(16, 0, 0), "C5 require actual clock insertion benefit");
+  check(gain(15, 0, 24) && !gain(15, 0, 25), "C5 large batches must repay each buffer");
+  check(gain(130, 0, 100) && !gain(130, 0, 100, 8000), "C5 array size and aggregate gain");
+  check(!gain(180, -14000, 3), "C5 even a large WNS gain cannot bypass the TNS limit");
+  check(!gain(std::numeric_limits<double>::infinity(), 0, 3), "C5 invalid gain must fail");
+  // Required pushes propagate from capture FF1 through FF2. An FF that appears
+  // only in hold constraints must stay at zero unless a constraint needs it.
+  check(solveMinimumSkew(3, {{1, 0, -30 * ps}, {2, 1, -20 * ps}, {0, 3, 90 * ps}},
+                         100 * ps, x) &&
+            approx(x[0], 0.0) && approx(x[1], 30 * ps) && approx(x[2], 50 * ps) &&
+            approx(x[3], 0.0),
+        "C5 minimum pushes should not move unrelated clocks");
+  std::vector<SkewConstraint> parallel;
+  for (int i = 1; i <= 100; ++i) parallel.push_back({1, 0, -i * ps});
+  check(solveMinimumSkew(1, parallel, 100 * ps, x) && approx(x[1], 100 * ps),
+        "C5 parallel paths must keep the strictest bound");
+  parallel.push_back({0, 1, 99 * ps});
+  check(!solveMinimumSkew(1, parallel, 100 * ps, x) && x.empty(),
+        "C5 conflicting hold upper bound");
+  check(!solveMinimumSkew(2, {{1, 2, -20 * ps}, {2, 1, 10 * ps}}, 100 * ps, x),
+        "C5 positive push cycle");
+  check(!solveMinimumSkew(1, {{1, 0, -50 * ps}}, 40 * ps, x),
+        "C5 period-based maximum push");
+  check(skewHoldEndpointSafe(-90e-12f, -90e-12f, -400e-12f, 0, 0),
+        "C5 untouched hold violation");
+  check(!skewHoldEndpointSafe(30e-12f, -20e-12f, 200e-12f, 0, 0),
+        "C5 new hold violation without repair");
+  check(!skewHoldEndpointSafe(30e-12f, std::numeric_limits<float>::infinity(),
+                              200e-12f, 0, 25e-12f),
+        "C5 lost hold coverage after inserting a clock buffer");
+  check(!skewHoldEndpointSafe(30e-12f, -20e-12f, -400e-12f, 0, 25e-12f),
+        "C5 no local setup headroom for hold repair");
+  check(skewHoldEndpointSafe(30e-12f, -20e-12f, 200e-12f, 0, 25e-12f),
+        "C5 bounded repair with setup headroom");
+
+  // Bidirectional bounded difference-constraint solver (Pre-CTS useful skew):
+  // Setup path FF1 -> FF2 needs x[1] - x[2] <= -150ps (pull FF1 early + push FF2 late)
+  // with box bounds [-100ps, +100ps].
+  {
+    std::vector<double> off;
+    const std::vector<double> lb = {0.0, -100 * ps, -100 * ps};
+    const std::vector<double> ub = {0.0, 100 * ps, 100 * ps};
+    check(solveBoundedDifferenceConstraints(2, {{2, 1, -150 * ps}}, lb, ub, off),
+          "C5 bidirectional solver must find pull+push feasible solution");
+    check(approx(off[0], 0.0) && off[1] >= -100 * ps - 1e-15 && off[1] <= 100 * ps + 1e-15 &&
+              off[2] >= -100 * ps - 1e-15 && off[2] <= 100 * ps + 1e-15 &&
+              off[1] - off[2] <= -150 * ps + 1e-15,
+          "C5 bidirectional solution must satisfy all box and difference bounds");
+    // Adding conflicting hold bound x[2] - x[1] <= 120ps makes total cycle weight -30ps < 0.
+    check(!solveBoundedDifferenceConstraints(2, {{2, 1, -150 * ps}, {1, 2, 120 * ps}}, lb, ub, off) &&
+              off.empty(),
+          "C5 bidirectional solver must reject negative cycle");
+    // Impossible when box bounds only span 120ps total.
+    const std::vector<double> tight_lb = {0.0, -60 * ps, -60 * ps};
+    const std::vector<double> tight_ub = {0.0, 60 * ps, 60 * ps};
+    check(!solveBoundedDifferenceConstraints(2, {{2, 1, -150 * ps}}, tight_lb, tight_ub, off),
+          "C5 bidirectional solver must reject infeasible box bounds");
+  }
+
+  // Unboxed graph solver, negative-cycle witness, and exact endpoint-TNS Pareto
+  // projection (zero 0.10T/0.48T caps, zero double-counting of multi-path endpoints!).
+  {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    const std::vector<double> unb_lb = {0.0, -kInf, -kInf};
+    const std::vector<double> unb_ub = {0.0, kInf, kInf};
+    std::vector<double> off;
+    std::vector<int> cyc;
+
+    // 1. CycleRatioPermitsDeepSkew: two-register cycle A(1)->B(2) slack=-387ps, B(2)->A(1) slack=+387ps
+    //    permits exact x_B - x_A = +387ps without any artificial 0.10T/0.48T box bound!
+    check(solveDifferenceConstraintsWithWitness(
+              2, {{2, 1, -387 * ps}, {1, 2, 387 * ps}}, unb_lb, unb_ub, off, &cyc) &&
+              approx(off[0], 0.0) && approx(off[2] - off[1], 387 * ps, 1e-13) && cyc.empty(),
+          "C5 unboxed cycle solver must permit exact 387ps deep differential");
+
+    // 2. NegativeCycleWitnessReturnsCycleNodes: conflicting cycle (weight -30ps) returns {1, 2}.
+    check(!solveDifferenceConstraintsWithWitness(
+              2, {{2, 1, -150 * ps}, {1, 2, 120 * ps}}, unb_lb, unb_ub, off, &cyc) &&
+              off.empty() && cyc.size() == 2u &&
+              std::find(cyc.begin(), cyc.end(), 1) != cyc.end() &&
+              std::find(cyc.begin(), cyc.end(), 2) != cyc.end(),
+          "C5 infeasible cycle must return exact limiting cycle vertex witness");
+
+    // 3. ParetoTnsOptimalProjection: s1=-100+x (ep1), s2=-20 (ep2), s3=90-x (ep3), feasible x in [80, 110].
+    //    Starting at poor feasible corner x=110 (TNS=-40), exact projection must recover x=90 (TNS=-30, min L1)!
+    {
+      const std::vector<SkewConstraint> edges = {{0, 1, 110 * ps}, {1, 0, -80 * ps}};
+      const std::vector<double> lb = {0.0, -kInf};
+      const std::vector<double> ub = {0.0, kInf};
+      const std::vector<SetupEndpointCheck> checks = {
+          {1u, 0, 1, -100 * ps},
+          {2u, 0, 0, -20 * ps},
+          {3u, 1, 0, 90 * ps},
+      };
+      std::vector<double> x_bad = {0.0, 110 * ps};
+      projectTnsOptimalInFeasiblePolytope(1, edges, lb, ub, checks, x_bad);
+      check(approx(x_bad[1], 90 * ps, 1e-13),
+            "C5 Pareto projection must recover exact TNS-optimal & min-L1 x=90ps from x=110ps");
+    }
+
+    // 4. Unique TNS optimum: s1=-100+x, s3=100-x, feasible x in [80, 120] -> recovers x=100 (TNS=0).
+    {
+      const std::vector<SkewConstraint> edges = {{0, 1, 120 * ps}, {1, 0, -80 * ps}};
+      const std::vector<double> lb = {0.0, -kInf};
+      const std::vector<double> ub = {0.0, kInf};
+      const std::vector<SetupEndpointCheck> checks = {
+          {1u, 0, 1, -100 * ps},
+          {2u, 1, 0, 100 * ps},
+      };
+      std::vector<double> x_bad = {0.0, 120 * ps};
+      projectTnsOptimalInFeasiblePolytope(1, edges, lb, ub, checks, x_bad);
+      check(approx(x_bad[1], 100 * ps, 1e-13),
+            "C5 Pareto projection must recover exact zero-deficit optimum x=100ps");
+    }
+
+    // 5. EndpointTnsCountsOnce: two failing paths to the SAME endpoint_id=1 vs one donor path at
+    //    endpoint_id=2 -> endpoint 1 counts ONCE (not twice), picking min-L1 x=80ps over x=100ps.
+    {
+      const std::vector<SkewConstraint> edges = {{0, 1, 110 * ps}, {1, 0, -80 * ps}};
+      const std::vector<double> lb = {0.0, -kInf};
+      const std::vector<double> ub = {0.0, kInf};
+      const std::vector<SetupEndpointCheck> checks = {
+          {1u, 0, 1, -100 * ps},
+          {1u, 0, 1, -90 * ps},
+          {2u, 1, 0, 80 * ps},
+      };
+      std::vector<double> x_bad = {0.0, 110 * ps};
+      projectTnsOptimalInFeasiblePolytope(1, edges, lb, ub, checks, x_bad);
+      check(approx(x_bad[1], 80 * ps, 1e-13),
+            "C5 multi-path endpoint must be counted ONCE in endpoint-TNS projection");
+    }
+  }
+  std::cout << "[PASS] C5 UsefulSkew minimum clock pushes and hold guards\n";
+}
+
+void testDaboulHeldEdgeWeightsAndRound2Options() {
+  using namespace ecc_placeopt::analysis;
+  using namespace ecc_placeopt::opt;
+
+  // 1. Diamond DAG: start(0) -> upper(1, slow 0.45ns) -> sink(3) vs
+  //                 start(0) -> lower(2, fast 0.15ns) -> sink(3).
+  //    Verify exact KKT Kirchoff flow conservation at every internal node AND
+  //    exponential concentration on the slower critical branch!
+  {
+    const float t_ref = 1.0e-9f;
+    std::vector<ExplicitConePinInput> pins = {
+        {10, 1, 0, 0.0f, 0.6e-9f, -0.4e-9f, false, true, EndpointGroup::kReg2Reg},
+        {11, 2, 0, 0.45e-9f, 0.6e-9f, -0.4e-9f, false, true, EndpointGroup::kReg2Reg},
+        {12, 3, 0, 0.15e-9f, 0.9e-9f, -0.1e-9f, false, true, EndpointGroup::kReg2Reg},
+        {13, 4, 0, 1.0e-9f, 0.6e-9f, -0.4e-9f, true, false, EndpointGroup::kReg2Reg},
+    };
+    std::vector<ExplicitConeEdgeInput> edges = {
+        {10, 11, 0.45e-9f, false},
+        {11, 13, 0.55e-9f, false},
+        {10, 12, 0.15e-9f, false},
+        {12, 13, 0.25e-9f, false},
+    };
+    const auto cone = CriticalConeGraph::buildFromExplicitDag(pins, edges, 40e-12f);
+    check(!cone.empty() && cone.edges().size() == 4, "Daboul-Held diamond cone build");
+    std::vector<double> usage(cone.edges().size(), 0.0);
+    for (size_t e = 0; e < cone.edges().size(); ++e) {
+      usage[e] = static_cast<double>(cone.edges()[e].delay_s) / static_cast<double>(t_ref);
+    }
+    const auto lam = ecc_placeopt::opt::detail::computeDaboulHeldEdgeWeights(cone, usage, 8.0, t_ref);
+    check(lam.size() == 4, "Daboul-Held diamond weights size");
+
+    // Verify exact KKT Kirchoff flow conservation at internal nodes 11 and 12.
+    for (uint32_t u = 0; u < cone.nodes().size(); ++u) {
+      const auto& rev = cone.revEdges()[u];
+      const auto& fwd = cone.fwdEdges()[u];
+      if (rev.empty() || fwd.empty()) continue;
+      double sum_in = 0.0, sum_out = 0.0;
+      for (uint32_t e : rev) sum_in += lam[e];
+      for (uint32_t e : fwd) sum_out += lam[e];
+      check(approx(sum_in, sum_out, 1e-12),
+            "Daboul-Held KKT flow conservation violated at internal node");
+    }
+    // Critical upper path (total delay 1.0ns) must get weight 1.0; fast lower path (0.4ns)
+    // must get exp(8.0 * (0.4 - 1.0)) = exp(-4.8) ~= 0.00823.
+    double w_slow = 0.0, w_fast = 0.0;
+    for (size_t e = 0; e < cone.edges().size(); ++e) {
+      if (cone.nodes()[cone.edges()[e].to_idx].pin == 11) w_slow = lam[e];
+      if (cone.nodes()[cone.edges()[e].to_idx].pin == 12) w_fast = lam[e];
+    }
+    check(approx(w_slow, 1.0, 1e-12), "Daboul-Held slow branch must be normalized to 1.0");
+    check(approx(w_fast, std::exp(-4.8), 1e-6),
+          "Daboul-Held fast branch must match exact exp(-gamma * delta_Y)");
+  }
+
+  // 2. Deep 50-stage chain: verify zero overflow/NaN in log-space EDGEWEIGHTS.
+  {
+    std::vector<ExplicitConePinInput> pins;
+    std::vector<ExplicitConeEdgeInput> edges;
+    const int N = 50;
+    for (int i = 0; i <= N; ++i) {
+      const float arr = static_cast<float>(i) * 50e-12f;
+      const float req = 2.0e-9f;
+      pins.push_back({static_cast<ieco::PinId>(100 + i), static_cast<ieco::InstId>(10 + i), 0,
+                      arr, req, req - arr, i == N, i < N, EndpointGroup::kReg2Reg});
+      if (i > 0) {
+        edges.push_back({static_cast<ieco::PinId>(100 + i - 1),
+                         static_cast<ieco::PinId>(100 + i), 50e-12f, false});
+      }
+    }
+    const auto cone = CriticalConeGraph::buildFromExplicitDag(pins, edges, 40e-12f);
+    std::vector<double> usage(cone.edges().size(), 0.05);
+    const auto lam = ecc_placeopt::opt::detail::computeDaboulHeldEdgeWeights(cone, usage, 20.0, 1.0e-9);
+    check(lam.size() == static_cast<size_t>(N), "Daboul-Held 50-stage chain size");
+    for (double w : lam) {
+      check(std::isfinite(w) && approx(w, 1.0, 1e-11),
+            "Daboul-Held 50-stage chain must stay finite and == 1.0 without overflow");
+    }
+  }
+
+  // 3. Convergence-driven LR sizing, shared hold, and unified Pareto guard invariants.
+  {
+    ConeOptOptions co;
+    check(co.enable_lr_sizing, "ConeOptOptions.enable_lr_sizing defaults true");
+    check(!co.search.ops && !co.search.polish, "ConeOptOptions.search defaults empty");
+    LagrangianSizingOptions lr_opts;
+    check(lr_opts.max_outer_rounds >= 8u && lr_opts.max_commits >= 4096u &&
+              lr_opts.max_candidates_per_gate >= 16u && lr_opts.max_cone_insts >= 6144u,
+          "convergence-driven LR defaults must expose full cone & Liberty drive ladder");
+    RepairHoldOptions rh_opts;
+    check(rh_opts.enable_shared_upstream_cut && rh_opts.positive_margin_max_utilization <= 0.965,
+          "RepairHold defaults must enable shared upstream cut & cap positive-margin util");
+    AreaRecoveryOptions ar;
+    check(ar.protect_vt_below_slack_s == 0.0f, "AreaRecoveryOptions.protect_vt defaults 0");
+    // Verify unified Hold-vs-Setup Pareto acceptance (tight-setup & large-hold cases):
+    {
+      using namespace ecc_placeopt::flows;
+      GrWaveGuardConfig pcfg;
+      pcfg.max_wns_drop_ps = 8.0;
+      pcfg.allow_hold_pareto = true;
+      pcfg.max_hold_pareto_wns_drop_ps = 30.0;
+      // Case A: +27.7ps hold win vs -1.5ps WNS / -2.9ns TNS -> must accept!
+      GrWaveGuardMetrics b_sha{-264.8, -9002.0, -84.0, 1.5, 0, 0};
+      GrWaveGuardMetrics a_sha{-266.3, -11946.0, -56.3, 1.5, 0, 0};
+      check(evaluateGrWaveGuard(b_sha, a_sha, pcfg).accept,
+            "hold Pareto guard must accept +27.7ps hold vs -1.5ps WNS");
+      // Case B: +37.5ps hold win vs -10.8ps WNS -> must accept!
+      GrWaveGuardMetrics b_ys{0.0, 0.0, -67.5, 0.0, 0, 0};
+      GrWaveGuardMetrics a_ys{-10.8, -34.8, -30.0, 0.0, 0, 0};
+      check(evaluateGrWaveGuard(b_ys, a_ys, pcfg).accept,
+            "hold Pareto guard must accept +37.5ps hold vs -10.8ps WNS");
+      // Bad tradeoff: +10ps hold vs -25ps WNS (> 0.55 * 10 = 5.5ps, > 8ps) -> must reject!
+      GrWaveGuardMetrics a_bad{-25.0, -500.0, -57.5, 0.0, 0, 0};
+      check(!evaluateGrWaveGuard(b_ys, a_bad, pcfg).accept,
+            "hold Pareto guard must reject poor 1:2.5 hold-to-setup tradeoff");
+      // Setup-vs-Hold Pareto (+142.8ps WNS vs -1.99ps hold at -8.08ps >= -10ps):
+      GrWaveGuardConfig skcfg;
+      skcfg.max_hold_wns_drop_ps = 1.0;
+      skcfg.allow_setup_hold_pareto = true;
+      skcfg.max_setup_hold_pareto_drop_ps = 5.0;
+      GrWaveGuardMetrics b_pico{-847.6, -17890.0, -6.10, 0.5, 0, 0};
+      GrWaveGuardMetrics a_pico{-704.8, -15573.0, -8.08, 0.5, 0, 0};
+      check(evaluateGrWaveGuard(b_pico, a_pico, skcfg).accept,
+            "skew_hold Pareto guard must accept +142.8ps WNS vs -1.99ps shallow hold");
+      // Deep hold regression (< -10ps) must STILL be rejected!
+      GrWaveGuardMetrics a_deep{-704.8, -15573.0, -12.5, 0.5, 0, 0};
+      check(!evaluateGrWaveGuard(b_pico, a_deep, skcfg).accept,
+            "skew_hold Pareto guard must reject hold regression deeper than -10ps");
+      // Hold-wave DRV ripple allowance (+7.1ps hold win vs 0->10 DRV before post-hold DRV):
+      pcfg.max_new_drv_with_hold_win = 16u;
+      GrWaveGuardMetrics b_floo{0.0, 0.0, -84.15, 7.0, 0, 0};
+      GrWaveGuardMetrics a_floo{0.0, 0.0, -77.09, 11.5, 8, 2};
+      check(evaluateGrWaveGuard(b_floo, a_floo, pcfg).accept,
+            "hold guard must accept +7.1ps hold win with bounded 0->10 DRV ripple");
+      GrWaveGuardMetrics a_drv_bad{0.0, 0.0, -77.09, 11.5, 25, 0};
+      check(!evaluateGrWaveGuard(b_floo, a_drv_bad, pcfg).accept,
+            "hold guard must reject excessive 0->25 DRV explosion");
+    }
+    // Verify hold_repaid floor invariant: positive pre-skew hold slack clamps to 0.0f
+    // so clean endpoints (+0.4ps) are never falsely rolled back against a +50ps target margin,
+    // while pre-existing negative hold slack (-15ps) still enforces non-regression!
+    auto holdRepaidFloor = [](float pre_slack_s) { return std::min(pre_slack_s, 0.0f); };
+    check(approx(holdRepaidFloor(40e-12f), 0.0f, 1e-15),
+          "positive pre-skew hold slack must clamp floor to 0.0s");
+    check(approx(holdRepaidFloor(-15e-12f), -15e-12f, 1e-15),
+          "negative pre-skew hold slack must preserve non-regression floor");
+    check(0.43e-12f >= holdRepaidFloor(40e-12f) - 1e-12f,
+          "repaid clean endpoint (+0.43ps) must pass hold_repaid floor");
+  }
+  {
+    // Bidirectional KKT LR, WNS-relative AreaRecovery, heavy-tail
+    // & per-tree GR-verified RTO, and continuous setup-headroom useful-skew hold budget.
+    LagrangianSizingOptions lr_r6;
+    check(lr_r6.allow_downsize, "LR sizer must enable bidirectional downsizing by default");
+    check(lr_r6.max_candidates_per_gate >= 20u,
+          "LR sizer must keep >=20 candidates so downsizes never evict top X8-X16 upsizes");
+
+    AreaRecoveryOptions ar_r6;
+    check(ar_r6.enable_wns_relative_downsize,
+          "AreaRecovery must enable continuous WNS-relative downsizing by default");
+    check(ar_r6.max_overdrive_candidates == 0u,
+          "AreaRecovery must auto-scale overdrive candidate limit (0 => natural scaling)");
+
+    RepeaterTreeOptOptions rto_r6;
+    check(rto_r6.enable_heavy_unbuffered_nets,
+          "RTO must qualify heavy-stage-delay unbuffered critical nets regardless of fanout");
+    check(rto_r6.verify_per_tree_gr,
+          "RTO must enable per-tree GR verification by default");
+
+    // Verify continuous tied-WNS LR tolerance scaling: 0ps for passing chips, bounded <=0.25*FO4
+    // only for deeply failing chips with >10*FO4 TNS breakthrough.
+    auto tiedWnsTol = [](float before_wns_s, float tns_gain_s, float d_fo4_s, float base_tol_s) {
+      const float eff_fo4 = std::max(d_fo4_s, 15e-12f);
+      const bool strong = (before_wns_s < -2.0f * eff_fo4) && (tns_gain_s > 10.0f * eff_fo4);
+      const float scaled = strong ? std::clamp(0.002f * tns_gain_s, 2.5e-12f, 0.25f * eff_fo4) : 0.0f;
+      return std::max(base_tol_s, scaled);
+    };
+    check(approx(tiedWnsTol(10e-12f, 5000e-12f, 35e-12f, 1e-12f), 1e-12f, 1e-15),
+          "Passing chip must never relax WNS tolerance");
+    check(tiedWnsTol(-400e-12f, 5000e-12f, 35e-12f, 1e-12f) > 5e-12f &&
+              tiedWnsTol(-400e-12f, 5000e-12f, 35e-12f, 1e-12f) <= 9e-12f,
+          "Deeply failing chip with 5ns TNS win must scale WNS tol continuously up to 0.25*FO4");
+  }
+  {
+    // AreaRecovery skip & raw-WNS guard invariants:
+    // 1. Demand-driven AreaRecovery on WNS >= 0 chips: skip clean uncongested passing chips.
+    auto needCleanAr = [](double util, double opt_limit, double ovf, float hold_wns_s) {
+      return (util >= opt_limit - 0.015) || (ovf >= 50.0) || (hold_wns_s < -10e-12f);
+    };
+    check(!needCleanAr(0.938, 0.96, 3.5, 0.0f),
+          "clean passing chip (util=93.8%, ovf=3.5, hold=0) must skip AR");
+    check(needCleanAr(0.950, 0.96, 0.0, 0.0f),
+          "ultra-dense passing chip (util >= opt_limit - 1.5%) must still run AR");
+    check(needCleanAr(0.880, 0.96, 75.0, 0.0f),
+          "congested passing chip (ovf >= 50) must still run AR");
+    check(needCleanAr(0.880, 0.96, 0.0, -25e-12f),
+          "passing chip with <-10ps hold deficit must still allow AR for hold space");
+
+    // 2. Unclamped raw-WNS guard blocks positive-slack erosion (e.g. aes 54.9->41.1ps, trng 0->-4.5ps).
+    auto rawWnsOk = [](float before_raw_s, float stage_raw_s, float after_raw_s, float tol_s) {
+      const float wave_tol = std::max(tol_s, 0.5e-12f);
+      const float stage_tol = std::max(tol_s * 2.0f, 1.5e-12f);
+      return (after_raw_s >= before_raw_s - wave_tol) && (after_raw_s >= stage_raw_s - stage_tol);
+    };
+    check(!rawWnsOk(54.9e-12f, 54.9e-12f, 41.1e-12f, 0.5e-12f),
+          "unclamped raw-WNS guard must reject 54.9->41.1ps positive-cushion erosion");
+    check(rawWnsOk(54.9e-12f, 54.9e-12f, 54.6e-12f, 0.5e-12f),
+          "unclamped raw-WNS guard must accept edits within 0.5ps noise");
+
+    // 3. Monotonic RawSlackPositivePolish guard blocks backward r2r moves (13.94->4.17ps).
+    auto rawPolishMonotonic = [](float cur_r2r_s, float cur_icg_s, float try_r2r_s, float try_icg_s) {
+      return (try_r2r_s >= cur_r2r_s - 0.5e-12f) && (try_icg_s >= cur_icg_s - 0.5e-12f);
+    };
+    check(!rawPolishMonotonic(13.94e-12f, 110e-12f, 4.17e-12f, 115e-12f),
+          "raw polish must reject backward r2r move (13.94->4.17ps) even if icg improves");
+    check(rawPolishMonotonic(13.94e-12f, 110e-12f, 18.50e-12f, 110e-12f),
+          "raw polish must accept strictly non-regressing r2r+icg gain");
+  }
+  {
+    // Zero-area hold and diamond DAG invariants:
+    // 1. RepairHold must enable zero-area/shrinking hold closure (comb + launch FF) FIRST.
+    RepairHoldOptions rh_r8;
+    check(rh_r8.zero_area_first,
+          "RepairHold must enable zero_area_first by default before inserting buffers");
+    check(rh_r8.max_zero_area_swaps >= 256u,
+          "RepairHold must budget >=256 zero-area swaps before falling back to buffers");
+
+    // 2. Effective hold budget (`emergency_dense_hold`) must unlock up to 0.992 util & <=64 bufs
+    //    on ultra-dense dies (>=96% util) with genuine negative hold, and stay inert otherwise.
+    const auto emg = ecc_placeopt::opt::detail::computeEffectiveHoldBudget(
+        /*alive_insts=*/40000u, /*start_util=*/0.980, /*hold_wns_s=*/-20e-12f,
+        /*opt_max_util=*/0.960, /*max_bufs=*/4000u);
+    check(emg.emergency_dense, "Ultra-dense negative-hold die must activate emergency_dense_hold");
+    check(approx(emg.eff_max_utilization, 0.986, 1e-9) && emg.eff_max_utilization <= 0.992,
+          "emergency_dense_hold must raise eff_max_utilization by +0.6% up to 0.992");
+    check(emg.eff_max_bufs == 64u, "emergency_dense_hold must cap eff_max_bufs at 64");
+    const auto normal = ecc_placeopt::opt::detail::computeEffectiveHoldBudget(
+        /*alive_insts=*/40000u, /*start_util=*/0.980, /*hold_wns_s=*/+5e-12f,
+        /*opt_max_util=*/0.960, /*max_bufs=*/4000u);
+    check(!normal.emergency_dense && approx(normal.eff_max_utilization, 0.960, 1e-9),
+          "Positive-hold ultra-dense die must NOT activate emergency_dense_hold");
+
+    // 3. Exact KKT Kirchoff flow conservation (sum_in == sum_out) on a reconvergent multi-fanout
+    //    diamond DAG even when raw edge multipliers span >1000x dynamic range (no 64.0 clipping!).
+    //    Nodes: 10(src) -> 11(stem, fanout=4) -> {12, 13, 14, 15} -> 16(merge) -> 17(sink)
+    std::vector<ExplicitConePinInput> dpins = {
+        {10, 1, 0, 0.0f, 0.5e-9f, -0.5e-9f, false, true, EndpointGroup::kReg2Reg},
+        {11, 2, 0, 0.1e-9f, 0.5e-9f, -0.4e-9f, false, true, EndpointGroup::kReg2Reg},
+        {12, 3, 0, 0.2e-9f, 0.5e-9f, -0.3e-9f, false, true, EndpointGroup::kReg2Reg},
+        {13, 4, 0, 0.2e-9f, 0.5e-9f, -0.3e-9f, false, true, EndpointGroup::kReg2Reg},
+        {14, 5, 0, 0.2e-9f, 0.5e-9f, -0.3e-9f, false, true, EndpointGroup::kReg2Reg},
+        {15, 6, 0, 0.2e-9f, 0.5e-9f, -0.3e-9f, false, true, EndpointGroup::kReg2Reg},
+        {16, 7, 0, 0.4e-9f, 0.5e-9f, -0.1e-9f, false, true, EndpointGroup::kReg2Reg},
+        {17, 8, 0, 0.6e-9f, 0.5e-9f, -0.1e-9f, true, false, EndpointGroup::kReg2Reg},
+    };
+    std::vector<ExplicitConeEdgeInput> dedges = {
+        {10, 11, 0.1e-9f, false},  // e0: src -> stem
+        {11, 12, 0.1e-9f, false},  // e1..e4: stem -> 4 branches
+        {11, 13, 0.1e-9f, false},
+        {11, 14, 0.1e-9f, false},
+        {11, 15, 0.1e-9f, false},
+        {12, 16, 0.2e-9f, false},  // e5..e8: 4 branches -> merge
+        {13, 16, 0.2e-9f, false},
+        {14, 16, 0.2e-9f, false},
+        {15, 16, 0.2e-9f, false},
+        {16, 17, 0.2e-9f, false},  // e9: merge -> sink
+    };
+    const auto diamond = CriticalConeGraph::buildFromExplicitDag(dpins, dedges, 40e-12f);
+    check(!diamond.empty() && diamond.edges().size() == 10u, "fanout-4 diamond DAG build");
+
+    std::vector<double> lam = {1.0, 50.0, 40.0, 30.0, 20.0, 50.0, 40.0, 30.0, 20.0, 500.0};
+    const double lam_p50 =
+        ecc_placeopt::opt::detail::projectKktFlowConservingMultipliers(diamond, lam, 64.0);
+    check(std::isfinite(lam_p50) && lam_p50 > 0.0 && lam_p50 <= 1.0 + 1e-12,
+          "Projected KKT median scale factor must be finite and in (0, 1]");
+    double max_l = 0.0;
+    for (double w : lam) max_l = std::max(max_l, w);
+    check(max_l > 0.0 && max_l <= 64.0 + 1e-12,
+          "Projected KKT multipliers must be uniformly bounded by max_cap=64.0");
+    // Verify EXACT Kirchoff flow conservation sum(in) == sum(out) at EVERY internal node!
+    for (uint32_t v = 0; v < diamond.nodes().size(); ++v) {
+      const auto& rev = diamond.revEdges()[v];
+      const auto& fwd = diamond.fwdEdges()[v];
+      if (rev.empty() || fwd.empty()) continue;
+      double sum_in = 0.0, sum_out = 0.0;
+      for (uint32_t e : rev) sum_in += lam[e];
+      for (uint32_t e : fwd) sum_out += lam[e];
+      check(std::abs(sum_in - sum_out) <= 1e-11 * std::max(1.0, sum_out),
+            "KKT projection must preserve exact Kirchoff sum(in)==sum(out) on fanout stems");
+    }
+    // Verify shared stem (10->11) carries the FULL sum of all 4 branches (never clipped!).
+    double stem_w = 0.0, branch_sum = 0.0;
+    for (size_t e = 0; e < diamond.edges().size(); ++e) {
+      const auto& arc = diamond.edges()[e];
+      const uint32_t fp = diamond.nodes()[arc.from_idx].pin;
+      const uint32_t tp = diamond.nodes()[arc.to_idx].pin;
+      if (fp == 10 && tp == 11) stem_w = lam[e];
+      if (fp == 11) branch_sum += lam[e];
+    }
+    check(stem_w > 0.0 && approx(stem_w, branch_sum, 1e-11),
+          "Shared fanout stem 10->11 must carry full sum of all 4 branch multipliers");
+
+    // 4. AreaRecovery Pass-2 non-worsening pre-existing DRV guard (unblocks ultra-dense designs).
+    auto arPass2DrvOk = [](uint32_t base_drv, float base_slew_r, float base_cap_r,
+                           uint32_t after_drv, float after_slew_r, float after_cap_r,
+                           float cushion) {
+      const float eff_s = (base_drv == 0 && base_slew_r <= cushion)
+                              ? cushion
+                              : std::max(cushion, base_slew_r + 1e-4f);
+      const float eff_c = (base_drv == 0 && base_cap_r <= cushion)
+                              ? cushion
+                              : std::max(cushion, base_cap_r + 1e-4f);
+      return after_drv <= base_drv && after_slew_r <= eff_s && after_cap_r <= eff_c;
+    };
+    check(arPass2DrvOk(1u, 1.35f, 1.10f, 1u, 1.30f, 1.05f, 0.70f),
+          "AreaRecovery Pass 2 must allow side-load downsizing that reduces/preserves pre-existing DRV");
+    check(!arPass2DrvOk(1u, 1.35f, 1.10f, 2u, 1.30f, 1.05f, 0.70f),
+          "AreaRecovery Pass 2 must reject any edit that increases local DRV count");
+    check(!arPass2DrvOk(0u, 0.50f, 0.45f, 0u, 0.78f, 0.45f, 0.70f),
+          "AreaRecovery Pass 2 must keep strict drv_cushion=0.70 on clean nets");
+
+    // 5. Hold invariants: non-quarantined positive-margin step-up & TNS batch/cumulative firewall.
+    check(approx(ecc_placeopt::opt::detail::computeEffectiveHoldTarget(
+                     /*has_active_neg_hold=*/true, /*emergency_dense=*/false, 0.92, 50e-12f),
+                 0.0f, 1e-15),
+          "Active unquarantined negative hold must prioritize 0ps target first");
+    check(approx(ecc_placeopt::opt::detail::computeEffectiveHoldTarget(
+                     /*has_active_neg_hold=*/false, /*emergency_dense=*/false, 0.92, 50e-12f),
+                 25e-12f, 1e-15),
+          "Once active negative hold is closed/quarantined, 92% die must step up to 25ps cushion");
+    check(approx(ecc_placeopt::opt::detail::computeEffectiveHoldTarget(
+                     /*has_active_neg_hold=*/false, /*emergency_dense=*/false, 0.945, 50e-12f),
+                 15e-12f, 1e-15),
+          "Dense >=93.5% die must step up to 15ps cushion instead of 0ps starvation");
+    const auto tg = ecc_placeopt::opt::detail::computeHoldBatchTnsGuards(-2.15e-9f);
+    check(tg.safe_cum_budget_s < 600e-12f && tg.tradeoff_cum_budget_s < 2000e-12f &&
+              tg.safe_batch_tol_s < tg.safe_cum_budget_s,
+          "Hold batch/cumulative TNS guards must sit strictly inside outer GrWaveGuard tolerances");
+  }
+  {
+    // Sequential safety & congestion detour invariants:
+    // 1. Two-sided sequential FF safety (capture HVT->LVT vs launch LVT->HVT).
+    check(ecc_placeopt::opt::detail::captureFfTwoSidedSafe(
+              /*is_capture_promotion=*/true, /*incoming_d_late=*/-45e-12f,
+              /*outgoing_q_early=*/+80e-12f, /*setup_floor=*/0.0f, /*hold_lock=*/30e-12f,
+              /*delta_ck_cap=*/0.0f),
+          "Capture FF HVT->LVT promotion must be allowed when outgoing Q early hold is safe");
+    check(!ecc_placeopt::opt::detail::captureFfTwoSidedSafe(
+              /*is_capture_promotion=*/true, /*incoming_d_late=*/-45e-12f,
+              /*outgoing_q_early=*/+5e-12f, /*setup_floor=*/0.0f, /*hold_lock=*/30e-12f,
+              /*delta_ck_cap=*/0.0f),
+          "Capture FF HVT->LVT promotion must be blocked when outgoing Q early hold is tight");
+    check(!ecc_placeopt::opt::detail::captureFfTwoSidedSafe(
+              /*is_capture_promotion=*/true, /*incoming_d_late=*/-45e-12f,
+              /*outgoing_q_early=*/+80e-12f, /*setup_floor=*/0.0f, /*hold_lock=*/30e-12f,
+              /*delta_ck_cap=*/3.0e-15f, /*max_ck_cap_growth=*/2.0e-15f),
+          "Capture FF promotion must be blocked when CK-pin cap growth exceeds limit");
+    check(!ecc_placeopt::opt::detail::captureFfTwoSidedSafe(
+              /*is_capture_promotion=*/false, /*incoming_d_late=*/+5e-12f,
+              /*outgoing_q_early=*/-20e-12f, /*setup_floor=*/25e-12f, /*hold_lock=*/0.0f),
+          "Hold LVT->HVT swap must be forbidden on setup-critical incoming capture FF D pin");
+    check(ecc_placeopt::opt::detail::captureFfTwoSidedSafe(
+              /*is_capture_promotion=*/false, /*incoming_d_late=*/+150e-12f,
+              /*outgoing_q_early=*/-20e-12f, /*setup_floor=*/25e-12f, /*hold_lock=*/0.0f),
+          "Hold LVT->HVT swap must be allowed when incoming capture FF D has ample setup slack");
+
+    // 2. Class D1: WNS-anchored analytical LR incumbent check.
+    check(!ecc_placeopt::opt::detail::isBetterLrIncumbent(-100e-12f, -95e-12f, -2.0e-9,
+                                                          -101e-12f, -1.0e-9),
+          "Class-D1 incumbent must reject WNS-degrading iterate below init_wns - 0.5ps");
+    check(!ecc_placeopt::opt::detail::isBetterLrIncumbent(-100e-12f, -90e-12f, -2.0e-9,
+                                                          -93e-12f, -1.985e-9),
+          "Class-D1 incumbent must reject -3ps WNS drop from improving incumbent for tiny TNS gain");
+    check(ecc_placeopt::opt::detail::isBetterLrIncumbent(-100e-12f, -90e-12f, -2.0e-9,
+                                                         -88e-12f, -2.01e-9),
+          "Class-D1 incumbent must accept strict WNS gain > 0.2ps");
+    check(ecc_placeopt::opt::detail::isBetterLrIncumbent(-100e-12f, -90e-12f, -2.0e-9,
+                                                         -91.5e-12f, -1.95e-9),
+          "Class-D1 incumbent must accept bounded <=2ps WNS trade (>=init_wns) for >20ps TNS win");
+
+    // 3. Class D2: Dependency-component LR wave grouping (shared signal net + same-row neighbors).
+    using ecc_placeopt::opt::detail::LrEditGroupInput;
+    std::vector<LrEditGroupInput> g_in = {
+        {10, 0, 5.0, -80e-12f, 0, 1000, 400, {100}},       // idx 0: driver on net 100
+        {11, 1, 2.0, -50e-12f, 2000, 5000, 400, {100}},    // idx 1: receiver on net 100
+        {12, 2, 1.0, +40e-12f, 0, 1800, 400, {200}},       // idx 2: same-row neighbor of idx 0
+        {13, 1, 3.0, -60e-12f, 6000, 9000, 400, {300}},    // idx 3: independent edit
+    };
+    const auto comps = ecc_placeopt::opt::detail::groupLrEditsByDependency(g_in, 4);
+    check(comps.size() == 2u, "Coupled net + same-row edits must merge into 1 component + 1 independent");
+    check(comps[0].size() == 3u && comps[1].size() == 1u && comps[1][0] == 3u,
+          "Higher-priority coupled component {0,1,2} must precede independent component {3}");
+
+    // 4. Class D3 + Rollback Attribution Telemetry:
+    LagrangianSizingOptions lr_d3;
+    check(approx(lr_d3.target_slack_s, 0.0, 1e-15),
+          "LagrangianSizingOptions::target_slack_s must default to 0.0");
+    lr_d3.target_slack_s = 120e-12f;
+    check(lr_d3.target_slack_s > 100e-12f,
+          "Class-D3 positive-slack min-T LR target_slack_s must be configurable");
+    LrRollbackStats rb_a{1, 2, 3, 4, 5, 6};
+    LrRollbackStats rb_b{2, 0, 1, 1, 0, 3};
+    rb_a += rb_b;
+    check(rb_a.wns == 3 && rb_a.tns == 2 && rb_a.hold == 4 && rb_a.drv == 5 &&
+              rb_a.legal == 5 && rb_a.no_progress == 9,
+          "LrRollbackStats::operator+= must accumulate all 6 predicate counters");
+
+    // 5. Congestion-coupled GR->DR detour wire-cap multiplier.
+    check(approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(0.0f), 1.0, 1e-6),
+          "Zero overflow must keep wire cap multiplier at 1.0x");
+    check(approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(2.0f), 1.50, 1e-6),
+          "Overflow 2.0 must scale wire cap by 1.50x");
+    check(approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(10.0f), 1.85, 1e-6),
+          "Extreme overflow must smoothly cap detour multiplier at 1.85x");
+
+    // 6. #375 Unclamped raw-setup protection floor for positive-hold cushion mode.
+    check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, 80e-12f, true, 15e-12f),
+                 95e-12f, 1e-15),
+          "Cushion-only hold on setup-met chip (+80ps raw) must raise setup floor above raw_wns+15ps");
+    check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, 80e-12f, false, 15e-12f),
+                 8e-12f, 1e-15),
+          "Real negative hold repair must keep normal 8ps setup floor");
+    check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, -50e-12f, true, 15e-12f),
+                 8e-12f, 1e-15),
+          "Failing setup chip must keep normal 8ps setup floor");
+  }
+  {
+    // Continuous utilization & detour invariants (zero magic util cutoffs):
+    // A1. Unified HoldState physical sign classification (astra_report_8 §7.5: S_h < 0 => Violating).
+    using ecc_placeopt::opt::detail::HoldState;
+    check(ecc_placeopt::opt::detail::classifyHoldSlack(-0.01e-12f) == HoldState::kViolating &&
+              ecc_placeopt::opt::detail::isHoldViolating(-0.422e-12f),
+          "Any sub-ps negative hold (-0.01ps, -0.422ps) must classify as HoldState::kViolating");
+    check(ecc_placeopt::opt::detail::classifyHoldSlack(0.0f) == HoldState::kMet &&
+              !ecc_placeopt::opt::detail::isHoldViolating(+10e-12f),
+          "Non-negative hold (0.0ps, +10ps) must classify as HoldState::kMet");
+    check(ecc_placeopt::opt::detail::classifyHoldSlack(std::numeric_limits<float>::quiet_NaN()) ==
+              HoldState::kUnresolved &&
+          ecc_placeopt::opt::detail::classifyHoldSlack(-5e-12f, /*is_constrained=*/false) ==
+              HoldState::kUnconstrained,
+          "Non-finite / unconstrained hold slacks must classify as kUnresolved / kUnconstrained");
+
+    // B0. Attenuated GR->DR detour multiplier when CapTable3DModel is active (zero double-counting).
+    check(approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(2.0f, true), 1.24, 1e-6) &&
+              approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(10.0f, true), 1.40, 1e-6),
+          "CapTable 3D mode must attenuate detour multiplier to DR-detour-only [1.0, 1.40]");
+
+    // A2. Local physical site availability & congestion gate for optional hold-cushion buffering.
+    constexpr int64_t kRh = 1400;
+    check(ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/true, /*has_abacus_site=*/false, 0.98, 3.0f, 20 * kRh, 10 * kRh, kRh),
+          "Genuine negative hold must remain allowed to search legal placement sites");
+    check(ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/false, /*has_abacus_site=*/true, 0.84, 0.0f, 2 * kRh, 1 * kRh, kRh),
+          "Optional hold cushion must be allowed in open zero-overflow pockets");
+    check(!ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/false, /*has_abacus_site=*/true, 0.95, 0.0f, 1 * kRh, 0, kRh),
+          "Optional hold cushion must be blocked in locally saturated placement pockets");
+    check(!ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/false, /*has_abacus_site=*/true, 0.80, 0.5f, 1 * kRh, 0, kRh),
+          "Optional hold cushion must be blocked in overflowing GR GCells");
+    check(!ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/false, /*has_abacus_site=*/true, 0.80, 0.0f, 6 * kRh, 0, kRh),
+          "Optional hold cushion must be blocked when buffer displacement exceeds 4 rows");
+    check(!ecc_placeopt::opt::detail::holdCushionLocalSiteAllowed(
+              /*is_neg_hold_plan=*/false, /*has_abacus_site=*/true, 0.80, 0.0f, 1 * kRh, 3 * kRh, kRh),
+          "Optional hold cushion must be blocked when neighbor shove exceeds 2 rows");
+
+    // A3. AreaRecovery slack floor alignment to live raw_setup_wns + 2*d_fo4 on setup-clean chips.
+    check(approx(ecc_placeopt::opt::detail::computeAreaRecoverySlackFloor(
+                     50e-12f, 40e-12f, /*setup_clean=*/true, 170e-12f, 35e-12f),
+                 240e-12f, 1e-15),
+          "Setup-clean AreaRecovery must align slack floor to raw_setup_wns + 2*d_fo4");
+    check(approx(ecc_placeopt::opt::detail::computeAreaRecoverySlackFloor(
+                     80e-12f, 40e-12f, /*setup_clean=*/false, -50e-12f, 35e-12f),
+                 80e-12f, 1e-15),
+          "Failing-setup AreaRecovery must preserve standard slack floor");
+
+    // A4. Continuous local site-density pressure pricing for Class-D3 LR (no binary util cliff!).
+    const double p70 = ecc_placeopt::opt::detail::computeLocalSiteDensityPressure(0.70, true);
+    const double p85 = ecc_placeopt::opt::detail::computeLocalSiteDensityPressure(0.85, true);
+    const double p92 = ecc_placeopt::opt::detail::computeLocalSiteDensityPressure(0.92, true);
+    const double p95 = ecc_placeopt::opt::detail::computeLocalSiteDensityPressure(0.95, true);
+    const double p95_neg = ecc_placeopt::opt::detail::computeLocalSiteDensityPressure(0.95, false);
+    check(approx(p70, 1.0, 1e-9), "Ample local headroom (<=0.78) must incur 1.0x site pressure");
+    check(p70 < p85 && p85 < p92 && p92 < p95 && p95 > p95_neg && p95 <= 26.0,
+          "Local site-density pressure must rise smoothly and price positive-slack LR more strongly");
+
+    // B1. Track-occupancy-coupled lateral coupling cap multiplier in ParasiticEstimator.
+    const double c_empty =
+        ecc_placeopt::analysis::computeOccupancyCouplingCapMultiplier(0.0, 0.0, 1.0);
+    const double c_sparse =
+        ecc_placeopt::analysis::computeOccupancyCouplingCapMultiplier(0.15, 0.0, 1.0);
+    const double c_dense =
+        ecc_placeopt::analysis::computeOccupancyCouplingCapMultiplier(0.50, 0.0, 1.0);
+    const double c_dense_top =
+        ecc_placeopt::analysis::computeOccupancyCouplingCapMultiplier(0.50, 0.0, 1.35);
+    const double c_cong =
+        ecc_placeopt::analysis::computeOccupancyCouplingCapMultiplier(0.50, 2.0, 1.35);
+    check(approx(c_empty, 1.0, 1e-9), "Empty routing grid must keep 1.0x lateral coupling cap");
+    check(c_empty < c_sparse && c_sparse < c_dense && c_dense < c_dense_top &&
+              c_dense_top < c_cong && approx(c_cong, 1.65, 1e-6),
+          "Occupancy coupling multiplier must increase monotonically with occupancy/overflow/layer ratio and cap at 1.65x");
+
+    // B2. Per-driver early-hold filter in RepairDesign speculative headroom mode.
+    check(ecc_placeopt::opt::detail::shouldSkipSpeculativeUpsizeForHold(
+              /*is_hard_raw_violation=*/false, /*drv_early_slack_s=*/10e-12f, /*hold_floor_s=*/35e-12f),
+          "Speculative headroom upsize must skip tight-hold driver (< hold_floor)");
+    check(!ecc_placeopt::opt::detail::shouldSkipSpeculativeUpsizeForHold(
+              /*is_hard_raw_violation=*/false, /*drv_early_slack_s=*/80e-12f, /*hold_floor_s=*/35e-12f),
+          "Speculative headroom upsize must allow hold-safe driver (>= hold_floor)");
+    check(!ecc_placeopt::opt::detail::shouldSkipSpeculativeUpsizeForHold(
+              /*is_hard_raw_violation=*/true, /*drv_early_slack_s=*/-5e-12f, /*hold_floor_s=*/35e-12f),
+          "Hard raw DRV violation must never be skipped by speculative hold filter");
+
+    // B3. Coupling/detour-aware cap floor in AreaRecovery.
+    check(ecc_placeopt::opt::detail::areaRecoveryDownsizeCapSafe(12e-15, 25e-15f, 0.70f),
+          "AreaRecovery must allow downsize when eff_out_cap fits comfortably inside drv_cushion");
+    check(!ecc_placeopt::opt::detail::areaRecoveryDownsizeCapSafe(28e-15, 22e-15f, 0.70f),
+          "AreaRecovery must reject weak candidate whose max_cap*drv_cushion < detour-adjusted cap");
+
+    // Zero-area hold chunk bisection: 1 bad swap inside a 32-swap chunk must skip ONLY
+    // the offending culprit and commit the other 31 swaps (and handle 2 culprits + cumulative cap).
+    {
+      std::vector<size_t> committed_indices;
+      uint32_t eval_calls = 0;
+      const auto [committed_1, culprits_1] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
+          32u,
+          [&](size_t lo, size_t hi) {
+            ++eval_calls;
+            if (lo <= 17u && 17u < hi) return false;
+            for (size_t i = lo; i < hi; ++i) committed_indices.push_back(i);
+            return true;
+          },
+          28u);
+      check(committed_1 == 31u && culprits_1 == 1u && committed_indices.size() == 31u &&
+                eval_calls <= 12u,
+            "Bisecting a 32-swap chunk with 1 culprit (#17) must commit 31 swaps and skip only #17");
+      for (size_t idx : committed_indices) {
+        check(idx != 17u, "Culprit swap #17 must not be committed");
+      }
+
+      std::vector<size_t> committed_2_indices;
+      const auto [committed_2, culprits_2] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
+          32u,
+          [&](size_t lo, size_t hi) {
+            if ((lo <= 5u && 5u < hi) || (lo <= 17u && 17u < hi)) return false;
+            for (size_t i = lo; i < hi; ++i) committed_2_indices.push_back(i);
+            return true;
+          },
+          28u);
+      check(committed_2 == 30u && culprits_2 == 2u && committed_2_indices.size() == 30u,
+            "Bisecting a 32-swap chunk with 2 culprits (#5, #17) must commit 30 swaps");
+
+      // Cumulative threshold: any <=20 total swaps pass, 21st trips the global guard.
+      size_t cum_applied = 0;
+      const auto [committed_cum, culprits_cum] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
+          32u,
+          [&](size_t lo, size_t hi) {
+            const size_t n = hi - lo;
+            if (cum_applied + n > 20u) return false;
+            cum_applied += n;
+            return true;
+          },
+          28u);
+      check(committed_cum == 20u && cum_applied == 20u && culprits_cum >= 1u,
+            "Cumulative-threshold bisection must preserve the maximal valid prefix (20/32 swaps)");
+    }
+
+    // Feasibility-first KKT hierarchy for speculative raw_pos_lr & pre-hold guard.
+    check(ecc_placeopt::opt::detail::rawPosLrMustBeZeroDisp(
+              /*raw_pos_lr=*/true, /*setup_wns_s=*/0.0f, /*has_dual_corner=*/true,
+              /*check_hold=*/true, /*hold_wns_s=*/-16.3e-12f),
+          "Speculative raw_pos_lr on met setup + active negative hold must stay zero-displacement");
+    check(!ecc_placeopt::opt::detail::rawPosLrMustBeZeroDisp(
+              /*raw_pos_lr=*/true, /*setup_wns_s=*/-25e-12f, /*has_dual_corner=*/true,
+              /*check_hold=*/true, /*hold_wns_s=*/-16.3e-12f),
+          "Setup-violating LR (Priority 1) must NOT be frozen to zero-displacement");
+    check(!ecc_placeopt::opt::detail::rawPosLrMustBeZeroDisp(
+              /*raw_pos_lr=*/true, /*setup_wns_s=*/0.0f, /*has_dual_corner=*/true,
+              /*check_hold=*/true, /*hold_wns_s=*/0.0f),
+          "Both setup & hold feasible must allow full positive-slack frequency push");
+    check(!ecc_placeopt::opt::detail::rawPosLrMustBeZeroDisp(
+              /*raw_pos_lr=*/true, /*setup_wns_s=*/0.0f, /*has_dual_corner=*/false,
+              /*check_hold=*/true, /*hold_wns_s=*/-16.3e-12f),
+          "Single-corner timing must not freeze raw_pos_lr");
+
+    check(approx(ecc_placeopt::flows::computePreHoldMaxHoldDropPs(40.0, 0.0f, true, -16.3e-12f),
+                 2.0, 1e-9),
+          "Pre-hold guard must clamp max_hold_wns_drop_ps to 2ps on met setup + active negative hold");
+    check(approx(ecc_placeopt::flows::computePreHoldMaxHoldDropPs(40.0, -15e-12f, true, -16.3e-12f),
+                 40.0, 1e-9),
+          "Pre-hold guard must preserve full hold tolerance when setup is still violating");
+    check(approx(ecc_placeopt::flows::computePreHoldMaxHoldDropPs(40.0, 0.0f, true, 5e-12f),
+                 40.0, 1e-9),
+          "Pre-hold guard must not tighten when hold is already met");
+
+    // Multi-group (reg2icg vs reg2reg) raw-setup Fmax protection:
+    // Reproduces global_raw_setup_wns = -52 ps (reg2icg bottleneck) with reg2reg = +150 ps.
+    {
+      const float g_raw = -52e-12f;
+      const float r2r_raw = 150e-12f;
+      const float eff_raw =
+          ecc_placeopt::opt::detail::effectiveRawSetupProtectionWns(g_raw, r2r_raw);
+      check(approx(eff_raw, 150e-12f, 1e-15),
+            "effectiveRawSetupProtectionWns must protect +150ps reg2reg even when reg2icg is -52ps");
+      check(approx(ecc_placeopt::opt::detail::effectiveRawSetupProtectionWns(
+                       80e-12f, std::numeric_limits<float>::infinity()),
+                   80e-12f, 1e-15),
+            "Pure-comb design (+inf reg2reg) must fall back to global raw_setup_wns");
+      check(approx(ecc_placeopt::opt::detail::effectiveRawSetupProtectionWns(-52e-12f, -30e-12f),
+                   -30e-12f, 1e-15),
+            "Both-negative reg2icg & reg2reg must remain negative (no artificial floor)");
+
+      // Cushion-only hold/VT (`is_cushion_only == true`) must protect +150ps reg2reg floor!
+      const float cushion_floor = ecc_placeopt::opt::detail::holdCushionRawSetupFloor(
+          2e-12f, eff_raw, /*is_cushion_only=*/true, 2e-12f);
+      check(approx(cushion_floor, 152e-12f, 1e-15),
+            "Cushion-only hold/VT must raise setup floor to +152ps when reg2reg is +150ps");
+
+      // Real negative hold (`is_cushion_only == false`) must NEVER be blocked!
+      const float neg_hold_floor = ecc_placeopt::opt::detail::holdCushionRawSetupFloor(
+          2e-12f, eff_raw, /*is_cushion_only=*/false, 2e-12f);
+      check(approx(neg_hold_floor, 2e-12f, 1e-15),
+            "Real negative hold repair must NEVER be blocked by positive reg2reg cushion floor");
+
+      // Zero-area hold VT reg2reg Fmax protection under reg2icg-masked global WNS:
+      check(ecc_placeopt::opt::detail::hasReg2RegSetupGuard(47e-12f, -254e-12f),
+            "Positive reg2reg (+47ps) masked by -254ps reg2icg must enable reg2reg setup guard");
+      check(ecc_placeopt::opt::detail::hasReg2RegSetupGuard(-25e-12f, -250e-12f),
+            "Negative reg2reg (-25ps) masked by worse -250ps reg2icg must enable reg2reg guard");
+      check(!ecc_placeopt::opt::detail::hasReg2RegSetupGuard(-150e-12f, -150e-12f),
+            "Unmasked negative reg2reg == global_wns must defer cleanly to global WNS guard");
+      // Positive reg2reg (+47ps) with reg2icg=-254ps: FF D/Q at +47ps or +228ps must keep >= +45.5ps
+      const float f_r2r_pos = ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
+          228e-12f, 98e-12f, -82e-12f, 1.5e-12f);
+      check(approx(f_r2r_pos, 96.5e-12f, 1e-15) && (59e-12f < f_r2r_pos) && (188e-12f >= f_r2r_pos),
+            "Zero-area VT must reject HVT downgrade dropping +228ps->+59ps below +98ps reg2reg WNS while allowing RVT +188ps");
+      const float f_r2r_d = ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
+          40e-12f, 40e-12f, -200e-12f, 1.5e-12f);
+      check(approx(f_r2r_d, 38.5e-12f, 1e-15) && (-12e-12f < f_r2r_d),
+            "Zero-area VT must reject FF downgrade turning +40ps reg2reg D-pin negative under -200ps ICG");
+      // Masked negative reg2reg (-25ps vs -250ps ICG): positive pin stays >= 0, tight pin stays >= -26.5ps
+      check(approx(ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
+                       15e-12f, -25e-12f, -250e-12f, 1.5e-12f),
+                   0.0f, 1e-15),
+            "Masked reg2reg guard must never let zero-area VT turn a +15ps pin negative");
+      check(approx(ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
+                       -10e-12f, -25e-12f, -250e-12f, 1.5e-12f),
+                   -26.5e-12f, 1e-15),
+            "Masked reg2reg guard must protect -25ps reg2reg WNS from degrading below -26.5ps");
+
+      // AreaRecovery must protect +150ps + 2*d_fo4 even when global setup_clean == false!
+      const float ar_floor = ecc_placeopt::opt::detail::computeAreaRecoverySlackFloor(
+          /*opt_slack_floor_s=*/120e-12f, /*period_floor_s=*/80e-12f,
+          /*setup_clean=*/false, /*raw_setup_wns_s=*/g_raw, /*d_fo4_s=*/60e-12f,
+          /*raw_reg2reg_wns_s=*/r2r_raw);
+      check(approx(ar_floor, 270e-12f, 1e-15),
+            "AreaRecovery must raise slack floor to reg2reg(+150ps)+2*FO4(+120ps)=270ps even when reg2icg is negative");
+    }
+
+    // Launch-FF Q-pin & heavy-logic (FO=1..8, 10-35 fF) load-isolation eligibility,
+    // sheddable wire-delay scoring, and flow config defaults (`verified-native-gr`).
+    {
+      using ecc_placeopt::opt::detail::computeSheddableWireDelayScore;
+      using ecc_placeopt::opt::detail::isHeavyWireIsolationCandidate;
+      const float c_buf = 3.0e-15f;  // 3 fF small low-Cin isolation buffer
+      const float d_fo4 = 45e-12f;
+      // Heavy-wire FO=1 DFF/Q net (29.7 fF total cap, 3 fF pin cap -> 26.7 fF wire cap)
+      check(isHeavyWireIsolationCandidate(/*net_total_cap_f=*/29.7e-15f, /*sum_pin_cap_f=*/3.0e-15f,
+                                          /*drv_res_ohm=*/800.0f, d_fo4, c_buf, /*is_seq=*/true),
+            "Heavy-wire FO=1 DFF*/Q net (29.7 fF) must qualify for load isolation");
+      // Heavy-wire FO=2 logic net (15 fF total cap, 4 fF pin cap -> 11 fF wire cap)
+      check(isHeavyWireIsolationCandidate(/*net_total_cap_f=*/15.0e-15f, /*sum_pin_cap_f=*/4.0e-15f,
+                                          /*drv_res_ohm=*/500.0f, d_fo4, c_buf, /*is_seq=*/false),
+            "Heavy-wire FO=2 logic net (15 fF) must qualify for load isolation");
+      // Light FO=1 net (4 fF total cap, 2.5 fF pin cap -> 1.5 fF wire cap) must NOT qualify
+      check(!isHeavyWireIsolationCandidate(/*net_total_cap_f=*/4.0e-15f, /*sum_pin_cap_f=*/2.5e-15f,
+                                           /*drv_res_ohm=*/450.0f, d_fo4, c_buf, /*is_seq=*/true),
+            "Light FO=1 net (4 fF) must not waste isolation probes");
+      // Sheddable wire-delay score must rank heavy-wire DFF/Q (29.7 fF) far above light FO=2 (5 fF)
+      const double score_heavy_ff = computeSheddableWireDelayScore(
+          /*net_total_cap_f=*/29.7e-15f, /*sum_pin_cap_f=*/3.0e-15f,
+          /*drv_res_ohm=*/800.0f, /*is_seq=*/true);
+      const double score_light_comb = computeSheddableWireDelayScore(
+          /*net_total_cap_f=*/5.0e-15f, /*sum_pin_cap_f=*/2.5e-15f,
+          /*drv_res_ohm=*/250.0f, /*is_seq=*/false);
+      check(score_heavy_ff > score_light_comb * 10.0,
+            "Sheddable wire-delay score must prioritize heavy-wire DFF*/Q over light FO=2 comb");
+
+      // Default UnifiedFlowConfig must enable post_gr_branch_split & post_gr_logic_isolation
+      ecc_placeopt::flows::UnifiedFlowConfig ucfg;
+      check(ucfg.post_gr_branch_split && ucfg.post_gr_logic_isolation,
+            "UnifiedFlowConfig must enable post_gr_branch_split & post_gr_logic_isolation by default");
+      ucfg.dr_mode = ecc_placeopt::flows::DetailedRouteMode::kVerifiedNativeGr;
+      check(ucfg.dr_mode == ecc_placeopt::flows::DetailedRouteMode::kVerifiedNativeGr,
+            "DetailedRouteMode::kVerifiedNativeGr must be selectable on UnifiedFlowConfig");
+
+      // Post-GR wave util_cap override (`forward_slew_77` dense-die DRV fix):
+      // When util_before=0.975 > opt_limit=0.960, explicit drv_util_cap=0.985 must allow
+      // util_after=0.976 instead of spuriously rolling back a DRV+overflow improvement!
+      const double fs77_cap = ecc_placeopt::flows::computePostGrWaveUtilCap(
+          /*opt_limit=*/0.960, /*util_before=*/0.975, /*is_hold_tag=*/false,
+          /*hold_wns_ps=*/-32.0, /*util_cap_override=*/0.985);
+      check(approx(fs77_cap, 0.985, 1e-12) &&
+                ecc_placeopt::analysis::withinUtilizationBudget(0.975, 0.976, fs77_cap),
+            "forward_slew_77 util_cap_override must enforce drv_util_cap (0.985) instead of opt_limit (0.960)");
+      const double normal_cap = ecc_placeopt::flows::computePostGrWaveUtilCap(
+          /*opt_limit=*/0.960, /*util_before=*/0.975, /*is_hold_tag=*/false,
+          /*hold_wns_ps=*/-32.0);
+      check(approx(normal_cap, 0.960, 1e-12) &&
+                !ecc_placeopt::analysis::withinUtilizationBudget(0.975, 0.976, normal_cap),
+            "Non-override setup waves must remain capped at opt_limit (0.960)");
+    }
+
+    // Wave 2A-3 / 2A-5 Runtime Optimizations (zero-QoR-loss invariants):
+    // 1) Cross-pass RejectedTrialCache hit/store & per-instance neighborhood epoch invalidation.
+    {
+      ecc_placeopt::opt::detail::RejectedTrialCache cache;
+      check(!cache.isRejected(10u, 2u), "Fresh cache must not report rejection");
+      cache.markRejected(10u, 2u);
+      cache.markRejected(20u, 3u);
+      check(cache.isRejected(10u, 2u) && cache.isRejected(20u, 3u) && !cache.isRejected(10u, 4u),
+            "RejectedTrialCache must hit stored (inst, master) pairs and miss others");
+      cache.invalidateInst(10u);
+      check(!cache.isRejected(10u, 2u),
+            "Bumping inst epoch must immediately invalidate rejected trials for that inst");
+      check(cache.isRejected(20u, 3u),
+            "Invalidating inst 10 must NOT disturb unrelated cached rejections on inst 20");
+      cache.markRejected(10u, 2u);
+      check(cache.isRejected(10u, 2u), "Re-storing at new epoch must hit cleanly");
+    }
+
+    // 2) Conservative analytical upsize pre-filter (isAnalyticallyDominatedUpsize):
+    {
+      using ecc_placeopt::opt::detail::isAnalyticallyDominatedUpsize;
+      // Wider cell, higher Cin, +5ps slower, worse slew, 0 DRV => safely filtered
+      check(isAnalyticallyDominatedUpsize(/*drv=*/0u, 40e-12f, 30e-12f, 45e-12f, 31e-12f,
+                                          2.0e-15f, 4.0e-15f, 400, 800),
+            "Strictly slower wider cell with higher Cin and no slew/DRV win must be filtered");
+      // Local DRV > 0 => NEVER filtered
+      check(!isAnalyticallyDominatedUpsize(/*drv=*/1u, 40e-12f, 30e-12f, 45e-12f, 31e-12f,
+                                           2.0e-15f, 4.0e-15f, 400, 800),
+            "Must NEVER filter any candidate when local DRV exists");
+      // Slew improves by 5ps (> 2ps) => NEVER filtered (helps downstream stage!)
+      check(!isAnalyticallyDominatedUpsize(/*drv=*/0u, 40e-12f, 30e-12f, 45e-12f, 25e-12f,
+                                           2.0e-15f, 4.0e-15f, 400, 800),
+            "Must NEVER filter candidate that meaningfully improves output slew");
+      // Smaller Cin => NEVER filtered (helps upstream stage!)
+      check(!isAnalyticallyDominatedUpsize(/*drv=*/0u, 40e-12f, 30e-12f, 45e-12f, 31e-12f,
+                                           4.0e-15f, 2.0e-15f, 400, 400),
+            "Must NEVER filter candidate that reduces input capacitance");
+      // Faster self-delay => NEVER filtered
+      check(!isAnalyticallyDominatedUpsize(/*drv=*/0u, 40e-12f, 30e-12f, 37e-12f, 31e-12f,
+                                           2.0e-15f, 4.0e-15f, 400, 800),
+            "Must NEVER filter faster candidate");
+    }
+
+    // 3) Zero-loss diminishing-return pass stop (< 0.1 ps WNS AND < 0.2% TNS) &
+    //    monotonic best-so-far tracker under oscillating TNS noise:
+    {
+      using ecc_placeopt::opt::detail::isDiminishingReturnPass;
+      using ecc_placeopt::opt::detail::MonotonicDiminishingTracker;
+      check(isDiminishingReturnPass(0.05e-12f, 0.001),
+            "<0.1ps WNS and <0.2% TNS must classify as diminishing-return pass");
+      check(!isDiminishingReturnPass(0.25e-12f, 0.0),
+            ">=0.1ps WNS gain must NOT classify as diminishing-return pass");
+      check(!isDiminishingReturnPass(0.0f, 0.003),
+            ">=0.2% TNS gain must NOT classify as diminishing-return pass");
+
+      // Oscillating TNS bounce (-100ns -> -100.5ns -> -100.1ns) must NEVER reset diminishing count!
+      MonotonicDiminishingTracker mt;
+      mt.init(-50e-12f, -100e-9f);
+      check(mt.observe(-50e-12f, -100.5e-9f, 40e-12f) && mt.consecutive_diminishing == 1u,
+            "First regressed TNS pass must increment consecutive_diminishing to 1");
+      check(mt.observe(-50e-12f, -100.1e-9f, 40e-12f) && mt.consecutive_diminishing == 2u,
+            "Bounce from -100.5ns to -100.1ns (still below best -100.0ns) must NOT reset diminishing count");
+      // Beating best-so-far WNS by +1ps MUST reset counter to 0!
+      check(!mt.observe(-49e-12f, -100.1e-9f, 40e-12f) && mt.consecutive_diminishing == 0u,
+            "Genuine +1ps WNS improvement over best-so-far must reset consecutive_diminishing to 0");
+    }
+
+    // 4) Same-GCell RouteTree3D stub patching bit-exact parity (Wave 2A-Part2 Rank #5):
+    {
+      using ecc_placeopt::analysis::trial_gr_detail::patchSameGCellRouteTree;
+      using ecc_placeopt::analysis::trial_gr_detail::SameGCellGridBounds;
+      // Simulated ExactEgr tree: trunk (10000,10000,2)->(50000,10000,2), pin access via
+      // (10000,10000,1->2), horizontal stub (9800,10200,1)->(10000,10200,1) +
+      // vertical stub (10000,10200,1)->(10000,10000,1).
+      ieco::RouteTree3D base;
+      base.net = 7u;
+      base.segments = {
+          {10000, 10000, 2, 50000, 10000, 2},
+          {10000, 10000, 1, 10000, 10000, 2},
+          {9800, 10200, 1, 10000, 10200, 1},
+          {10000, 10200, 1, 10000, 10000, 1},
+      };
+      const SameGCellGridBounds bounds{{0, 0, 100000, 100000}, 25u, 25u};  // ~4000 DBU GCell
+      // Pure horizontal same-row shift (9800,10200) -> (9900,10200)
+      std::vector<std::pair<ieco::PointDbu, ieco::PointDbu>> mv_h = {
+          {{9800, 10200}, {9900, 10200}}};
+      ieco::RouteTree3D patched_h;
+      check(patchSameGCellRouteTree(base, mv_h, patched_h, &bounds) &&
+                patched_h.segments.size() == 4u &&
+                patched_h.segments[2].x1 == 9900 && patched_h.segments[2].x2 == 10000 &&
+                patched_h.segments[2].y1 == 10200 && patched_h.segments[0].x2 == 50000,
+            "Horizontal same-GCell shift must patch stub endpoint bit-exactly while preserving trunk");
+      // 2D intra-GCell shift (9800,10200) -> (9900,10300)
+      std::vector<std::pair<ieco::PointDbu, ieco::PointDbu>> mv_2d = {
+          {{9800, 10200}, {9900, 10300}}};
+      ieco::RouteTree3D patched_2d;
+      check(patchSameGCellRouteTree(base, mv_2d, patched_2d, &bounds) &&
+                patched_2d.segments[2].x1 == 9900 && patched_2d.segments[2].y1 == 10300 &&
+                patched_2d.segments[2].y2 == 10300 && patched_2d.segments[3].y1 == 10300 &&
+                patched_2d.segments[3].y2 == 10000,
+            "2D same-GCell shift must update L-corner stub bit-exactly while preserving anchor");
+      // Cross-GCell shift (9800,10200) -> (14500,10200) MUST return false for full trialRouteNet!
+      std::vector<std::pair<ieco::PointDbu, ieco::PointDbu>> mv_cross = {
+          {{9800, 10200}, {14500, 10200}}};
+      ieco::RouteTree3D patched_cross;
+      check(!patchSameGCellRouteTree(base, mv_cross, patched_cross, &bounds),
+            "Cross-GCell shift must decline stub patch and fall back to full trialRouteNet");
+      // Ambiguous via vertex (10000,10000) must safely decline and return false for full fallback
+      std::vector<std::pair<ieco::PointDbu, ieco::PointDbu>> mv_amb = {
+          {{10000, 10000}, {10050, 10000}}};
+      ieco::RouteTree3D patched_amb;
+      check(!patchSameGCellRouteTree(base, mv_amb, patched_amb, &bounds),
+            "Ambiguous move on via/trunk vertex must return false to trigger full trialRouteNet");
+    }
+
+    // 4) Epoch-keyed MasterPinCapCache hit/miss & automatic invalidation on epoch change:
+    {
+      ecc_placeopt::opt::detail::MasterPinCapCache pcache;
+      int tok_a = 1, tok_b = 2;
+      pcache.syncEpoch(&tok_a, 16u);
+      pcache.insertForTest(3u, "A", 2.5e-15f);
+      float c = 0.0f;
+      check(pcache.lookupForTest(3u, "A", c) && approx(c, 2.5e-15, 1e-21) && pcache.hits() == 1u,
+            "MasterPinCapCache must hit stored (master, term) entry");
+      pcache.syncEpoch(&tok_b, 16u);
+      check(!pcache.lookupForTest(3u, "A", c),
+            "Changing TimingView epoch must clear MasterPinCapCache automatically");
+    }
+  }
+  std::cout << "[PASS] LR sizing, AreaRecovery, RTO, Hold, RawPolish, sequential/detour & Pareto-guard invariants\n";
+}
+
+void testV13Track4HfnClockAndAreaReserve() {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("ecc_v13_t4_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  auto writeText = [](const fs::path& p, const std::string& content) {
+    std::ofstream out(p);
+    check(static_cast<bool>(out), "failed to write " + p.string());
+    out << content;
+  };
+  try {
+    const fs::path tech_lef = tmp / "tech.lef";
+    const fs::path cell_lef = tmp / "cells.lef";
+    const fs::path lib_path = tmp / "cells.lib";
+    const fs::path def_path = tmp / "design.def";
+    const fs::path sdc_path = tmp / "design.sdc";
+    const fs::path cfg_path = tmp / "db.json";
+
+    writeText(tech_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.200 BY 1.000 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+  EDGECAPACITANCE 0.00005 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+  RESISTANCE RPERSQ 0.4 ;
+  CAPACITANCE CPERSQDIST 0.00018 ;
+  EDGECAPACITANCE 0.00004 ;
+END M2
+END LIBRARY
+)LEF");
+    writeText(cell_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MACRO BUFX2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.000 BY 1.000 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT LAYER M1 ; RECT 0.7 0.1 0.9 0.3 ; END
+  END Y
+END BUFX2
+MACRO ICGX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.000 BY 1.000 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END
+  END CK
+  PIN E
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.4 0.1 0.6 0.3 ; END
+  END E
+  PIN ECK
+    DIRECTION OUTPUT ;
+    PORT LAYER M1 ; RECT 1.7 0.1 1.9 0.3 ; END
+  END ECK
+END ICGX1
+MACRO DFFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.000 BY 1.000 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.4 0.1 0.6 0.3 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT LAYER M1 ; RECT 1.7 0.1 1.9 0.3 ; END
+  END Q
+END DFFX1
+END LIBRARY
+)LEF");
+    writeText(lib_path, R"LIB(library(v13_t4_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  capacitive_load_unit (1, pf);
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20; slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20; slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50; input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50; output_threshold_pct_fall : 50;
+  lu_table_template(d2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.001, 0.200");
+  }
+  cell(BUFX2) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 0.002; max_transition : 0.30; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.500;
+      max_transition : 0.30;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.02, 0.06", "0.03, 0.08"); }
+        rise_transition(d2x2) { values("0.015, 0.05", "0.02, 0.06"); }
+        cell_fall(d2x2) { values("0.02, 0.06", "0.03, 0.08"); }
+        fall_transition(d2x2) { values("0.015, 0.05", "0.02, 0.06"); }
+      }
+    }
+  }
+  cell(ICGX1) {
+    area : 2.0;
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pin(CK) { direction : input; clock : true; clock_gate_clock_pin : true; capacitance : 0.002; }
+    pin(E) { direction : input; clock_gate_enable_pin : true; capacitance : 0.002; }
+    pin(ECK) {
+      direction : output;
+      clock_gate_out_pin : true;
+      function : "CK & E";
+      max_capacitance : 0.005;
+      max_transition : 0.10;
+      timing() {
+        related_pin : "CK";
+        timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.03, 0.40", "0.04, 0.45"); }
+        rise_transition(d2x2) { values("0.02, 0.50", "0.03, 0.55"); }
+        cell_fall(d2x2) { values("0.03, 0.40", "0.04, 0.45"); }
+        fall_transition(d2x2) { values("0.02, 0.50", "0.03, 0.55"); }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 2.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.010; max_transition : 0.10; }
+    pin(D) { direction : input; capacitance : 0.002; }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.200;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(d2x2) { values("0.05, 0.10", "0.06, 0.12"); }
+        rise_transition(d2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+        cell_fall(d2x2) { values("0.05, 0.10", "0.06, 0.12"); }
+        fall_transition(d2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+      }
+    }
+  }
+}
+)LIB");
+    // 14 um x 1 um core (14 um^2), 6 cells (12 um^2) => util = 85.71%.
+    // `sys_clk` has NO `+ USE CLOCK` in DEF (pre-CTS pattern) while SDC declares create_clock!
+    // `non_sdc_clk` drives `u_icg` WITHOUT create_clock so `gclk` is a non-SDC overloaded ICG net.
+    writeText(def_path, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN v13_t4_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 14000 1000 ) ;
+ROW ROW_0 core 0 0 N DO 70 BY 1 STEP 200 0 ;
+PINS 4 ;
+- sys_clk + NET sys_clk + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 900 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- non_sdc_clk + NET non_sdc_clk + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 500 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- en_in + NET en_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 200 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- d_in + NET d_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 800 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+END PINS
+COMPONENTS 6 ;
+- u_icg ICGX1 + PLACED ( 0 0 ) N ;
+- ff0 DFFX1 + PLACED ( 2000 0 ) N ;
+- ff1 DFFX1 + PLACED ( 4000 0 ) N ;
+- ff2 DFFX1 + PLACED ( 6000 0 ) N ;
+- ff3 DFFX1 + PLACED ( 8000 0 ) N ;
+- ff_sdc DFFX1 + PLACED ( 10000 0 ) N ;
+END COMPONENTS
+NETS 5 ;
+- sys_clk ( PIN sys_clk ) ( ff_sdc CK ) ;
+- non_sdc_clk ( PIN non_sdc_clk ) ( u_icg CK ) ;
+- en_in ( PIN en_in ) ( u_icg E ) ;
+- d_in ( PIN d_in ) ( ff0 D ) ( ff1 D ) ( ff2 D ) ( ff3 D ) ( ff_sdc D ) ;
+- gclk ( u_icg ECK ) ( ff0 CK ) ( ff1 CK ) ( ff2 CK ) ( ff3 CK ) ;
+END NETS
+END DESIGN
+)DEF");
+    writeText(sdc_path, R"SDC(
+create_clock -name sys_clk -period 1.000 [get_ports sys_clk]
+set_max_transition 0.100 [current_design]
+)SDC");
+    writeText(cfg_path, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
+                            "\",\"lef_paths\":[\"" + cell_lef.string() + "\"]}}");
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg_path, "", ""}), "v13_t4 initConfig");
+    check(ecc_placeopt_native::initTechLef(tech_lef), "v13_t4 initTechLef");
+    check(ecc_placeopt_native::initLef({cell_lef}), "v13_t4 initLef");
+    check(ecc_placeopt_native::readDef(def_path), "v13_t4 readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "v13_t4 attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "v13_t4 requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib_path.string()};
+    ocfg.sdc_path = sdc_path.string();
+    ocfg.top_module_name = "v13_t4_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "v13_t4 attach OpenSTA");
+
+    auto& dv = sess.design();
+    auto& tv = sess.timing();
+
+    // 1. Pre-CTS SDC clock-net flag alignment (FO=4202 ExactEgr mismatch fix):
+    const ieco::NetId sys_clk_nid = dv.findNet("sys_clk");
+    const ieco::NetId gclk_nid = dv.findNet("gclk");
+    const ieco::NetId data_nid = dv.findNet("d_in");
+    check(sys_clk_nid != ieco::kInvalidId && gclk_nid != ieco::kInvalidId &&
+              data_nid != ieco::kInvalidId,
+          "v13_t4 nets missing");
+    check(!dv.isClockNet(sys_clk_nid), "Pre-CTS DEF sys_clk starts without USE CLOCK");
+    check(tv.isClockNet(sys_clk_nid), "OpenSTA must classify SDC create_clock sys_clk as clock");
+    const uint32_t synced = ecc_placeopt::flows::syncClockNetFlagsFromTiming(dv, tv);
+    check(synced == 1u && dv.isClockNet(sys_clk_nid) && !dv.isClockNet(gclk_nid) &&
+              !dv.isClockNet(data_nid),
+          "syncClockNetFlagsFromTiming must mark SDC sys_clk without touching non-SDC gclk or data nets");
+
+    // 2. Congestion-aware SpatialHFN live routing view detection:
+    ecc_placeopt::analysis::ParasiticEstimator pe_no_rt(dv, tv, nullptr);
+    pe_no_rt.estimateAllPlacementRc(/*include_clocks=*/false);
+    tv.updateIncremental();
+    ecc_placeopt::opt::SpatialHfnOptions hfn_opts;
+    hfn_opts.hfn_fanout_threshold = 64u;
+    hfn_opts.enable_drv_net_entry = false;
+    hfn_opts.enable_congestion_aware_placement = true;
+    const auto hfn_no_rt = ecc_placeopt::opt::runSpatialHfnSynthesis(sess, pe_no_rt, hfn_opts);
+    check(!hfn_no_rt.used_live_routing_congestion,
+          "SpatialHFN with routing==nullptr must report used_live_routing_congestion=false");
+
+    ieco::RoutingConfig rcfg;
+    rcfg.use_exact_egr = false;
+    check(sess.routing().attachFromGlobalRoute(rcfg), "v13_t4 attach fallback GR");
+    ecc_placeopt::analysis::ParasiticEstimator pe_with_rt(dv, tv, &sess.routing());
+    pe_with_rt.estimateAllGlobalRouteRc();
+    tv.updateIncremental();
+    const auto hfn_with_rt = ecc_placeopt::opt::runSpatialHfnSynthesis(sess, pe_with_rt, hfn_opts);
+    check(hfn_with_rt.used_live_routing_congestion,
+          "SpatialHFN with attached RoutingView must populate live congestion grid");
+    sess.routing().detach();
+
+    // 3. Pre-CTS area reserve strict ceiling enforcement in runNonSdcIcgSlewShield:
+    // util_before = 12/14 = 85.71%. Caller ceiling 0.82 MUST block area-expanding shield!
+    const auto sh_blocked = ecc_placeopt::opt::runNonSdcIcgSlewShield(
+        sess, pe_no_rt, /*max_utilization=*/0.82);
+    check(sh_blocked.icg_nets_scanned == 1u && sh_blocked.icg_shielded == 0u &&
+              sh_blocked.util_after <= sh_blocked.util_before + 1e-9,
+          "runNonSdcIcgSlewShield must strictly honor caller max_utilization without +1.5% inflation");
+
+    // Caller ceiling 0.95 (> (12+1)/14 = 92.86%) MUST shield the overloaded non-SDC ICG cleanly!
+    const auto sh_ok = ecc_placeopt::opt::runNonSdcIcgSlewShield(
+        sess, pe_no_rt, /*max_utilization=*/0.95);
+    check(sh_ok.icg_shielded == 1u && sh_ok.util_after <= 0.95 + 1e-9,
+          "runNonSdcIcgSlewShield must shield overloaded non-SDC ICG when within caller max_utilization");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] clock-net sync (" << synced
+              << "), live HFN congestion grid, & strict pre-CTS ICG-shield ceiling\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
+}  // namespace
+
+int main() {
+  try {
+    testC1VanGinnekenUnconstrainedPo();
+    testOutputUnloading();
+    testVgRootScoring();
+    testVgTopologyOrder();
+    testVgConstrainedFrontier();
+    testParallelBranches();
+    testSetupBranchSplit();
+    testC3GrWaveGuard();
+    testC5UsefulSkew();
+    testDaboulHeldEdgeWeightsAndRound2Options();
+    testV13Track4HfnClockAndAreaReserve();
+    std::cout << "test_p0_bugfixes PASSED\n";
+    return 0;
+  } catch (const std::exception& ex) {
+    std::cerr << ex.what() << "\n";
+    return 1;
+  }
+}

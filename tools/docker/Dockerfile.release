@@ -1,0 +1,55 @@
+# Reproducible FHS release builder for ecc-placeopt (Ubuntu 22.04 / GLIBC 2.35 baseline).
+# Produces native FHS standalone archives (linking standard /lib64/ld-linux-x86-64.so.2
+# without requiring bundled glibc or /nix/store paths).
+#
+# Example (CPU):
+#   docker build -f tools/docker/Dockerfile.release -t ecc-placeopt-release-builder .
+#   docker run --rm \
+#     -v "$PWD:/workspace/ecc-placeopt" \
+#     -v "/path/to/libtorch:/deps/libtorch:ro" \
+#     -v "/path/to/ecc-tools-build:/deps/ecc-tools-build:ro" \
+#     ecc-placeopt-release-builder \
+#     env Torch_DIR=/deps/libtorch/share/cmake/Torch \
+#         EccToolsPlaceopt_DIR=/deps/ecc-tools-build/EccToolsPlaceopt \
+#         ./tools/package_release.sh --no-bundle-glibc
+#
+# Example (CUDA 12.8):
+#   docker build -f tools/docker/Dockerfile.release \
+#     --build-arg BASE_IMAGE=nvidia/cuda:12.8.0-devel-ubuntu22.04 \
+#     -t ecc-placeopt-release-builder-cu128 .
+
+ARG BASE_IMAGE=ubuntu:22.04
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG CMAKE_VERSION=3.29.6
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      g++-12 \
+      gcc-12 \
+      ninja-build \
+      bison \
+      flex \
+      pkg-config \
+      patchelf \
+      ca-certificates \
+      curl \
+      git \
+      python3 \
+      libcairo2-dev \
+      libboost-dev \
+      libspdlog-dev \
+      tcl-dev \
+      zlib1g-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN ARCH="$(uname -m)" \
+  && curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-${ARCH}.tar.gz" \
+     | tar -xz -C /usr/local --strip-components=1
+
+ENV CC=gcc-12 \
+    CXX=g++-12
+
+WORKDIR /workspace/ecc-placeopt
+CMD ["./tools/package_release.sh", "--no-bundle-glibc"]

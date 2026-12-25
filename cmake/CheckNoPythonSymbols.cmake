@@ -1,0 +1,28 @@
+# cmake -DLIBRARIES=<a;b;...> -P CheckNoPythonSymbols.cmake
+# Fails if any library references a CPython or pybind11 symbol.
+
+if(NOT LIBRARIES)
+  message(FATAL_ERROR "LIBRARIES is required")
+endif()
+set(failures "")
+foreach(library IN LISTS LIBRARIES)
+  set(nm_args -C --undefined-only)
+  if(library MATCHES "\\.so(\\.|$)")
+    list(APPEND nm_args -D)
+  endif()
+  execute_process(COMMAND nm ${nm_args} ${library}
+    OUTPUT_VARIABLE symbols ERROR_QUIET RESULT_VARIABLE status)
+  if(NOT status EQUAL 0)
+    message(FATAL_ERROR "nm ${library} failed")
+  endif()
+  string(REGEX MATCHALL "[^\n]*( Py[A-Z_][A-Za-z_]*| _Py[A-Za-z_]+|pybind11::)[^\n]*" hits "${symbols}")
+  if(hits)
+    list(GET hits 0 first)
+    string(APPEND failures "${library}: ${first}\n")
+  endif()
+endforeach()
+if(failures)
+  message(FATAL_ERROR "Python symbols referenced:\n${failures}")
+endif()
+list(LENGTH LIBRARIES count)
+message(STATUS "${count} libraries: no Python symbol references")

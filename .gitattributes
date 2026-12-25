@@ -1,0 +1,5 @@
+# Exclude internal migration harnesses and historical planning docs from release source archives.
+tools/baseline/ export-ignore
+docs/migration/ export-ignore
+docs/plans/ export-ignore
+.gitattributes export-ignore

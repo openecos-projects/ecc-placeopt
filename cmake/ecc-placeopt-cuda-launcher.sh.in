@@ -1,0 +1,80 @@
+#!/usr/bin/env sh
+# Relocatable launcher for standalone portable and/or CUDA-enabled ecc-placeopt builds.
+# - Exports ECC_PLACEOPT_SHARE_DIR relative to the install prefix if unset.
+# - On CUDA builds with a host NVIDIA driver (libcuda.so.1 + /dev/nvidiactl),
+#   preloads libecc_cuda_driver_init.so and host libcuda.so.1; falls through
+#   cleanly on CPU-only machines without a GPU driver.
+# - When glibc is bundled under lib/ecc-placeopt/glibc/ (e.g., portable Linux
+#   archives produced from a Nix toolchain), invokes the bundled ld-linux
+#   dynamic loader with --inhibit-cache so the archive executes cleanly on
+#   standard non-Nix Linux distributions (Ubuntu, RHEL, CentOS, Debian, etc.).
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+prefix_dir=$(CDPATH= cd -- "$script_dir/@ECC_PLACEOPT_BINDIR_TO_PREFIX@" && pwd -P)
+real_bin="$prefix_dir/@CMAKE_INSTALL_LIBEXECDIR@/ecc-placeopt/ecc-placeopt"
+pkg_libdir="$prefix_dir/@CMAKE_INSTALL_LIBDIR@/ecc-placeopt"
+std_libdir="$prefix_dir/@CMAKE_INSTALL_LIBDIR@"
+glibc_dir="$pkg_libdir/glibc"
+preload_helper="$pkg_libdir/libecc_cuda_driver_init.so"
+share_dir="$prefix_dir/@CMAKE_INSTALL_DATADIR@/ecc-placeopt"
+
+if [ -z "${ECC_PLACEOPT_SHARE_DIR:-}" ] && [ -d "$share_dir" ]; then
+  export ECC_PLACEOPT_SHARE_DIR="$share_dir"
+fi
+
+if [ "@ECC_PLACEOPT_ENABLE_CUDA_SH@" = "1" ] && [ "${1:-}" != "--version" ]; then
+  case "${CUDA_VISIBLE_DEVICES:-__unset__}" in
+    ""|-1|none|NoDevFiles)
+      ;;
+    *)
+      explicit_driver="${ECC_PLACEOPT_CUDA_DRIVER_LIBRARY:-}"
+      driver_lib="$explicit_driver"
+      if [ -z "$driver_lib" ]; then
+        for candidate in \
+          /run/opengl-driver/lib/libcuda.so.1 \
+          /usr/lib/x86_64-linux-gnu/libcuda.so.1 \
+          /usr/lib64/libcuda.so.1 \
+          /lib/x86_64-linux-gnu/libcuda.so.1 \
+          /lib64/libcuda.so.1 \
+          /usr/lib/aarch64-linux-gnu/libcuda.so.1; do
+          if [ -r "$candidate" ]; then
+            driver_lib="$candidate"
+            break
+          fi
+        done
+      fi
+      if [ -n "$driver_lib" ] && [ -r "$driver_lib" ] && [ -r "$preload_helper" ] \
+         && { [ -e /dev/nvidiactl ] || [ -n "$explicit_driver" ]; }; then
+        export ECC_PLACEOPT_CUDA_DRIVER_LIBRARY="$driver_lib"
+        case ":${LD_PRELOAD:-}:" in
+          *":$preload_helper:"*)
+            ;;
+          *)
+            if [ -n "${LD_PRELOAD:-}" ]; then
+              export LD_PRELOAD="$preload_helper:$driver_lib:$LD_PRELOAD"
+            else
+              export LD_PRELOAD="$preload_helper:$driver_lib"
+            fi
+            ;;
+        esac
+      fi
+      ;;
+  esac
+fi
+
+if [ -d "$glibc_dir" ]; then
+  for ld_cand in \
+    "$glibc_dir/ld-linux-x86-64.so.2" \
+    "$glibc_dir/ld-linux-aarch64.so.1"; do
+    if [ -x "$ld_cand" ]; then
+      lib_path="$pkg_libdir:$glibc_dir:$std_libdir"
+      if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        lib_path="$lib_path:$LD_LIBRARY_PATH"
+      fi
+      exec "$ld_cand" --inhibit-cache --library-path "$lib_path" "$real_bin" "$@"
+    fi
+  done
+fi
+
+exec "$real_bin" "$@"

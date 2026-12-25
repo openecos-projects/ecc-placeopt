@@ -1,0 +1,92 @@
+# ECC-DreamPlace kernel modules, one per upstream add_pytorch_extension/add_torch_extension
+# target at the reference commit. Generated once from the upstream CMakeLists; see docs/kernels.md.
+#
+# Columns: module | op | device (cpu/cuda) | status (build/excluded) | deps | sources
+# Sources are relative to src/ops/<op>/. deps: utility openmp cairo lemon munkres flute curand
+# and other modules of the same op. Excluded modules still use pybind types; see docs/kernels.md.
+
+abacus_legalize_cpp | abacus_legalize | cpu | build | openmp utility | src/abacus_legalize.cpp
+adjust_node_area_cpp | adjust_node_area | cpu | build | openmp utility | src/adjust_node_area.cpp
+update_pin_offset_cpp | adjust_node_area | cpu | build | openmp utility | src/update_pin_offset.cpp
+adjust_node_area_cuda | adjust_node_area | cuda | build | openmp utility | src/adjust_node_area_cuda.cpp src/adjust_node_area_cuda_kernel.cu
+update_pin_offset_cuda | adjust_node_area | cuda | build | openmp utility | src/update_pin_offset_cuda.cpp src/update_pin_offset_cuda_kernel.cu
+cell_modeling_cpp | cell_modeling | cpu | build | openmp utility | src/cell_modeling.cpp
+cell_modeling_cuda | cell_modeling | cuda | build | openmp utility | src/cell_modeling_cuda.cpp src/cell_modeling_cuda_kernel.cu
+dct_cpp | dct | cpu | build | openmp utility | src/dct.cpp src/dst.cpp src/dxt.cpp src/dct_2N.cpp
+dct_lee_cpp | dct | cpu | build | openmp utility | src/dct_lee.cpp
+dct2_fft2_cpp | dct | cpu | build | openmp utility | src/dct2_fft2.cpp
+dct_dst_kernel_cuda | dct | cuda | build | openmp utility | src/dct_cuda_kernel.cu src/dst_cuda_kernel.cu
+dct_cuda | dct | cuda | build | openmp dct_dst_kernel_cuda utility | src/dct_cuda.cpp src/dst_cuda.cpp src/dxt_cuda.cpp src/dct_2N_cuda.cpp
+dct_lee_cuda | dct | cuda | build | openmp dct_dst_kernel_cuda utility | src/dct_lee_cuda.cpp src/dct_lee_cuda_kernel.cu
+dct2_fft2_cuda | dct | cuda | build | openmp utility | src/dct2_fft2_cuda.cpp src/dct2_fft2_cuda_kernel.cu
+density_map_cpp | density_map | cpu | build | openmp utility | src/density_map.cpp
+density_map_cuda | density_map | cuda | build | openmp utility | src/density_map_cuda.cpp src/density_map_cuda_kernel.cu
+density_potential_cpp | density_potential | cpu | build | openmp utility | src/density_potential.cpp
+density_potential_cuda | density_potential | cuda | build | openmp utility | src/density_potential_cuda.cpp src/density_potential_cuda_kernel.cu src/density_overflow_cuda_kernel.cu
+discrete_gradient_topk_cpp | discrete_gradient_topk | cpu | build | - | src/quad_gradient_topk.cpp
+draw_place_cpp | draw_place | cpu | build | cairo utility | src/draw_place.cpp
+electric_potential_cpp | electric_potential | cpu | build | openmp utility | src/electric_density_map.cpp src/electric_force.cpp
+electric_potential_cuda | electric_potential | cuda | build | openmp utility | src/electric_density_map_cuda.cpp src/electric_density_map_cuda_kernel.cu src/electric_force_cuda.cpp src/electric_force_cuda_kernel.cu
+global_swap_cpp | global_swap | cpu | build | cairo openmp utility | src/global_swap.cpp
+global_swap_concurrent_cpp | global_swap | cpu | build | cairo openmp utility | src/global_swap_concurrent.cpp
+global_swap_cuda | global_swap | cuda | build | cairo openmp utility | src/global_swap_cuda.cpp src/global_swap_cuda_kernel.cu
+gr_parasitics_cpp | gr_parasitics | cpu | excluded | - | src/route_tree.cpp
+greedy_legalize_cpp | greedy_legalize | cpu | build | openmp utility | src/greedy_legalize.cpp src/legalize_bin_cpu.cpp src/merge_bin_cpu.cpp src/greedy_legalize_cpu.cpp
+hpwl_cpp | hpwl | cpu | build | openmp utility | src/hpwl.cpp
+hpwl_cpp_atomic | hpwl | cpu | build | openmp utility | src/hpwl_atomic.cpp
+hpwl_cuda | hpwl | cuda | build | openmp utility | src/hpwl_cuda.cpp src/hpwl_cuda_kernel.cu
+hpwl_cuda_atomic | hpwl | cuda | build | openmp utility | src/hpwl_cuda_atomic.cpp src/hpwl_cuda_atomic_kernel.cu
+independent_set_matching_cpp | independent_set_matching | cpu | build | cairo openmp lemon munkres utility | src/independent_set_matching.cpp
+independent_set_matching_sequential_cpp | independent_set_matching | cpu | build | cairo openmp lemon munkres utility | src/independent_set_matching_sequential.cpp
+independent_set_matching_cuda | independent_set_matching | cuda | build | cairo curand openmp lemon munkres utility | src/independent_set_matching_cuda.cpp src/independent_set_matching_cuda_kernel.cu
+k_reorder_cpp | k_reorder | cpu | build | cairo openmp utility | src/k_reorder.cpp
+k_reorder_cuda | k_reorder | cuda | build | cairo openmp utility | src/k_reorder_cuda.cpp src/k_reorder_cuda_kernel.cu
+legality_check_cpp | legality_check | cpu | build | openmp utility | src/legality_check.cpp
+logsumexp_wirelength_cpp_merged | logsumexp_wirelength | cpu | build | openmp utility | src/logsumexp_wirelength_merged.cpp
+logsumexp_wirelength_cuda_merged | logsumexp_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/logsumexp_wirelength_cuda_merged.cpp src/logsumexp_wirelength_cuda_merged_kernel.cu
+logsumexp_wirelength_cuda_atomic | logsumexp_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/logsumexp_wirelength_cuda_atomic.cpp src/logsumexp_wirelength_cuda_atomic_kernel.cu
+m2_pa_refine_cpp | m2_pa_refine | cpu | build | openmp utility | src/m2_pa_refine.cpp
+m2_soft_legalize_cpp | m2_soft_legalize | cpu | build | openmp utility | src/m2_soft_legalize.cpp
+macro_legalize_cpp | macro_legalize | cpu | build | openmp lemon utility | src/macro_legalize.cpp
+move_boundary_cpp | move_boundary | cpu | build | openmp utility | src/move_boundary.cpp
+move_boundary_cuda | move_boundary | cuda | build | openmp utility | src/move_boundary_cuda.cpp src/move_boundary_cuda_kernel.cu
+net_subgraph_timing_cpp | net_subgraph_timing | cpu | excluded | openmp utility | src/net_subgraph_timing.cpp src/segment_count_packer.cpp src/candidate_backward_cpu.cpp[fp-contract-off] src/candidate_maintenance.cpp
+net_subgraph_timing_cuda | net_subgraph_timing | cuda | excluded | utility | src/segment_transfer_cuda.cpp src/segment_transfer_cuda_kernel.cu src/candidate_sink_gradients.cu
+pin2pin_attraction_cpp | pin2pin_attraction | cpu | excluded | openmp utility | src/pin2pin_attraction.cpp
+pin2pin_attraction_cuda | pin2pin_attraction | cuda | build | openmp utility | src/pin2pin_attraction_cuda.cpp src/pin2pin_attraction_cuda_kernel.cu
+pin_pos_cpp | pin_pos | cpu | build | openmp utility | src/pin_pos.cpp
+pin_pos_cuda | pin_pos | cuda | build | openmp utility | src/pin_pos_cuda.cpp src/pin_pos_cuda_kernel.cu
+pin_pos_cuda_segment | pin_pos | cuda | build | openmp utility | src/pin_pos_cuda_segment.cpp src/pin_pos_cuda_segment_kernel.cu
+pin_utilization_cpp | pin_utilization | cpu | build | openmp utility | src/pin_utilization_map.cpp
+pin_utilization_cuda | pin_utilization | cuda | build | openmp utility | src/pin_utilization_map_cuda.cpp src/pin_utilization_map_cuda_kernel.cu
+pin_weight_sum_cpp | pin_weight_sum | cpu | build | openmp utility | src/pws.cpp
+pin_weight_sum_cuda | pin_weight_sum | cuda | build | openmp utility | src/pws_cuda.cpp src/pws_cuda_kernel.cu
+pinrudy_cpp | pinrudy | cpu | build | openmp utility | src/pinrudy.cpp
+pinrudy_cuda | pinrudy | cuda | build | openmp utility | src/pinrudy_cuda.cpp src/pinrudy_cuda_kernel.cu
+rc_timing_cpp | rc_timing | cpu | build | flute openmp utility | src/beta_op.cpp src/delay_op.cpp src/ldelay_op.cpp src/load_op.cpp src/binds.cpp
+rmst_wl_cpp | rmst_wl | cpu | build | flute openmp utility | src/rmst_wl.cpp
+same_net_topo_scoring_cpp | routability | cpu | excluded | openmp utility | src/same_net_topo_scoring.cpp
+segment_compaction_cpp | routability | cpu | build | openmp utility | src/segment_compaction.cpp
+prefix_segment_cpp | routability | cpu | build | openmp utility | src/prefix_segment.cpp
+segment_energy_gradient_cpp | routability | cpu | build | openmp utility | src/segment_energy_gradient.cpp
+adaptive_padding_cpp | routability | cpu | excluded | - | src/adaptive_padding.cpp
+segment_energy_gradient_cuda | routability | cuda | build | openmp utility | src/segment_energy_gradient_cuda.cpp src/segment_energy_gradient_cuda_kernel.cu
+segment_compaction_cuda | routability | cuda | build | openmp utility | src/segment_compaction_cuda.cpp src/segment_compaction_cuda_kernel.cu
+prefix_segment_cuda | routability | cuda | build | openmp utility | src/prefix_segment_cuda.cpp src/prefix_segment_cuda_kernel.cu
+rudy_cpp | rudy | cpu | build | openmp utility | src/rudy.cpp
+rudy_cuda | rudy | cuda | build | openmp utility | src/rudy_cuda.cpp src/rudy_cuda_kernel.cu
+size_interpolated_pin_cpp | size_interpolated_pin | cpu | build | utility | src/size_interpolated_pin.cpp
+size_interpolated_pin_cuda | size_interpolated_pin | cuda | build | utility | src/size_interpolated_pin_cuda.cpp src/size_interpolated_pin_cuda_kernel.cu
+steiner_topo_cpp | steiner_topo | cpu | build | flute openmp utility | src/steiner_topo.cpp
+timing_net_weighting_cpp | timing_net_weighting | cpu | excluded | - | src/net_weighting_pybind.cpp
+timing_propagation_cpp | timing_propagation | cpu | build | openmp flute utility | src/timing_propagation_paths.cpp src/timing_kernels.cpp src/incremental_sizing_engine.cpp[fp-contract-off] src/incremental_buffering_engine.cpp[fp-contract-off]
+lut_entry_2d_cpp | timing_propagation | cpu | build | openmp flute utility | src/lut_entry_2d.cpp src/cell_aat_cpu.cpp[fp-contract-off] src/net_aat_cpu.cpp[fp-contract-off] src/timing_lanes_cpu.cpp[fp-contract-off] src/lut_entry_indexed_cpu.cpp[fp-contract-off] src/buffer_interpolate_cpu.cpp[fp-contract-off] src/timing_scatter_cpu.cpp[fp-contract-off]
+lut_entry_2d_cuda | timing_propagation | cuda | build | openmp flute utility | src/lut_entry_2d_cuda.cpp src/lut_entry_2d_cuda_kernel.cu src/lut_entry_indexed_cuda.cpp src/lut_entry_indexed_cuda_kernel.cu src/smooth_scatter_cuda.cpp src/smooth_scatter_cuda_kernel.cu src/hard_scatter_cuda.cpp src/hard_scatter_cuda_kernel.cu src/cell_aat_cuda.cpp src/cell_aat_cuda_kernel.cu src/net_aat_cuda.cpp src/net_aat_cuda_kernel.cu[no-fmad] src/timing_lanes_cuda.cpp src/timing_lanes_cuda_kernel.cu[no-fmad] src/buffer_interpolate_cuda.cpp src/buffer_interpolate_cuda_kernel.cu[no-fmad]
+utility_cxx | utility | cpu | build | - | src/*.cpp src/*.c
+weighted_average_wirelength_cpp | weighted_average_wirelength | cpu | build | openmp utility | src/weighted_average_wirelength.cpp
+weighted_average_wirelength_cpp_atomic | weighted_average_wirelength | cpu | build | openmp utility | src/weighted_average_wirelength_atomic.cpp
+weighted_average_wirelength_cpp_merged | weighted_average_wirelength | cpu | build | openmp utility | src/weighted_average_wirelength_merged.cpp
+integrate_net_weights_cuda | weighted_average_wirelength | cuda | build | openmp utility | src/integrate_net_weights_cuda_kernel.cu
+weighted_average_wirelength_cuda | weighted_average_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/weighted_average_wirelength_cuda.cpp src/weighted_average_wirelength_cuda_kernel.cu
+weighted_average_wirelength_cuda_atomic | weighted_average_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/weighted_average_wirelength_cuda_atomic.cpp src/weighted_average_wirelength_cuda_atomic_kernel.cu
+weighted_average_wirelength_cuda_merged | weighted_average_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/weighted_average_wirelength_cuda_merged.cpp src/weighted_average_wirelength_cuda_merged_kernel.cu

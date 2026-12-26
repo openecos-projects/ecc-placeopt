@@ -7,7 +7,7 @@
 /// and sequential/critical displacement bounds for ABCDPlace detailed placement.
 
 #include <ecc_placeopt/config/placeopt_config.h>
-#include <ecc_placeopt/ops/detailed_place_op.h>
+#include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
 
 #include <torch/torch.h>
 

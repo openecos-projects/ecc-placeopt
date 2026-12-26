@@ -1,4 +1,4 @@
-#include <ecc_placeopt/ops/coalesced_steiner.h>
+#include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
 
 #include <algorithm>
 #include <cmath>

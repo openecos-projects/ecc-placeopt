@@ -22,7 +22,7 @@
 #include <ecc_placeopt/runtime_profile.h>
 #include <ecc_placeopt/flows/discrete_timing_owner.h>
 #include <ecc_placeopt/flows/star_tdp.h>
-#include <ecc_placeopt/ops/macro_exclusion_field.h>
+#include <ecc_placeopt/ops/macro_exclusion/macro_exclusion_field.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
 #include <ecc_placeopt/ops/pin_weight_sum/pin_weight_sum.h>
 #include <ecc_placeopt/ops/pin2pin_attraction/pin2pin_attraction.h>

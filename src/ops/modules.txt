@@ -1,9 +1,8 @@
-# ECC-DreamPlace kernel modules, one per upstream add_pytorch_extension/add_torch_extension
-# target at the reference commit. Generated once from the upstream CMakeLists; see docs/kernels.md.
+# Native operator kernel modules compiled into standalone static targets.
 #
 # Columns: module | op | device (cpu/cuda) | status (build/excluded) | deps | sources
 # Sources are relative to src/ops/<op>/. deps: utility openmp cairo lemon munkres flute curand
-# and other modules of the same op. Excluded modules still use pybind types; see docs/kernels.md.
+# and other modules of the same op. Excluded modules retain legacy pybind-typed entry points.
 
 abacus_legalize_cpp | abacus_legalize | cpu | build | openmp utility | src/abacus_legalize.cpp
 adjust_node_area_cpp | adjust_node_area | cpu | build | openmp utility | src/adjust_node_area.cpp

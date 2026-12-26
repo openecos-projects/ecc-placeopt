@@ -1,7 +1,7 @@
 // Shared __call__ of dreamplace/ops/{k_reorder,independent_set_matching,
 // global_swap}/*.py and ops/utility/star_pairs.py.
 
-#include <ecc_placeopt/ops/detailed_place_op.h>
+#include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
 
 #include <cmath>
 #include <iostream>

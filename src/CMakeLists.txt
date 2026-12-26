@@ -70,13 +70,13 @@ add_library(ecc_placeopt_core STATIC
   nesterov_accelerated_gradient_optimizer.cpp
   place_obj/place_obj.cpp
   place_obj/timing.cpp
-  ops/star_pin_pair.cpp
-  ops/coalesced_steiner.cpp
-  ops/lcb_ff_clock.cpp
-  ops/star_timing_adjoint.cpp
-  ops/dynamic_refresh.cpp
-  ops/row_gap_blockage.cpp
-  ops/macro_exclusion_field.cpp
+  ops/star_tdp/star_pin_pair.cpp
+  ops/star_tdp/coalesced_steiner.cpp
+  ops/star_tdp/lcb_ff_clock.cpp
+  ops/star_tdp/star_timing_adjoint.cpp
+  ops/star_tdp/dynamic_refresh.cpp
+  ops/macro_exclusion/row_gap_blockage.cpp
+  ops/macro_exclusion/macro_exclusion_field.cpp
   non_linear_place/global_place.cpp
   non_linear_place/legalize_detailed_place.cpp
   non_linear_place/call.cpp
@@ -147,7 +147,7 @@ add_library(ecc_placeopt_core STATIC
   ops/macro_legalize/macro_legalize.cpp
   ops/greedy_legalize/greedy_legalize.cpp
   ops/abacus_legalize/abacus_legalize.cpp
-  ops/detailed_place_op.cpp
+  ops/detailed_place/detailed_place_op.cpp
   ops/k_reorder/k_reorder.cpp
   ops/independent_set_matching/independent_set_matching.cpp
   ops/global_swap/global_swap.cpp
@@ -342,9 +342,9 @@ if(ECC_PLACEOPT_ENABLE_CUDA)
   set_target_properties(native_gpugr_cuda_kernels PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
   add_library(gp_fused_cuda_kernels STATIC
     ops/routability/src/deterministic_gather_cuda_kernel.cu
-    ops/star_pin_pair_cuda_kernel.cu
-    ops/coalesced_steiner_cuda_kernel.cu
-    ops/macro_exclusion_cuda_kernel.cu)
+    ops/star_tdp/star_pin_pair_cuda_kernel.cu
+    ops/star_tdp/coalesced_steiner_cuda_kernel.cu
+    ops/macro_exclusion/macro_exclusion_cuda_kernel.cu)
   target_include_directories(gp_fused_cuda_kernels PRIVATE ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(gp_fused_cuda_kernels PRIVATE torch CUDA::cudart)
   set_target_properties(gp_fused_cuda_kernels PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)

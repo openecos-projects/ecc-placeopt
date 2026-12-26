@@ -1,7 +1,7 @@
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/macro_place_db.h>
-#include <ecc_placeopt/ops/coalesced_steiner.h>
-#include <ecc_placeopt/ops/lcb_ff_clock.h>
+#include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
+#include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
 
 #include <cmath>

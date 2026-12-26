@@ -1,7 +1,7 @@
-#include <ecc_placeopt/ops/coalesced_steiner.h>
-#include <ecc_placeopt/ops/dynamic_refresh.h>
-#include <ecc_placeopt/ops/lcb_ff_clock.h>
-#include <ecc_placeopt/ops/star_pin_pair.h>
+#include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
+#include <ecc_placeopt/ops/star_tdp/dynamic_refresh.h>
+#include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
+#include <ecc_placeopt/ops/star_tdp/star_pin_pair.h>
 
 #include <cmath>
 #include <iostream>

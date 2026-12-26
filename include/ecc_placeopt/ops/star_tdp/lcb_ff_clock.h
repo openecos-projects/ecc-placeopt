@@ -3,7 +3,7 @@
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/ops/rc_timing/rc_timing.h>
-#include <ecc_placeopt/ops/star_pin_pair.h>
+#include <ecc_placeopt/ops/star_tdp/star_pin_pair.h>
 
 #include <torch/torch.h>
 

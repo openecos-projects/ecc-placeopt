@@ -5,7 +5,7 @@
 // once; gathers in propagation retain gradients to physical pin RC vectors.
 
 #include <ecc_placeopt/config/runtime_env.h>
-#include <ecc_placeopt/ops/star_timing_adjoint.h>
+#include <ecc_placeopt/ops/star_tdp/star_timing_adjoint.h>
 #include <ecc_placeopt/ops/timing_propagation/sparse_timing.h>
 #include <ecc_placeopt/ops/timing_propagation/action_cell_aat.h>
 #include <ecc_placeopt/ops/timing_propagation/discrete_actions.h>

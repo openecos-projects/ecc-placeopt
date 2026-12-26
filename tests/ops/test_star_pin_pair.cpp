@@ -1,8 +1,8 @@
 #include <ecc_placeopt/config/config_loader.h>
 #include <ecc_placeopt/flows/timing_placement.h>
 #include <ecc_placeopt/macro_place_db.h>
-#include <ecc_placeopt/ops/star_pin_pair.h>
-#include <ecc_placeopt/ops/star_timing_adjoint.h>
+#include <ecc_placeopt/ops/star_tdp/star_pin_pair.h>
+#include <ecc_placeopt/ops/star_tdp/star_timing_adjoint.h>
 
 #include <cmath>
 #include <iostream>

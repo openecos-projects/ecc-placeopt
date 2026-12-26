@@ -1,5 +1,5 @@
 #include <ecc_placeopt/flows/detailed_place_timing.h>
-#include <ecc_placeopt/ops/detailed_place_op.h>
+#include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
 
 #include <torch/torch.h>
 

@@ -7,7 +7,7 @@
 
 #include <ecc_placeopt/config/placeopt_config.h>
 #include <ecc_placeopt/macro_place_db.h>
-#include <ecc_placeopt/ops/coalesced_steiner.h>
+#include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
 #include <ecc_placeopt/ops/rc_timing/rc_timing.h>
 #include <ecc_placeopt/ops/routability/l_shape_routability.h>
 

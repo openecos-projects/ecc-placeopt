@@ -2,12 +2,12 @@
 #include <ecc_placeopt/flows/star_tdp.h>
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/ops/abacus_legalize/abacus_legalize.h>
-#include <ecc_placeopt/ops/detailed_place_op.h>
+#include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
 #include <ecc_placeopt/ops/greedy_legalize/greedy_legalize.h>
 #include <ecc_placeopt/ops/legality_check/legality_check.h>
 #include <ecc_placeopt/ops/macro_legalize/macro_legalize.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
-#include <ecc_placeopt/ops/row_gap_blockage.h>
+#include <ecc_placeopt/ops/macro_exclusion/row_gap_blockage.h>
 #include <ecc_placeopt/place_obj.h>
 #include <ecc_placeopt/runtime_profile.h>
 

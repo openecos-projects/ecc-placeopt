@@ -1,5 +1,5 @@
 #include <ecc_placeopt/flows/star_tdp.h>
-#include <ecc_placeopt/ops/macro_exclusion_field.h>
+#include <ecc_placeopt/ops/macro_exclusion/macro_exclusion_field.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
 
 #include <algorithm>

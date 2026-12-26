@@ -1,7 +1,7 @@
 #include <ecc_placeopt/ops/abacus_legalize/abacus_legalize.h>
 #include <ecc_placeopt/ops/greedy_legalize/greedy_legalize.h>
 #include <ecc_placeopt/ops/legality_check/legality_check.h>
-#include <ecc_placeopt/ops/row_gap_blockage.h>
+#include <ecc_placeopt/ops/macro_exclusion/row_gap_blockage.h>
 
 #include <cmath>
 #include <iostream>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ecc_placeopt/config/star_tdp_config.h>
-#include <ecc_placeopt/ops/star_pin_pair.h>
+#include <ecc_placeopt/ops/star_tdp/star_pin_pair.h>
 #include <ecc_placeopt/ops/steiner_topo/steiner_topo.h>
 
 #include <torch/torch.h>

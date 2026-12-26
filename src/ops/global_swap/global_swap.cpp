@@ -1,7 +1,7 @@
 // Port of dreamplace/ops/global_swap/global_swap.py: GlobalSwapFunction and GlobalSwap.
-// The shared __call__ scaling lives in ops/detailed_place_op.cpp.
+// The shared __call__ scaling lives in ops/detailed_place/detailed_place_op.cpp.
 
-#include <ecc_placeopt/ops/detailed_place_op.h>
+#include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
 
 #include "utility/src/namespace.h"
 #include <ecc_placeopt/device_dispatch.h>

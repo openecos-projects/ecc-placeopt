@@ -6,8 +6,8 @@
 
 #include <ecc_placeopt/config/runtime_env.h>
 #include <ecc_placeopt/flows/gr_sizing.h>
-#include <ecc_placeopt/ops/lcb_ff_clock.h>
-#include <ecc_placeopt/ops/macro_exclusion_field.h>
+#include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
+#include <ecc_placeopt/ops/macro_exclusion/macro_exclusion_field.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
 #include <ecc_placeopt/ops/pin_weight_sum/pin_weight_sum.h>
 #include <ecc_placeopt/ops/rc_timing/rc_timing.h>

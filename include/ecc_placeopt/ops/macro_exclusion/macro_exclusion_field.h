@@ -3,7 +3,7 @@
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/config/star_tdp_config.h>
 #include <ecc_placeopt/macro_place_db.h>
-#include <ecc_placeopt/ops/row_gap_blockage.h>
+#include <ecc_placeopt/ops/macro_exclusion/row_gap_blockage.h>
 
 #include <torch/torch.h>
 

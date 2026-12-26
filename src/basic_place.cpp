@@ -16,7 +16,7 @@
 #include <ecc_placeopt/numpy_compat.h>
 #include <ecc_placeopt/ops/draw_place/draw_place.h>
 #include <ecc_placeopt/ops/hpwl/hpwl.h>
-#include <ecc_placeopt/ops/lcb_ff_clock.h>
+#include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
 #include <ecc_placeopt/ops/move_boundary/move_boundary.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
 #include <ecc_placeopt/ops/pin_weight_sum/pin_weight_sum.h>

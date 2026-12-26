@@ -9,7 +9,7 @@
 #include <ecc_placeopt/config/runtime_env.h>
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/flows/hold_timing.h>
-#include <ecc_placeopt/ops/star_timing_adjoint.h>
+#include <ecc_placeopt/ops/star_tdp/star_timing_adjoint.h>
 #include <ecc_placeopt/ops/timing_propagation/early_propagation.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_native.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>

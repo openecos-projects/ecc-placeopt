@@ -3911,11 +3911,15 @@ std::vector<int> IncrementalSizingEngine::computeAffectedInstances(
   };
 
   // 1. Pins whose RC/slew/cell values changed + all pins sharing those nets.
+  // Guard with visited_net so high-fanout nets with many changed pins are expanded
+  // once in O(F) instead of O(K * F^2).
+  std::vector<uint8_t> visited_net(static_cast<std::size_t>(num_nets_), 0);
   for (int p : changed_pins) {
     if (p < 0 || p >= num_pins_) continue;
     mark_inst(pin_owner_[p]);
     const int net = pin_net_[p];
-    if (net >= 0 && net < num_nets_) {
+    if (net >= 0 && net < num_nets_ && !visited_net[static_cast<std::size_t>(net)]) {
+      visited_net[static_cast<std::size_t>(net)] = 1;
       for (int np : net_pins_[net]) mark_inst(pin_owner_[np]);
     }
   }

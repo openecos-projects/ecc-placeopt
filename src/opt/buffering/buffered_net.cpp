@@ -120,7 +120,8 @@ uint32_t BufferedNet::bufferCount() const {
 BufferedNetPtr buildBufferedNetTree(ieco::NetId net, const ieco::DesignView& design,
                                     const ieco::TimingView& timing,
                                     const analysis::ParasiticEstimator& parasitics,
-                                    const ieco::RoutingView* routing, bool use_gr_routes) {
+                                    const ieco::RoutingView* routing, bool use_gr_routes,
+                                    bool fetch_requireds) {
   if (!design.isAttached() || !design.isNetAlive(net)) return nullptr;
   ieco::RouteTree3D rt;
   if (routing && routing->isAttached() && (use_gr_routes || routing->isUsingExactEgr())) {
@@ -132,13 +133,14 @@ BufferedNetPtr buildBufferedNetTree(ieco::NetId net, const ieco::DesignView& des
   if (!rt.valid()) {
     rt = parasitics.buildSteinerRoute(net);
   }
-  return buildBufferedNetTreeFromRoute(net, rt, design, timing, parasitics);
+  return buildBufferedNetTreeFromRoute(net, rt, design, timing, parasitics, fetch_requireds);
 }
 
 BufferedNetPtr buildBufferedNetTreeFromRoute(ieco::NetId net, const ieco::RouteTree3D& rt,
                                              const ieco::DesignView& design,
                                              const ieco::TimingView& timing,
-                                             const analysis::ParasiticEstimator& parasitics) {
+                                             const analysis::ParasiticEstimator& parasitics,
+                                             bool fetch_requireds) {
   if (!design.isAttached() || !design.isNetAlive(net)) return nullptr;
   const ieco::PinId drv = design.netDriverPin(net);
   if (drv == ieco::kInvalidId || !design.isPinAlive(drv)) return nullptr;
@@ -161,7 +163,7 @@ BufferedNetPtr buildBufferedNetTreeFromRoute(ieco::NetId net, const ieco::RouteT
                        timing.pinInputCap(sp, ieco::CornerMode::kLate, ieco::RiseFall::kFall))
             : 2e-15f;
     const float req =
-        timing.isAttached()
+        (fetch_requireds && timing.isAttached())
             ? std::min(timing.pinRequired(sp, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                        timing.pinRequired(sp, ieco::CornerMode::kLate, ieco::RiseFall::kFall))
             : std::numeric_limits<float>::infinity();

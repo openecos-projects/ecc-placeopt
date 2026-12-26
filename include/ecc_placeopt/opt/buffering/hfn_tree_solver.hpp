@@ -150,6 +150,9 @@ struct HfnCandidatePlan {
   float pred_setup_wns_s = -std::numeric_limits<float>::infinity();
   float pred_setup_tns_s = -std::numeric_limits<float>::infinity();
   float pred_hold_margin_s = std::numeric_limits<float>::infinity();
+  float pred_worst_cap_ratio = 0.0f;
+  float pred_worst_slew_ratio = 0.0f;
+  uint32_t pred_drv_vios = 0;
   bool pred_hold_safe = true;
   double pred_area_dbu2 = 0.0;
   uint32_t num_repeaters = 0;
@@ -158,6 +161,11 @@ struct HfnCandidatePlan {
   uint32_t shallow_sinks = 0;  // sinks at depth <= 1
   bool valid = false;
 };
+
+/// Fit a single BUF/INV master's 2D dual-corner NLDM repeater model.
+bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView& timing,
+                         const analysis::TechDesignScale& scale, ieco::MasterId master,
+                         bool is_inv, HfnRepeaterModel& out_model);
 
 /// Build a compact, Pareto-diverse technology-agnostic repeater palette (both BUF and INV)
 /// calibrated from exact dual-corner NLDM cell arcs.
@@ -178,11 +186,22 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
     const std::vector<HfnRepeaterModel>& palette, const HfnSolverOptions& opts);
 
 /// Evaluate an existing `ieco::BufferTreePlan` analytically against `(driver, sinks, palette, opts)`
-/// to compute exact per-sink arrival / setup WNS / setup TNS / early hold margin.
+/// to compute exact per-sink arrival / setup WNS / setup TNS / early hold margin / DRV ratios.
 void evaluateHfnPlanAnalytical(const HfnDriverModel& driver,
                                const std::vector<HfnSinkRecord>& sinks,
                                const std::vector<HfnRepeaterModel>& palette,
                                const HfnSolverOptions& opts, HfnCandidatePlan& io_cand);
+
+/// Select the winning candidate analytically using the exact same DRV, hold-floor, structural
+/// headroom, and setup WNS/TNS competition rules as `verifyAndCommitBestHfnCandidate` without
+/// running per-net full-chip OpenSTA trials. Returns winning index or -1 if none is valid.
+int selectBestHfnCandidateAnalytical(const std::vector<HfnCandidatePlan>& candidates,
+                                     const HfnSolverOptions& opts);
+
+/// Fast O(|sinks| + |bufs|) live netlist polarity and sink-coverage check (zero STA calls).
+bool verifyLiveHfnTreePolarity(const ieco::DesignView& design, const ieco::TimingView& timing,
+                               ieco::NetId root_net, const std::vector<ieco::PinId>& expected_sinks,
+                               uint32_t& out_max_depth);
 
 /// Verification result for a single candidate tree evaluated inside an EcoTransaction.
 struct HfnVerifiedEval {

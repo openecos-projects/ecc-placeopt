@@ -864,6 +864,82 @@ void testUltraDenseCompactBudget() {
             << " WNS=" << (finalists.front().pred_setup_wns_s * 1e12f) << "ps\n";
 }
 
+// ----------------------------------------------------------------------------
+// Check 10: 20,000-Sink ALL-Constrained Skewed SoC Scalability & Isolation Test
+//   Reproduces giant synchronous SoC reset/enable nets (like 19k-fanout FFs where
+//   EVERY sink has finite late+early timing constraints, unlike unconstrained nets).
+//   Verifies O(F log F) hierarchical bulk-subtree collapse solves in < 500ms while
+//   keeping critical sinks isolated (depth <= 1) and beating BalancedRef!
+// ----------------------------------------------------------------------------
+void test20000AllConstrainedSocScalability() {
+  const auto pal = makeStandardPalette();
+  auto drv = makeDriver(/*r_drv=*/800.0f, /*max_cap=*/160e-15f);
+  drv.loc = {200000, 200000};
+  auto opts = makeBaseOptions();
+  opts.check_hold = true;
+  opts.max_leaf_fanout = 16;
+  opts.max_trunk_fanout = 10;
+
+  constexpr uint32_t kNumSinks = 20000;
+  std::vector<HfnSinkRecord> sinks;
+  sinks.reserve(kNumSinks);
+  for (uint32_t i = 0; i < kNumSinks; ++i) {
+    const int32_t x = static_cast<int32_t>((i % 200) * 2000 + 2000);
+    const int32_t y = static_cast<int32_t>((i / 200) * 4000 + 2000);
+    float rat = 450e-12f + static_cast<float>(i % 20) * 10e-12f;
+    if (i < 8) rat = -800e-12f;
+    else if (i < 128) rat = -250e-12f + static_cast<float>(i % 8) * 12e-12f;
+    // Place critical sinks near driver so direct/express isolation is physically fast.
+    const ieco::PointDbu loc = (i < 8)
+                                   ? ieco::PointDbu{200000 + static_cast<int32_t>(i) * 2000, 200000}
+                                   : ieco::PointDbu{x, y};
+    // Every single sink is BOTH setup-constrained AND early-hold-constrained!
+    sinks.push_back(makeSink(i, loc, rat, rat, 2.5e-15f, /*l_e=*/-50e-12f));
+  }
+
+  const auto bal = makeBalancedRef(sinks, drv, pal, opts, /*leaf_grp=*/8u);
+  check(bal.valid, "Check10: BalancedRef must be valid on 20k all-constrained net");
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto finalists = solveHfnBufferTreeAnalytical(1, drv, sinks, pal, opts);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  check(!finalists.empty() && finalists.front().valid,
+        "Check10: 20k all-constrained solver must produce a valid tree");
+  const auto& best = finalists.front();
+  const auto audit = auditPlanStructure(best.plan, sinks, pal);
+  check(audit.valid_dag && audit.exact_coverage && audit.even_polarity,
+        "Check10: 20k all-constrained tree failed DAG/coverage/polarity audit");
+
+  uint32_t max_crit_depth = 0;
+  for (size_t i = 0; i < 8; ++i) max_crit_depth = std::max(max_crit_depth, audit.sink_depth[i]);
+  std::vector<HfnCandidatePlan> compete;
+  compete.push_back(bal);
+  for (const auto& c : finalists) compete.push_back(c);
+  const int win_idx = selectBestHfnCandidateAnalytical(compete, opts);
+  std::cout << "[Check10 20k-AllConstrained] runtime=" << ms << "ms BalWNS="
+            << (bal.pred_setup_wns_s * 1e12f) << "ps DPWNS=" << (best.pred_setup_wns_s * 1e12f)
+            << "ps crit_depth=" << max_crit_depth << " bufs=" << best.num_repeaters
+            << " bal(d=" << bal.max_depth << ",tns=" << (bal.pred_setup_tns_s * 1e9f)
+            << "ns,a=" << bal.pred_area_dbu2 << ",drv=" << bal.pred_drv_vios
+            << ") dp(d=" << best.max_depth << ",tns=" << (best.pred_setup_tns_s * 1e9f)
+            << "ns,a=" << best.pred_area_dbu2 << ",drv=" << best.pred_drv_vios
+            << ") winner=" << win_idx << "\n";
+  check(max_crit_depth <= 1u,
+        "Check10: top critical sinks on 20k all-constrained net must stay at depth <= 1");
+  check(best.pred_setup_wns_s > bal.pred_setup_wns_s + 40e-12f,
+        "Check10: DP must beat BalancedRef by >40ps on 20k all-constrained skewed net");
+  check(win_idx >= 1, "Check10: selectBestHfnCandidateAnalytical must choose DP finalist over Bal");
+#if defined(__SANITIZE_ADDRESS__)
+  constexpr double kMaxMs = 4000.0;
+#else
+  constexpr double kMaxMs = 500.0;
+#endif
+  check(ms < kMaxMs,
+        "Check10: 20k all-constrained solve exceeded runtime budget (" + std::to_string(ms) + "ms)");
+}
+
 }  // namespace
 
 int main() {
@@ -877,6 +953,7 @@ int main() {
     testEmptyAndUnattachedSafety();
     testSlewDegradationEffortAndLargeConstrainedNet();
     testUltraDenseCompactBudget();
+    test20000AllConstrainedSocScalability();
     std::cout << "test_hfn_tree_solver PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

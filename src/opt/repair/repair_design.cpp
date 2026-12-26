@@ -773,6 +773,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       std::vector<ClampedInArc> frozen_in_arcs;
       std::vector<ParentNetCapGuard> frozen_in_guards;
       std::vector<ieco::NetId> frozen_in_nets;
+      std::unordered_set<ieco::PinId> frozen_crit_sinks;
     };
     std::vector<PassViolNet> viol_nets;
     std::unordered_map<ieco::MasterId, std::vector<ieco::MasterId>> sorted_equiv_cache;
@@ -1047,6 +1048,17 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                  (!dv.isInstDontTouch(drv_inst) && !dv.isInstProtected(drv_inst)))) {
               buildParentNetCapGuards(drv_inst, pvn.frozen_drv_late_slack, pvn.frozen_in_nets,
                                       pvn.frozen_in_guards);
+            }
+          }
+        }
+        // Freeze negative-slack sink pins while timing is clean so fanout splitting
+        // never triggers lazy full-chip OpenSTA updates mid-pass (R04).
+        if (opts.allow_buffering && (sink_cnt > 16u || fo_v)) {
+          for (ieco::PinId sp : pins) {
+            if (sp == drv || !dv.isPinAlive(sp)) continue;
+            const float s = tv.pinWorstSlack(sp, ieco::CornerMode::kLate);
+            if (std::isfinite(s) && s < 0.0f) {
+              pvn.frozen_crit_sinks.insert(sp);
             }
           }
         }
@@ -1507,9 +1519,9 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         std::vector<SinkSortKey> sink_keys;
         sink_keys.reserve(sinks.size());
         for (ieco::PinId sp : sinks) {
-          const float s = tv.pinWorstSlack(sp, ieco::CornerMode::kLate);
+          const bool is_crit = vn.frozen_crit_sinks.count(sp) > 0;
           const auto loc = dv.pinLocation(sp);
-          sink_keys.push_back({sp, std::isfinite(s) && s < 0.0f, loc.y / stripe_h, loc.x});
+          sink_keys.push_back({sp, is_crit, loc.y / stripe_h, loc.x});
         }
         std::sort(sink_keys.begin(), sink_keys.end(),
                   [](const SinkSortKey& a, const SinkSortKey& b) {
@@ -1684,7 +1696,8 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         }
         auto bnet = buildBufferedNetTree(
             nid, dv, tv, parasitics, &session.routing(),
-            opts.use_gr_routes && !opts.pre_placement && !extreme_detour_2pin);
+            opts.use_gr_routes && !opts.pre_placement && !extreme_detour_2pin,
+            /*fetch_requireds=*/false);
         if (!bnet) continue;
         if (extreme_detour_2pin) ++res.detour_corridor_nets;
 

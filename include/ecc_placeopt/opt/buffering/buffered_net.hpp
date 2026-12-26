@@ -67,10 +67,13 @@ struct BufferedNet {
 
 /// Build an unbuffered BufferedNet tree rooted at `net`'s driver pin from an explicit
 /// 3D route tree (falling back to a star tree if `rt` has no segments).
+/// When `fetch_requireds` is false, skips `timing.pinRequired()` queries so callers
+/// inside frozen-timing repair passes do not trigger lazy full-chip STA updates.
 BufferedNetPtr buildBufferedNetTreeFromRoute(ieco::NetId net, const ieco::RouteTree3D& rt,
                                              const ieco::DesignView& design,
                                              const ieco::TimingView& timing,
-                                             const analysis::ParasiticEstimator& parasitics);
+                                             const analysis::ParasiticEstimator& parasitics,
+                                             bool fetch_requireds = true);
 
 /// Build an unbuffered BufferedNet tree rooted at `net`'s driver pin using either
 /// 3D GR segments (when `use_gr_routes` && `routing->isAttached()`) or placement
@@ -79,7 +82,8 @@ BufferedNetPtr buildBufferedNetTree(ieco::NetId net, const ieco::DesignView& des
                                     const ieco::TimingView& timing,
                                     const analysis::ParasiticEstimator& parasitics,
                                     const ieco::RoutingView* routing = nullptr,
-                                    bool use_gr_routes = true);
+                                    bool use_gr_routes = true,
+                                    bool fetch_requireds = true);
 
 /// Convert a buffered `BufferedNet` tree (containing 0 or more kBuffer nodes) into
 /// an atomic `ieco::BufferTreePlan` ready for `DesignView::applyBufferTree()`.

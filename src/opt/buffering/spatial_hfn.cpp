@@ -486,10 +486,10 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     return {std::clamp(x, core.xl, core.xh), std::clamp(y, core.yl, core.yh)};
   };
 
-  std::unordered_map<ieco::NetId, size_t> initial_load_counts;
+  const uint32_t nn = design.numNetSlots();
+  std::vector<uint32_t> initial_load_counts(nn, 0u);
   std::unordered_set<ieco::NetId> drv_entry_nets;
   std::vector<ieco::NetId> hfn_nets;
-  const uint32_t nn = design.numNetSlots();
   const size_t kMinDrvSinks = std::max<size_t>(4u, opts.min_drv_sinks);
   uint32_t icg_upsized = 0;
 
@@ -584,11 +584,12 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   std::vector<NonSdcIcgNet> non_sdc_icg_nets;
   double planned_icg_area = live_area;
 
+  std::vector<ieco::PinId> loads;
+  loads.reserve(64);
   for (ieco::NetId nid = 0; nid < nn; ++nid) {
     if (!design.isNetAlive(nid) || design.isClockNet(nid) || timing.isClockNet(nid)) continue;
     if (opts.respect_dont_touch && design.isDontTouchNet(nid)) continue;
     ieco::PinId drv = ieco::kInvalidId;
-    std::vector<ieco::PinId> loads;
     if (!collectDriverAndLoads(design, nid, drv, loads)) continue;
     if (timing.isClockPin(drv)) continue;
     bool is_non_sdc_icg = false;
@@ -655,7 +656,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         }
       }
     }
-    initial_load_counts[nid] = loads.size();
+    initial_load_counts[nid] = static_cast<uint32_t>(loads.size());
     if (is_non_sdc_icg) continue;
     if (loads.size() > kHfnNetThreshold) {
       hfn_nets.push_back(nid);
@@ -766,8 +767,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         if (ba != bb) return ba < bb;
       }
     }
-    const size_t ca = initial_load_counts[a];
-    const size_t cb = initial_load_counts[b];
+    const size_t ca = (a < initial_load_counts.size()) ? initial_load_counts[a] : 0u;
+    const size_t cb = (b < initial_load_counts.size()) ? initial_load_counts[b] : 0u;
     if (ca != cb) return ca > cb;
     return design.netName(a) < design.netName(b);
   });
@@ -780,8 +781,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       if (design.pinDir(op) != ieco::PinDir::kOutput) continue;
       const ieco::NetId on = design.pinNet(op);
       if (on == ieco::kInvalidId) continue;
-      auto it = initial_load_counts.find(on);
-      if (it != initial_load_counts.end() && it->second >= kCascadeHfnThreshold) {
+      if (on < initial_load_counts.size() && initial_load_counts[on] >= kCascadeHfnThreshold) {
         return true;
       }
     }
@@ -804,13 +804,18 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   std::vector<HfnRepeaterModel> palette = buildHfnRepeaterPalette(
       design, timing, scale, opts.allow_inverter_tree, effective_compact_mode,
       opts.respect_dont_use);
-  // Ensure BalancedRef masters are always present in `palette` for exact analytical comparison.
+  // Ensure BalancedRef & Tier-2 compact masters are always present in `palette` with exact
+  // 2D NLDM fitting for apples-to-apples analytical comparison.
   auto ensureMasterInPalette = [&](const BufChoice& bc, bool is_inv) {
     if (bc.master == ieco::kInvalidId) return;
     for (const auto& rm : palette) {
       if (rm.master == bc.master) return;
     }
     HfnRepeaterModel rm;
+    if (fitHfnRepeaterModel(design, timing, scale, bc.master, is_inv, rm)) {
+      palette.push_back(std::move(rm));
+      return;
+    }
     rm.master = bc.master;
     rm.name = bc.name;
     rm.is_inv = is_inv;
@@ -834,6 +839,14 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   if (use_inv_tree) {
     ensureMasterInPalette(inv_leaf_choice, true);
     ensureMasterInPalette(inv_trunk_choice, true);
+  }
+  if (dense_auto_two_tier) {
+    ensureMasterInPalette(compact_leaf_choice, false);
+    ensureMasterInPalette(compact_trunk_choice, false);
+    if (compact_use_inv_tree) {
+      ensureMasterInPalette(compact_inv_leaf_choice, true);
+      ensureMasterInPalette(compact_inv_trunk_choice, true);
+    }
   }
 
   HfnSolverOptions sopts;
@@ -1103,14 +1116,16 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     return plan;
   };
 
-  // 3. Unified HFN Buffer-Tree Synthesis loop:
-  //    - Tier-2 (when enable_two_tier_area_hfn): unconstrained or slack-abundant non-critical
-  //      nets use compact repeaters + wider fanout, verified electrically for 0 DRV & hold/setup
-  //      safety with automatic fallback to Tier-1.
-  //    - Tier-1 (critical / tight-slack nets): BalancedRef competes against Dual-Window DP
-  //      finalists from HfnTreeSolver inside the unified transactional verifier.
+  // 3. Two-Wave Batched HFN Buffer-Tree Synthesis (O(1) incremental STA updates regardless of
+  //    Hfn net count, eliminating O(N_hfn * N_chip) OpenSTA rebuildDrvViolSets storms and
+  //    O(F^2) ConcreteParasiticNetwork::disconnectPin overhead on 10k-20k+ fanout SoC nets!):
+  //    - Wave 1 (giant cliffs, fanout >= 256): planned read-only, batch-pre-cleared parasitics,
+  //      batch-committed, 1 single STA refresh so -100..-665ns unbuffered RC artifacts vanish.
+  //    - Wave 2 (all remaining HFN & DRV nets): planned read-only against fresh post-Wave-1
+  //      slacks using exact 2D NLDM + Elmore competition (`selectBestHfnCandidateAnalytical`),
+  //      batch-pre-cleared parasitics for large nets, batch-committed, 1 single STA refresh,
+  //      followed by authoritative OpenSTA DRV audit & in-place Tier-2 promotion if needed!
   float chip_wns_s = timing.globalMetrics().setup_wns;
-  bool refreshed_chip_wns_post_giant = false;
   const size_t kNoncritLeafFo = std::max<size_t>(
       kLeafMaxFanout,
       static_cast<size_t>(ultra_dense ? std::max<uint32_t>(opts.noncrit_leaf_max_fanout, 32u)
@@ -1119,342 +1134,607 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       kTrunkMaxFanout,
       static_cast<size_t>(ultra_dense ? std::max<uint32_t>(opts.noncrit_trunk_max_fanout, 18u)
                                       : opts.noncrit_trunk_max_fanout));
-  bool sta_dirty_from_fast_commits = false;
-  for (ieco::NetId nid : hfn_nets) {
-    if (res.buffers_inserted >= buf_cap || live_area >= max_area_dbu2) break;
-    if (!design.isNetAlive(nid)) continue;
-    ieco::PinId driver = ieco::kInvalidId;
-    std::vector<ieco::PinId> net_loads;
-    const bool is_drv_entry = drv_entry_nets.count(nid) > 0;
-    if (!collectDriverAndLoads(design, nid, driver, net_loads)) {
-      continue;
-    }
-    if (!is_drv_entry && net_loads.size() <= kLeafMaxFanout) {
-      continue;
-    }
-    if (is_drv_entry && net_loads.size() < kMinDrvSinks) {
-      continue;
-    }
-    const size_t net_leaf_fo =
-        is_drv_entry ? std::min<size_t>(kLeafMaxFanout, std::max<size_t>(4u, net_loads.size() / 2u))
-                     : kLeafMaxFanout;
 
-    // Refresh chip_wns_s ONCE after the first few giant unbuffered HFN nets are built so
-    // an initial >5ns unbuffered HFN cliff doesn't distort Tier-2 classification, WITHOUT
-    // calling globalMetrics() on every net (O(1) scans instead of O(N_hfn) scans!).
-    if (dense_auto_two_tier && !refreshed_chip_wns_post_giant && res.nets_rebuilt >= 6u &&
-        std::isfinite(chip_wns_s) && chip_wns_s < -3000e-12f) {
-      if (sta_dirty_from_fast_commits) {
-        timing.updateIncremental();
-        sta_dirty_from_fast_commits = false;
+  struct PlannedHfnNet {
+    ieco::NetId nid = ieco::kInvalidId;
+    bool is_drv_entry = false;
+    bool is_tier2 = false;
+    bool is_dp_isolated = false;
+    uint32_t load_count = 0;
+    uint32_t est_depth = 0;
+    HfnCandidatePlan winner;
+    ieco::BufferTreePlan bal_fallback_plan;
+    std::vector<ieco::PinId> loads;
+    std::vector<float> base_early_slk;
+  };
+  struct CommittedCompactAudit {
+    ieco::NetId root_net = ieco::kInvalidId;
+    std::vector<std::pair<ieco::InstId, ieco::NetId>> buf_out_pairs;
+  };
+  struct CommittedDpAudit {
+    ieco::NetId root_net = ieco::kInvalidId;
+    std::vector<ieco::PinId> loads;
+    std::vector<float> base_early_slk;
+    ieco::BufferTreePlan bal_fallback_plan;
+    std::vector<ieco::InstId> inserted_buffers;
+    std::vector<ieco::NetId> created_nets;
+    double dp_area = 0.0;
+    uint32_t dp_bufs = 0;
+    uint32_t direct_sinks = 0;
+    uint32_t express_sinks = 0;
+  };
+
+  bool sta_synced_at_end = false;
+  auto executeHfnWave = [&](const std::vector<ieco::NetId>& wave_nets, bool refresh_sta_after) {
+    if (wave_nets.empty()) return;
+    if (res.buffers_inserted >= buf_cap || live_area >= max_area_dbu2) return;
+
+    // Phase A: Pure read-only planning & exact 2D NLDM analytical selection (ZERO STA updates!)
+    std::vector<PlannedHfnNet> planned;
+    planned.reserve(wave_nets.size());
+    double planned_area = live_area;
+    uint32_t planned_bufs = res.buffers_inserted;
+    uint32_t planned_rebuilt = res.nets_rebuilt;
+
+    for (ieco::NetId nid : wave_nets) {
+      if (planned_bufs >= buf_cap || planned_area >= max_area_dbu2) break;
+      if (!design.isNetAlive(nid)) continue;
+      ieco::PinId driver = ieco::kInvalidId;
+      std::vector<ieco::PinId> net_loads;
+      const bool is_drv_entry = drv_entry_nets.count(nid) > 0;
+      if (!collectDriverAndLoads(design, nid, driver, net_loads)) continue;
+      if (!is_drv_entry && net_loads.size() <= kLeafMaxFanout) continue;
+      if (is_drv_entry && net_loads.size() < kMinDrvSinks) continue;
+
+      const size_t net_leaf_fo =
+          is_drv_entry ? std::min<size_t>(kLeafMaxFanout, std::max<size_t>(4u, net_loads.size() / 2u))
+                       : kLeafMaxFanout;
+
+      bool has_constrained_timing = false;
+      float min_sink_late_slack = std::numeric_limits<float>::infinity();
+      float max_sink_late_slack = -std::numeric_limits<float>::infinity();
+      for (ieco::PinId lp : net_loads) {
+        if (std::isfinite(timing.pinRequired(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise)) ||
+            std::isfinite(timing.pinRequired(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall))) {
+          has_constrained_timing = true;
+          const float sl = timing.pinWorstSlack(lp, ieco::CornerMode::kLate);
+          if (std::isfinite(sl)) {
+            min_sink_late_slack = std::min(min_sink_late_slack, sl);
+            max_sink_late_slack = std::max(max_sink_late_slack, sl);
+          }
+        }
       }
-      chip_wns_s = timing.globalMetrics().setup_wns;
-      refreshed_chip_wns_post_giant = true;
-    }
-    if (dense_auto_two_tier && sta_dirty_from_fast_commits) {
-      timing.updateIncremental();
-      sta_dirty_from_fast_commits = false;
-    }
-    bool has_constrained_timing = false;
-    float min_sink_late_slack = std::numeric_limits<float>::infinity();
-    float max_sink_late_slack = -std::numeric_limits<float>::infinity();
-    for (ieco::PinId lp : net_loads) {
-      if (std::isfinite(timing.pinRequired(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise)) ||
-          std::isfinite(timing.pinRequired(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall))) {
-        has_constrained_timing = true;
-        const float sl = timing.pinWorstSlack(lp, ieco::CornerMode::kLate);
-        if (std::isfinite(sl)) {
-          min_sink_late_slack = std::min(min_sink_late_slack, sl);
-          max_sink_late_slack = std::max(max_sink_late_slack, sl);
-        }
-      }
-    }
-    // Never send a skewed critical net (prime candidate for Tier-1 Critical-Sink Isolation!)
-    // into Tier-2 compact synthesis.
-    const bool has_critical_skew =
-        std::isfinite(min_sink_late_slack) && min_sink_late_slack < 2.0f * d_fo4 &&
-        std::isfinite(max_sink_late_slack) &&
-        (max_sink_late_slack - min_sink_late_slack) > 4.0f * d_fo4;
-    const bool pos_abundant =
-        std::isfinite(min_sink_late_slack) && min_sink_late_slack > 5.0f * d_fo4 &&
-        (!std::isfinite(chip_wns_s) || min_sink_late_slack > chip_wns_s + 8.0f * d_fo4);
-    // Under genuine density/budget pressure (>=84% util or <4% headroom), allow strictly
-    // non-skewed, deeply off-critical nets on negative-WNS chips to use compact Tier-2 trees
-    // with strict post-build slack & DRV verification. On sparse (<84%) chips, never weaken
-    // negatively-slacked HFN nets for minor buffer savings.
-    const bool dense_pressure_now =
-        ultra_dense || (live_area >= 0.84 * core_area) ||
-        (max_area_dbu2 - live_area < 0.04 * core_area);
-    const float rel_slack_floor =
-        std::max(ultra_dense ? -1500e-12f : -1200e-12f,
-                 (ultra_dense ? 0.50f : 0.35f) * chip_wns_s);
-    const bool neg_chip_rel_noncrit =
-        dense_pressure_now && !has_critical_skew && std::isfinite(chip_wns_s) &&
-        chip_wns_s < -4.0f * d_fo4 && std::isfinite(min_sink_late_slack) &&
-        min_sink_late_slack > rel_slack_floor &&
-        min_sink_late_slack >
-            chip_wns_s + std::max<float>(std::max(8.0f * d_fo4, 350e-12f),
-                                         0.45f * std::abs(chip_wns_s));
-    const bool is_tier2_noncrit =
-        dense_auto_two_tier && (!has_constrained_timing || pos_abundant || neg_chip_rel_noncrit);
 
-    const double net_area_cap =
-        (res.nets_rebuilt == 0) ? hard_first_net_area_dbu2 : max_area_dbu2;
-    const uint32_t rem_bufs =
-        (opts.max_buffers > 0) ? (buf_cap - res.buffers_inserted) : 0u;
+      const bool has_critical_skew =
+          std::isfinite(min_sink_late_slack) && min_sink_late_slack < 2.0f * d_fo4 &&
+          std::isfinite(max_sink_late_slack) &&
+          (max_sink_late_slack - min_sink_late_slack) > 4.0f * d_fo4;
+      const bool pos_abundant =
+          std::isfinite(min_sink_late_slack) && min_sink_late_slack > 5.0f * d_fo4 &&
+          (!std::isfinite(chip_wns_s) || min_sink_late_slack > chip_wns_s + 8.0f * d_fo4);
+      const bool dense_pressure_now =
+          ultra_dense || (planned_area >= 0.84 * core_area) ||
+          (max_area_dbu2 - planned_area < 0.04 * core_area);
+      const float rel_slack_floor =
+          std::max(ultra_dense ? -1500e-12f : -1200e-12f,
+                   (ultra_dense ? 0.50f : 0.35f) * chip_wns_s);
+      const bool neg_chip_rel_noncrit =
+          dense_pressure_now && !has_critical_skew && std::isfinite(chip_wns_s) &&
+          chip_wns_s < -4.0f * d_fo4 && std::isfinite(min_sink_late_slack) &&
+          min_sink_late_slack > rel_slack_floor &&
+          min_sink_late_slack >
+              chip_wns_s + std::max<float>(std::max(8.0f * d_fo4, 350e-12f),
+                                           0.45f * std::abs(chip_wns_s));
+      const bool is_tier2_noncrit =
+          dense_auto_two_tier && (!has_constrained_timing || pos_abundant || neg_chip_rel_noncrit);
 
-    // Tier-2 compact fast path with electrical DRV + setup/hold verification & Tier-1 fallback.
-    if (is_tier2_noncrit) {
-      uint32_t cmp_depth = 0;
-      const size_t cmp_leaf_fo = is_drv_entry ? net_leaf_fo : kNoncritLeafFo;
-      ieco::BufferTreePlan cmp_plan = buildBalancedRefPlan(
-          nid, driver, net_loads, compact_leaf_choice, compact_trunk_choice,
-          compact_inv_leaf_choice, compact_inv_trunk_choice, compact_use_inv_tree, cmp_leaf_fo,
-          kNoncritTrunkFo, kLeafMaxHpwl, cmp_depth);
-      if (!cmp_plan.nodes.empty()) {
-        if (sta_dirty_from_fast_commits) {
-          timing.updateIncremental();
-          sta_dirty_from_fast_commits = false;
+      const double net_area_cap =
+          (planned_rebuilt == 0u) ? hard_first_net_area_dbu2 : max_area_dbu2;
+      const uint32_t rem_bufs =
+          (opts.max_buffers > 0u) ? (buf_cap - planned_bufs) : 0u;
+
+      HfnSolverOptions net_sopts = sopts;
+      net_sopts.max_area_budget_dbu2 = std::max(0.0, net_area_cap - planned_area);
+      net_sopts.max_buffers_budget = rem_bufs;
+
+      bool extracted_problem = false;
+      HfnDriverModel drv_model;
+      std::vector<HfnSinkRecord> sinks;
+      auto ensureExtracted = [&]() -> bool {
+        if (!extracted_problem) {
+          extracted_problem = extractHfnProblem(nid, design, timing, net_sopts, drv_model, sinks);
         }
-        std::vector<float> base_early;
-        if (has_constrained_timing) {
-          base_early.resize(net_loads.size(), std::numeric_limits<float>::infinity());
-          for (size_t i = 0; i < net_loads.size(); ++i) {
-            base_early[i] = timing.pinWorstSlack(net_loads[i], ieco::CornerMode::kEarly);
-          }
-        }
-        const auto orig_rc = parasitics.snapshotNetRc(nid);
-        ieco::EcoTransaction cmp_tx(design);
-        ieco::BufferInsertionOptions bio;
-        bio.buffer_name_prefix = "midhfn_cmp";
-        bio.net_name_prefix = "midhfn_cnet";
-        const auto edits = design.applyBufferTree(cmp_plan, bio);
-        bool cmp_ok = edits.ok && !edits.insertions.empty();
-        double actual_area = 0.0;
-        uint32_t actual_bufs = 0;
-        std::vector<ieco::NetId> created_nets;
-        if (cmp_ok) {
-          created_nets.reserve(edits.insertions.size());
-          for (const auto& ins : edits.insertions) {
-            if (ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
-              actual_area +=
-                  static_cast<double>(design.masterSize(design.instMaster(ins.buffer)).area());
-              ++actual_bufs;
-            }
-            if (ins.output_net != ieco::kInvalidId && design.isNetAlive(ins.output_net)) {
-              created_nets.push_back(ins.output_net);
-            }
-          }
-          if (live_area + actual_area > net_area_cap + 1e-6 ||
-              (rem_bufs > 0 && actual_bufs > rem_bufs)) {
-            cmp_ok = false;
-          }
-        }
-        if (cmp_ok) {
-          parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/false);
-          timing.markDirtyNet(nid);
-          for (ieco::NetId cn : created_nets) {
-            parasitics.estimateNetPlacementRc(cn, /*apply_spef_scale=*/false);
-            timing.markDirtyNet(cn);
-          }
-          timing.updateIncremental();
-          auto checkNetClean = [&](ieco::NetId cn) -> bool {
-            const NetDrvState d = measureNetDrv(design, timing, cn);
-            return d.cap_vios == 0 && d.slew_vios == 0 &&
-                   d.worst_cap_ratio <= sopts.cap_headroom_ratio &&
-                   d.worst_slew_ratio <= sopts.slew_headroom_ratio;
-          };
-          if (!checkNetClean(nid)) cmp_ok = false;
-          for (size_t i = 0; cmp_ok && i < created_nets.size(); ++i) {
-            if (!checkNetClean(created_nets[i])) cmp_ok = false;
-          }
+        return extracted_problem;
+      };
+
+      // Tier-2 compact fast path verified analytically with exact 2D NLDM + DRV/hold headroom!
+      if (is_tier2_noncrit && !palette.empty()) {
+        uint32_t cmp_depth = 0;
+        const size_t cmp_leaf_fo = is_drv_entry ? net_leaf_fo : kNoncritLeafFo;
+        HfnCandidatePlan cmp_cand;
+        cmp_cand.kind = HfnCandidateKind::kBalancedRef;
+        cmp_cand.plan = buildBalancedRefPlan(
+            nid, driver, net_loads, compact_leaf_choice, compact_trunk_choice,
+            compact_inv_leaf_choice, compact_inv_trunk_choice, compact_use_inv_tree, cmp_leaf_fo,
+            kNoncritTrunkFo, kLeafMaxHpwl, cmp_depth);
+        cmp_cand.max_depth = cmp_depth;
+        if (!cmp_cand.plan.nodes.empty() && ensureExtracted()) {
+          evaluateHfnPlanAnalytical(drv_model, sinks, palette, net_sopts, cmp_cand);
+          bool cmp_ok =
+              cmp_cand.valid && cmp_cand.pred_drv_vios == 0u &&
+              cmp_cand.pred_worst_cap_ratio <= sopts.cap_headroom_ratio &&
+              cmp_cand.pred_worst_slew_ratio <= sopts.slew_headroom_ratio &&
+              (planned_area + cmp_cand.pred_area_dbu2 <= net_area_cap + 1e-6) &&
+              (rem_bufs == 0u || cmp_cand.num_repeaters <= rem_bufs);
           if (cmp_ok && has_constrained_timing) {
             const float min_allowed_sl =
                 pos_abundant
                     ? (2.0f * d_fo4)
                     : std::max(chip_wns_s + std::max(5.0f * d_fo4, 0.20f * std::abs(chip_wns_s)),
                                min_sink_late_slack - 4.0f * d_fo4);
-            for (size_t i = 0; i < net_loads.size(); ++i) {
-              const float sl = timing.pinWorstSlack(net_loads[i], ieco::CornerMode::kLate);
-              if (std::isfinite(sl) && sl < min_allowed_sl) {
-                cmp_ok = false;
+            if (!cmp_cand.pred_hold_safe) cmp_ok = false;
+            if (std::isfinite(cmp_cand.pred_setup_wns_s) &&
+                cmp_cand.pred_setup_wns_s < min_allowed_sl) {
+              cmp_ok = false;
+            }
+          }
+          if (cmp_ok) {
+            planned_area += cmp_cand.pred_area_dbu2;
+            planned_bufs += cmp_cand.num_repeaters;
+            ++planned_rebuilt;
+            PlannedHfnNet pn;
+            pn.nid = nid;
+            pn.is_drv_entry = is_drv_entry;
+            pn.is_tier2 = true;
+            pn.load_count = static_cast<uint32_t>(net_loads.size());
+            pn.est_depth = cmp_depth;
+            pn.winner = std::move(cmp_cand);
+            pn.loads = std::move(net_loads);
+            planned.push_back(std::move(pn));
+            continue;
+          }
+        }
+      }
+
+      // Tier-1 BalancedRef + optional Dual-Window DP critical-sink isolation
+      const bool tight_crit_leaf =
+          !dense_pressure_now && std::isfinite(min_sink_late_slack) && min_sink_late_slack < 0.0f;
+      const size_t tier1_leaf_fo =
+          tight_crit_leaf ? std::min<size_t>(net_leaf_fo, 10u) : net_leaf_fo;
+      const int64_t tier1_leaf_hpwl =
+          tight_crit_leaf ? std::min<int64_t>(kLeafMaxHpwl, int64_t(110) * row_h) : kLeafMaxHpwl;
+
+      const BufChoice& active_leaf = use_inv_tree ? inv_leaf_choice : leaf_choice;
+      const BufChoice& active_trunk = use_inv_tree ? inv_trunk_choice : trunk_choice;
+      const double est_leaves =
+          std::ceil(static_cast<double>(net_loads.size()) / static_cast<double>(tier1_leaf_fo));
+      const double est_area = est_leaves * active_leaf.area_dbu2 +
+                              std::ceil(est_leaves / static_cast<double>(kTrunkMaxFanout)) *
+                                  active_trunk.area_dbu2;
+      if (planned_area + est_area > net_area_cap) continue;
+
+      uint32_t bal_depth = 0;
+      HfnCandidatePlan bal_cand;
+      bal_cand.kind = HfnCandidateKind::kBalancedRef;
+      bal_cand.plan = buildBalancedRefPlan(nid, driver, net_loads, leaf_choice, trunk_choice,
+                                           inv_leaf_choice, inv_trunk_choice, use_inv_tree,
+                                           tier1_leaf_fo, kTrunkMaxFanout, tier1_leaf_hpwl,
+                                           bal_depth);
+      bal_cand.max_depth = bal_depth;
+      if (bal_cand.plan.nodes.empty()) continue;
+
+      HfnCandidatePlan chosen = bal_cand;
+      bool chosen_is_dp_isolated = false;
+
+      if (opts.enable_critical_sink_isolation && !palette.empty() && has_constrained_timing) {
+        if (ultra_dense && std::isfinite(min_sink_late_slack) &&
+            (!std::isfinite(chip_wns_s) || min_sink_late_slack > chip_wns_s + 6.0f * d_fo4)) {
+          net_sopts.allow_area_only_swap = true;
+        }
+        if (ensureExtracted()) {
+          evaluateHfnPlanAnalytical(drv_model, sinks, palette, net_sopts, bal_cand);
+          chosen = bal_cand;
+
+          // Check whether DP can genuinely improve over BalancedRef (electrical rescue,
+          // hold rescue, area swap, or skewed timing deadlines).
+          float d_min = std::numeric_limits<float>::infinity();
+          float d_max = -std::numeric_limits<float>::infinity();
+          bool has_inf_d = false;
+          for (const auto& s : sinks) {
+            if (std::isfinite(s.deadline_key_s)) {
+              d_min = std::min(d_min, s.deadline_key_s);
+              d_max = std::max(d_max, s.deadline_key_s);
+            } else {
+              has_inf_d = true;
+            }
+          }
+          const bool has_deadline_skew =
+              std::isfinite(d_min) &&
+              (has_inf_d || (d_max - d_min) > std::max(0.50f * d_fo4, 20e-12f));
+          const bool needs_rescue =
+              !bal_cand.valid || bal_cand.pred_drv_vios > 0u ||
+              (net_sopts.check_hold && !bal_cand.pred_hold_safe);
+          const bool worth_dp =
+              needs_rescue ||
+              (drv_model.arr_late_valid && has_deadline_skew &&
+               (!std::isfinite(min_sink_late_slack) || min_sink_late_slack <= 6.0f * d_fo4 ||
+                net_sopts.allow_area_only_swap));
+
+          if (worth_dp) {
+            const auto dp_finalists =
+                solveHfnBufferTreeAnalytical(nid, drv_model, sinks, palette, net_sopts);
+            if (!dp_finalists.empty()) {
+              std::vector<HfnCandidatePlan> finalists;
+              finalists.reserve(1u + dp_finalists.size());
+              finalists.push_back(bal_cand);
+              for (const auto& c : dp_finalists) finalists.push_back(c);
+              const int widx = selectBestHfnCandidateAnalytical(finalists, net_sopts);
+              if (widx >= 0) {
+                chosen = std::move(finalists[static_cast<size_t>(widx)]);
+                chosen_is_dp_isolated =
+                    (chosen.kind == HfnCandidateKind::kTimingOpt &&
+                     (chosen.direct_sinks > 0u || chosen.shallow_sinks > 0u));
+              }
+            }
+          }
+        }
+      }
+
+      const double est_chosen_area =
+          (chosen.pred_area_dbu2 > 0.0) ? chosen.pred_area_dbu2 : est_area;
+      const uint32_t est_chosen_bufs =
+          (chosen.num_repeaters > 0u) ? chosen.num_repeaters
+                                      : static_cast<uint32_t>(chosen.plan.nodes.size());
+      if (planned_area + est_chosen_area > net_area_cap + 1e-6) continue;
+      if (rem_bufs > 0u && est_chosen_bufs > rem_bufs) continue;
+
+      planned_area += est_chosen_area;
+      planned_bufs += est_chosen_bufs;
+      ++planned_rebuilt;
+      PlannedHfnNet pn;
+      pn.nid = nid;
+      pn.is_drv_entry = is_drv_entry;
+      pn.is_tier2 = false;
+      pn.is_dp_isolated = chosen_is_dp_isolated;
+      pn.load_count = static_cast<uint32_t>(net_loads.size());
+      pn.est_depth = (chosen.max_depth > 0u) ? chosen.max_depth : bal_depth;
+      pn.winner = std::move(chosen);
+      if (chosen_is_dp_isolated) {
+        pn.bal_fallback_plan = std::move(bal_cand.plan);
+        pn.base_early_slk.reserve(sinks.size());
+        for (const auto& s : sinks) pn.base_early_slk.push_back(s.base_early_slack_s);
+      }
+      pn.loads = std::move(net_loads);
+      planned.push_back(std::move(pn));
+    }
+
+    if (planned.empty()) return;
+
+    // Phase B: Pre-clear OpenSTA parasitic networks on all large planned nets (>= 64 sinks) in ONE
+    // batch BEFORE applyBufferTree so sta_->disconnectPin() never hits O(F^2) replaceNode!
+    bool cleared_any_large = false;
+    for (const auto& p : planned) {
+      if (p.load_count >= 64u && timing.hasNetRcTree(p.nid)) {
+        timing.clearNetParasitics(p.nid);
+        cleared_any_large = true;
+      }
+    }
+    if (cleared_any_large) {
+      timing.updateIncremental();
+    }
+
+    // Phase C: Batch-apply all planned trees with O(F) live polarity/coverage verification!
+    std::vector<CommittedCompactAudit> compact_audits;
+    std::vector<CommittedDpAudit> dp_audits;
+    uint32_t wave_committed = 0;
+    for (const auto& p : planned) {
+      if (res.buffers_inserted >= buf_cap || live_area >= max_area_dbu2) break;
+      if (!design.isNetAlive(p.nid)) continue;
+      const double net_area_cap =
+          (res.nets_rebuilt == 0u) ? hard_first_net_area_dbu2 : max_area_dbu2;
+      const uint32_t rem_bufs =
+          (opts.max_buffers > 0u) ? (buf_cap - res.buffers_inserted) : 0u;
+
+      ieco::EcoTransaction net_tx(design);
+      ieco::BufferInsertionOptions bio;
+      bio.buffer_name_prefix =
+          p.is_tier2 ? "midhfn_cmp"
+                     : ((p.winner.kind == HfnCandidateKind::kBalancedRef) ? "midhfn" : "midhfn_opt");
+      bio.net_name_prefix =
+          p.is_tier2 ? "midhfn_cnet"
+                     : ((p.winner.kind == HfnCandidateKind::kBalancedRef) ? "midhfn_net"
+                                                                          : "midhfn_onet");
+      const auto edits = design.applyBufferTree(p.winner.plan, bio);
+      if (!edits.ok || edits.insertions.empty()) {
+        net_tx.rollback();
+        continue;
+      }
+
+      double actual_area = 0.0;
+      uint32_t actual_bufs = 0;
+      std::vector<ieco::NetId> created_nets;
+      std::vector<ieco::InstId> inserted_bufs;
+      created_nets.reserve(edits.insertions.size());
+      inserted_bufs.reserve(edits.insertions.size());
+      for (const auto& ins : edits.insertions) {
+        if (ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
+          actual_area +=
+              static_cast<double>(design.masterSize(design.instMaster(ins.buffer)).area());
+          ++actual_bufs;
+          inserted_bufs.push_back(ins.buffer);
+        }
+        if (ins.output_net != ieco::kInvalidId && design.isNetAlive(ins.output_net)) {
+          created_nets.push_back(ins.output_net);
+        }
+      }
+      if (live_area + actual_area > net_area_cap + 1e-6 ||
+          (rem_bufs > 0u && actual_bufs > rem_bufs)) {
+        net_tx.rollback();
+        continue;
+      }
+      uint32_t live_depth = 0;
+      if (!verifyLiveHfnTreePolarity(design, timing, p.nid, p.loads, live_depth)) {
+        net_tx.rollback();
+        continue;
+      }
+
+      net_tx.commit();
+      recordInsertedBuffersInField(edits);
+      parasitics.estimateNetPlacementRc(p.nid, /*apply_spef_scale=*/false);
+      timing.markDirtyNet(p.nid);
+      for (ieco::NetId cn : created_nets) {
+        parasitics.estimateNetPlacementRc(cn, /*apply_spef_scale=*/false);
+        timing.markDirtyNet(cn);
+      }
+      if (p.is_tier2) {
+        CommittedCompactAudit ca;
+        ca.root_net = p.nid;
+        ca.buf_out_pairs.reserve(edits.insertions.size());
+        for (const auto& ins : edits.insertions) {
+          if (ins.buffer != ieco::kInvalidId && ins.output_net != ieco::kInvalidId &&
+              design.isInstAlive(ins.buffer) && design.isNetAlive(ins.output_net)) {
+            ca.buf_out_pairs.push_back({ins.buffer, ins.output_net});
+          }
+        }
+        compact_audits.push_back(std::move(ca));
+      }
+
+      const uint32_t exp_sinks =
+          (p.winner.shallow_sinks >= p.winner.direct_sinks)
+              ? (p.winner.shallow_sinks - p.winner.direct_sinks)
+              : 0u;
+      if (p.is_dp_isolated && !p.bal_fallback_plan.nodes.empty()) {
+        CommittedDpAudit da;
+        da.root_net = p.nid;
+        da.loads = p.loads;
+        da.base_early_slk = p.base_early_slk;
+        da.bal_fallback_plan = p.bal_fallback_plan;
+        da.inserted_buffers = std::move(inserted_bufs);
+        da.created_nets = std::move(created_nets);
+        da.dp_area = actual_area;
+        da.dp_bufs = actual_bufs;
+        da.direct_sinks = p.winner.direct_sinks;
+        da.express_sinks = exp_sinks;
+        dp_audits.push_back(std::move(da));
+      }
+
+      res.buffers_inserted += actual_bufs;
+      live_area += actual_area;
+      res.max_depth = std::max(res.max_depth, std::max(live_depth, p.est_depth));
+      ++res.nets_rebuilt;
+      ++wave_committed;
+      if (p.is_drv_entry) ++res.drv_nets_rebuilt;
+      if (p.is_tier2) ++res.compact_nets_rebuilt;
+      if (p.is_dp_isolated) {
+        ++res.nets_isolated;
+        res.crit_sinks_direct += p.winner.direct_sinks;
+        res.crit_sinks_express += exp_sinks;
+      }
+    }
+
+    if (wave_committed == 0u) return;
+
+    // Phase D: Single authoritative OpenSTA incremental update for the entire wave!
+    if (refresh_sta_after || !compact_audits.empty() || !dp_audits.empty()) {
+      timing.updateIncremental();
+      sta_synced_at_end = true;
+    } else {
+      sta_synced_at_end = false;
+    }
+
+    // Phase E1: Authoritative OpenSTA Per-Sink Hold Floor & DRV Audit for DP-isolated nets!
+    // If ANY DP-isolated net violated a per-sink early hold floor (e.g. masked hold regression
+    // from direct-tapping a hold-tight sink) or introduced electrical DRV, atomically fall back
+    // to its BalancedRef tree in one batched pass + 1 single STA refresh!
+    if (!dp_audits.empty()) {
+      std::vector<const CommittedDpAudit*> failed_dp;
+      for (const auto& da : dp_audits) {
+        if (!design.isNetAlive(da.root_net)) continue;
+        bool hold_ok = true;
+        if (sopts.check_hold && da.base_early_slk.size() == da.loads.size()) {
+          for (size_t i = 0; i < da.loads.size(); ++i) {
+            if (!std::isfinite(da.base_early_slk[i])) continue;
+            const float he = timing.pinWorstSlack(da.loads[i], ieco::CornerMode::kEarly);
+            const float floor_h = std::min(da.base_early_slk[i], sopts.hold_margin_s) - 2e-12f;
+            if (std::isfinite(he) && he < floor_h) {
+              hold_ok = false;
+              break;
+            }
+          }
+        }
+        bool drv_ok = true;
+        if (hold_ok) {
+          const NetDrvState rd = measureNetDrv(design, timing, da.root_net);
+          if (rd.cap_vios > 0u || rd.slew_vios > 0u) drv_ok = false;
+          for (size_t i = 0; drv_ok && i < da.created_nets.size(); ++i) {
+            const NetDrvState cd = measureNetDrv(design, timing, da.created_nets[i]);
+            if (cd.cap_vios > 0u || cd.slew_vios > 0u) drv_ok = false;
+          }
+        }
+        if (!hold_ok || !drv_ok) failed_dp.push_back(&da);
+      }
+
+      if (!failed_dp.empty()) {
+        // Pre-clear parasitics on any large failing net before dissolving its DP tree.
+        bool cleared_fail = false;
+        for (const auto* da : failed_dp) {
+          if (da->loads.size() >= 64u) {
+            timing.clearNetParasitics(da->root_net);
+            for (ieco::NetId cn : da->created_nets) timing.clearNetParasitics(cn);
+            cleared_fail = true;
+          }
+        }
+        if (cleared_fail) timing.updateIncremental();
+
+        uint32_t reverted_dp = 0;
+        for (const auto* da : failed_dp) {
+          ieco::EcoTransaction fb_tx(design);
+          bool dissolved = true;
+          // 1. Reconnect all original sink pins back to `da->root_net`.
+          for (ieco::PinId lp : da->loads) {
+            if (!design.isPinAlive(lp)) continue;
+            if (design.pinNet(lp) != da->root_net) {
+              if (!design.disconnectPin(lp) || !design.connectPin(lp, da->root_net)) {
+                dissolved = false;
                 break;
               }
-              if (std::isfinite(base_early[i])) {
-                const float he = timing.pinWorstSlack(net_loads[i], ieco::CornerMode::kEarly);
-                const float hfloor = std::min(base_early[i], sopts.hold_margin_s) - 2e-12f;
-                if (std::isfinite(he) && he < hfloor) {
-                  cmp_ok = false;
-                  break;
+            }
+          }
+          // 2. Disconnect and destroy all DP buffers & created sub-nets.
+          if (dissolved) {
+            for (ieco::InstId bi : da->inserted_buffers) {
+              if (!design.isInstAlive(bi)) continue;
+              const auto ipins = design.instPins(bi);
+              for (ieco::PinId ip : ipins) {
+                if (design.isPinAlive(ip) && design.pinNet(ip) != ieco::kInvalidId) {
+                  (void)design.disconnectPin(ip);
                 }
+              }
+              if (!design.destroyInst(bi)) {
+                dissolved = false;
+                break;
               }
             }
           }
-        }
-        if (cmp_ok) {
-          cmp_tx.commit();
-          recordInsertedBuffersInField(edits);
-          res.buffers_inserted += actual_bufs;
-          live_area += actual_area;
-          res.max_depth = std::max(res.max_depth, cmp_depth);
-          ++res.nets_rebuilt;
-          if (is_drv_entry) ++res.drv_nets_rebuilt;
-          ++res.compact_nets_rebuilt;
-          continue;
-        }
-        for (ieco::NetId cn : created_nets) parasitics.eraseNetRc(cn);
-        cmp_tx.rollback();
-        parasitics.restoreNetRc(orig_rc);
-        timing.markDirtyNet(nid);
-        sta_dirty_from_fast_commits = true;
-      }
-    }
-
-    // On sparse/moderate (<84%) chips, keep critical Tier-1 HFN leaf clusters
-    // spatially tight (<=10 sinks, <=110*row_h ~138um) instead of 24-sink / 260um (65-78fF) leaves.
-    const bool tight_crit_leaf =
-        !dense_pressure_now && std::isfinite(min_sink_late_slack) && min_sink_late_slack < 0.0f;
-    const size_t tier1_leaf_fo =
-        tight_crit_leaf ? std::min<size_t>(net_leaf_fo, 10u) : net_leaf_fo;
-    const int64_t tier1_leaf_hpwl =
-        tight_crit_leaf ? std::min<int64_t>(kLeafMaxHpwl, int64_t(110) * row_h) : kLeafMaxHpwl;
-
-    const BufChoice& active_leaf = use_inv_tree ? inv_leaf_choice : leaf_choice;
-    const BufChoice& active_trunk = use_inv_tree ? inv_trunk_choice : trunk_choice;
-    const double est_leaves =
-        std::ceil(static_cast<double>(net_loads.size()) / static_cast<double>(tier1_leaf_fo));
-    const double est_area = est_leaves * active_leaf.area_dbu2 +
-                            std::ceil(est_leaves / static_cast<double>(kTrunkMaxFanout)) *
-                                active_trunk.area_dbu2;
-    if (live_area + est_area > net_area_cap) continue;
-
-    uint32_t bal_depth = 0;
-    HfnCandidatePlan bal_cand;
-    bal_cand.kind = HfnCandidateKind::kBalancedRef;
-    bal_cand.plan = buildBalancedRefPlan(nid, driver, net_loads, leaf_choice, trunk_choice,
-                                         inv_leaf_choice, inv_trunk_choice, use_inv_tree,
-                                         tier1_leaf_fo, kTrunkMaxFanout, tier1_leaf_hpwl,
-                                         bal_depth);
-    bal_cand.max_depth = bal_depth;
-    if (bal_cand.plan.nodes.empty()) continue;
-
-    bool committed_via_verifier = false;
-    if (opts.enable_critical_sink_isolation && !palette.empty() && has_constrained_timing) {
-      // Flush any accumulated fast-commit RC updates ONCE so `extractHfnProblem` and the
-      // transactional verifier see 100% fresh upstream timing (fixes cross-net stale-RC bug!).
-      if (sta_dirty_from_fast_commits) {
-        timing.updateIncremental();
-        sta_dirty_from_fast_commits = false;
-      }
-
-      HfnSolverOptions net_sopts = sopts;
-      net_sopts.max_area_budget_dbu2 = std::max(0.0, net_area_cap - live_area);
-      net_sopts.max_buffers_budget = rem_bufs;
-      if (ultra_dense && std::isfinite(min_sink_late_slack) &&
-          (!std::isfinite(chip_wns_s) || min_sink_late_slack > chip_wns_s + 6.0f * d_fo4)) {
-        net_sopts.allow_area_only_swap = true;
-      }
-
-      HfnDriverModel drv_model;
-      std::vector<HfnSinkRecord> sinks;
-      if (extractHfnProblem(nid, design, timing, net_sopts, drv_model, sinks)) {
-        evaluateHfnPlanAnalytical(drv_model, sinks, palette, net_sopts, bal_cand);
-        const auto dp_finalists =
-            solveHfnBufferTreeAnalytical(nid, drv_model, sinks, palette, net_sopts);
-
-        // Only pay for multi-candidate authoritative STA trials when a DP finalist
-        // analytically improves Setup WNS or Area over BalancedRef (0 wasted STA on uniform nets!).
-        std::vector<HfnCandidatePlan> finalists;
-        finalists.push_back(bal_cand);
-        const float prefilter_gain = std::max(8e-12f, 0.15f * d_fo4);
-        for (const auto& cand : dp_finalists) {
-          const bool wns_better =
-              !bal_cand.valid ||
-              (std::isfinite(cand.pred_setup_wns_s) && std::isfinite(bal_cand.pred_setup_wns_s) &&
-               cand.pred_setup_wns_s >= bal_cand.pred_setup_wns_s + prefilter_gain);
-          const bool area_better =
-              net_sopts.allow_area_only_swap && bal_cand.valid &&
-              cand.pred_area_dbu2 < bal_cand.pred_area_dbu2 * 0.92 &&
-              (!std::isfinite(bal_cand.pred_setup_wns_s) ||
-               cand.pred_setup_wns_s >= bal_cand.pred_setup_wns_s - 5e-12f);
-          if ((wns_better || area_better) && (!net_sopts.check_hold || cand.pred_hold_safe ||
-                                              !bal_cand.pred_hold_safe)) {
-            finalists.push_back(cand);
-          }
-        }
-
-        if (finalists.size() > 1u) {
-          HfnVerifiedEval win_eval;
-          const int widx = verifyAndCommitBestHfnCandidate(
-              session, parasitics, nid, sinks, finalists, net_sopts, live_area, net_area_cap,
-              rem_bufs, win_eval);
-          if (widx >= 0) {
-            recordInsertedInstsInField(win_eval.inserted_buffers);
-            res.buffers_inserted += win_eval.actual_bufs;
-            live_area += win_eval.actual_area_dbu2;
-            res.max_depth = std::max(res.max_depth, win_eval.actual_max_depth);
-            ++res.nets_rebuilt;
-            if (is_drv_entry) ++res.drv_nets_rebuilt;
-            const auto& win_cand = finalists[static_cast<size_t>(widx)];
-            if (win_cand.kind == HfnCandidateKind::kTimingOpt &&
-                (win_cand.direct_sinks > 0u || win_cand.shallow_sinks > 0u)) {
-              ++res.nets_isolated;
-              res.crit_sinks_direct += win_cand.direct_sinks;
-              res.crit_sinks_express +=
-                  (win_cand.shallow_sinks >= win_cand.direct_sinks)
-                      ? (win_cand.shallow_sinks - win_cand.direct_sinks)
-                      : 0u;
+          if (dissolved) {
+            for (ieco::NetId cn : da->created_nets) {
+              if (design.isNetAlive(cn)) {
+                (void)design.destroyNet(cn);
+              }
             }
-            committed_via_verifier = true;
           }
+          // 3. Apply BalancedRef fallback tree on `da->root_net`!
+          ieco::BufferInsertionOptions bio;
+          bio.buffer_name_prefix = "midhfn";
+          bio.net_name_prefix = "midhfn_net";
+          ieco::BufferTreeEdits bal_edits;
+          if (dissolved) {
+            bal_edits = design.applyBufferTree(da->bal_fallback_plan, bio);
+            if (!bal_edits.ok || bal_edits.insertions.empty()) dissolved = false;
+          }
+          uint32_t fb_depth = 0;
+          if (dissolved &&
+              !verifyLiveHfnTreePolarity(design, timing, da->root_net, da->loads, fb_depth)) {
+            dissolved = false;
+          }
+          if (!dissolved) {
+            fb_tx.rollback();
+            continue;
+          }
+          for (ieco::NetId cn : da->created_nets) {
+            timing.clearNetParasitics(cn);
+            parasitics.eraseNetRc(cn);
+          }
+          fb_tx.commit();
+          recordInsertedBuffersInField(bal_edits);
+          double fb_area = 0.0;
+          uint32_t fb_bufs = 0;
+          parasitics.estimateNetPlacementRc(da->root_net, /*apply_spef_scale=*/false);
+          timing.markDirtyNet(da->root_net);
+          for (const auto& ins : bal_edits.insertions) {
+            if (ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
+              fb_area +=
+                  static_cast<double>(design.masterSize(design.instMaster(ins.buffer)).area());
+              ++fb_bufs;
+            }
+            if (ins.output_net != ieco::kInvalidId && design.isNetAlive(ins.output_net)) {
+              parasitics.estimateNetPlacementRc(ins.output_net, /*apply_spef_scale=*/false);
+              timing.markDirtyNet(ins.output_net);
+            }
+          }
+          live_area = std::max(0.0, live_area - da->dp_area) + fb_area;
+          res.buffers_inserted =
+              (res.buffers_inserted >= da->dp_bufs ? (res.buffers_inserted - da->dp_bufs) : 0u) +
+              fb_bufs;
+          if (res.nets_isolated > 0u) --res.nets_isolated;
+          res.crit_sinks_direct = (res.crit_sinks_direct >= da->direct_sinks)
+                                      ? (res.crit_sinks_direct - da->direct_sinks)
+                                      : 0u;
+          res.crit_sinks_express = (res.crit_sinks_express >= da->express_sinks)
+                                       ? (res.crit_sinks_express - da->express_sinks)
+                                       : 0u;
+          res.max_depth = std::max(res.max_depth, fb_depth);
+          ++reverted_dp;
+        }
+        if (reverted_dp > 0u) {
+          timing.updateIncremental();
+          sta_synced_at_end = true;
         }
       }
     }
-    if (committed_via_verifier) continue;
 
-    // Fast path for unconstrained / uniform-RAT nets: apply BalancedRef inside EcoTransaction,
-    // verify actual area + buffer budget, and refresh local RC immediately.
-    ieco::EcoTransaction net_tx(design);
-    ieco::BufferInsertionOptions bio;
-    bio.buffer_name_prefix = "midhfn";
-    bio.net_name_prefix = "midhfn_net";
-    const auto edits = design.applyBufferTree(bal_cand.plan, bio);
-    if (!edits.ok || edits.insertions.empty()) {
-      net_tx.rollback();
-      continue;
-    }
-    double actual_area = 0.0;
-    uint32_t actual_bufs = 0;
-    std::vector<ieco::NetId> created_nets;
-    created_nets.reserve(edits.insertions.size());
-    for (const auto& ins : edits.insertions) {
-      if (ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
-        actual_area += static_cast<double>(design.masterSize(design.instMaster(ins.buffer)).area());
-        ++actual_bufs;
+    // Phase E2: Authoritative OpenSTA DRV audit on Tier-2 compact nets — promote any violating
+    // compact buffer in-place to its stronger Tier-1 same-polarity master in one mini-batch!
+    if (!compact_audits.empty()) {
+      uint32_t promoted = 0;
+      for (const auto& ca : compact_audits) {
+        for (const auto& [buf, out_net] : ca.buf_out_pairs) {
+          if (!design.isInstAlive(buf) || !design.isNetAlive(out_net)) continue;
+          const NetDrvState d = measureNetDrv(design, timing, out_net);
+          if (d.cap_vios == 0u && d.slew_vios == 0u) continue;
+          const ieco::MasterId cur_m = design.instMaster(buf);
+          const bool is_inv = timing.isMasterInverter(cur_m);
+          const BufChoice& strong_bc =
+              is_inv ? (inv_trunk_choice.master != ieco::kInvalidId ? inv_trunk_choice : inv_leaf_choice)
+                     : ((cur_m == compact_trunk_choice.master || d.worst_cap_ratio > 1.25f)
+                            ? trunk_choice
+                            : leaf_choice);
+          if (strong_bc.master == ieco::kInvalidId || strong_bc.master == cur_m) continue;
+          const double cur_a = static_cast<double>(design.masterSize(cur_m).area());
+          const double delta_a = strong_bc.area_dbu2 - cur_a;
+          if (live_area + delta_a > max_area_dbu2 + 1e-6) continue;
+          if (design.replaceMaster(buf, strong_bc.master)) {
+            live_area += delta_a;
+            ++promoted;
+            for (ieco::PinId ip : design.instPins(buf)) {
+              if (design.isPinAlive(ip)) timing.markDirtyNet(design.pinNet(ip));
+            }
+          }
+        }
       }
-      if (ins.output_net != ieco::kInvalidId && design.isNetAlive(ins.output_net)) {
-        created_nets.push_back(ins.output_net);
+      if (promoted > 0u) {
+        timing.updateIncremental();
+        sta_synced_at_end = true;
       }
     }
-    if (live_area + actual_area > net_area_cap + 1e-6 ||
-        (rem_bufs > 0 && actual_bufs > rem_bufs)) {
-      net_tx.rollback();
-      continue;
-    }
-    net_tx.commit();
-    recordInsertedBuffersInField(edits);
-    parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/false);
-    timing.markDirtyNet(nid);
-    for (ieco::NetId cn : created_nets) {
-      parasitics.estimateNetPlacementRc(cn, /*apply_spef_scale=*/false);
-      timing.markDirtyNet(cn);
-    }
-    sta_dirty_from_fast_commits = true;
-    res.buffers_inserted += actual_bufs;
-    live_area += actual_area;
-    res.max_depth = std::max(res.max_depth, bal_depth);
-    ++res.nets_rebuilt;
-    if (is_drv_entry) ++res.drv_nets_rebuilt;
+  };
+
+  // Partition into Wave 1 (giant cliffs >= 256 sinks) and Wave 2 (remaining HFN/DRV nets)
+  // whenever giant cliffs exist alongside smaller nets so Wave 2 classifies against real post-cliff slacks!
+  std::vector<ieco::NetId> wave1_giant;
+  std::vector<ieco::NetId> wave2_rest;
+  wave2_rest.reserve(hfn_nets.size());
+  for (ieco::NetId nid : hfn_nets) {
+    const uint32_t lc = (nid < initial_load_counts.size()) ? initial_load_counts[nid] : 0u;
+    if (lc >= 256u) wave1_giant.push_back(nid);
+    else wave2_rest.push_back(nid);
+  }
+  if (!wave1_giant.empty() && !wave2_rest.empty()) {
+    executeHfnWave(wave1_giant, /*refresh_sta_after=*/true);
+    chip_wns_s = timing.globalMetrics().setup_wns;
+    executeHfnWave(wave2_rest, /*refresh_sta_after=*/true);
+  } else {
+    executeHfnWave(hfn_nets, /*refresh_sta_after=*/true);
   }
 
   res.icg_upsized = icg_upsized;
@@ -1462,8 +1742,10 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     design.reconnectSupplies();
     if (parasitics.source() != analysis::ParasiticsSrc::kGlobalRouting) {
       parasitics.estimateAllPlacementRc();
+      timing.updateIncremental();
+    } else if (!sta_synced_at_end) {
+      timing.updateIncremental();
     }
-    timing.updateIncremental();
   }
   res.util_after = live_area / core_area;
   std::clog << "[iECO-MIDHFN] rebuilt=" << res.nets_rebuilt

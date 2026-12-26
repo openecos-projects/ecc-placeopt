@@ -124,9 +124,64 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
   return exit_code;
 }
 
+void ensure_bundled_tcl_library(const char* argv0) {
+  auto has_init_tcl = [](const fs::path& dir) -> bool {
+    std::error_code ec;
+    return !dir.empty() && fs::is_regular_file(dir / "init.tcl", ec) && !ec;
+  };
+  if (const char* existing = std::getenv("TCL_LIBRARY");
+      existing != nullptr && existing[0] != '\0' && has_init_tcl(fs::path(existing))) {
+    return;
+  }
+
+  std::vector<fs::path> candidates;
+  if (const char* share_env = std::getenv("ECC_PLACEOPT_SHARE_DIR");
+      share_env != nullptr && share_env[0] != '\0') {
+    candidates.push_back(fs::path(share_env) / "tcl8.6");
+  }
+
+  auto push_relative_candidates = [&](const fs::path& exe_path) {
+    if (exe_path.empty()) return;
+    const fs::path exe_dir = exe_path.parent_path();
+    if (exe_dir.empty()) return;
+    // Covers bin/ecc-placeopt (1 up), libexec/ecc-placeopt/ecc-placeopt (2 up),
+    // and bundled glibc/ld-linux-x86-64.so.2 (3 up when launched via ld-linux).
+    fs::path base = exe_dir;
+    for (int up = 1; up <= 3; ++up) {
+      base = base.parent_path();
+      if (base.empty()) break;
+      candidates.push_back(base / "share" / "ecc-placeopt" / "tcl8.6");
+      candidates.push_back(base / "lib" / "tcl8.6");
+      candidates.push_back(base / "lib64" / "tcl8.6");
+    }
+  };
+
+  std::error_code ec;
+  const fs::path self_exe = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec && !self_exe.empty()) {
+    push_relative_candidates(self_exe);
+  }
+  if (argv0 != nullptr && argv0[0] != '\0') {
+    const fs::path arg_path = fs::weakly_canonical(fs::path(argv0), ec);
+    if (!ec && !arg_path.empty()) {
+      push_relative_candidates(arg_path);
+    }
+  }
+
+  for (const auto& dir : candidates) {
+    if (has_init_tcl(dir)) {
+      const fs::path clean = fs::weakly_canonical(dir, ec);
+      const std::string chosen = (!ec && !clean.empty()) ? clean.string() : dir.string();
+      setenv("TCL_LIBRARY", chosen.c_str(), 1);
+      return;
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  ensure_bundled_tcl_library(argc > 0 ? argv[0] : nullptr);
   refresh_runtime_env();
   RuntimeProfileSession runtime_profile;
   ECC_PLACEOPT_PROFILE_SCOPE("engine");

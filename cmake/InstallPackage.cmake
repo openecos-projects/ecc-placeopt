@@ -152,6 +152,7 @@ if(ECC_PLACEOPT_BUNDLE_RUNTIME)
 
   set(_scanned_targets "")
   set(_glibc_resolved_files "")
+  set(_bundled_tcl_lib_path "")
   set(_pass 0)
   while(_pass LESS 8)
     math(EXPR _pass "${_pass} + 1")
@@ -190,6 +191,10 @@ if(ECC_PLACEOPT_BUNDLE_RUNTIME)
               endif()
             elseif(NOT _is_driver AND EXISTS "${_resolved}")
               _ecc_copy_shared_obj("${_resolved}" "${_soname}")
+              if(_soname MATCHES "^libtcl.*\\.so" AND NOT _bundled_tcl_lib_path)
+                get_filename_component(_tcl_real "${_resolved}" REALPATH)
+                set(_bundled_tcl_lib_path "${_tcl_real}")
+              endif()
               if(ECC_PLACEOPT_ENABLE_CUDA AND _soname MATCHES "^libcudnn\\.so")
                 get_filename_component(_cudnn_real "${_resolved}" REALPATH)
                 get_filename_component(_cudnn_dir "${_cudnn_real}" DIRECTORY)
@@ -207,6 +212,33 @@ if(ECC_PLACEOPT_BUNDLE_RUNTIME)
       endif()
     endforeach()
   endwhile()
+
+  # Bundle Tcl 8.6 runtime script library (init.tcl, auto.tcl, encoding/, ...)
+  # alongside libtcl so Tcl_Init works on hosts without the build-time Tcl prefix.
+  if(_bundled_tcl_lib_path)
+    get_filename_component(_tcl_lib_dir "${_bundled_tcl_lib_path}" DIRECTORY)
+    get_filename_component(_tcl_prefix_dir "${_tcl_lib_dir}" DIRECTORY)
+    set(_tcl_script_src "")
+    foreach(_tcl_cand IN ITEMS
+        "${_tcl_lib_dir}/tcl8.6"
+        "${_tcl_prefix_dir}/lib/tcl8.6"
+        "${_tcl_prefix_dir}/share/tcl8.6")
+      if(EXISTS "${_tcl_cand}/init.tcl")
+        set(_tcl_script_src "${_tcl_cand}")
+        break()
+      endif()
+    endforeach()
+    if(NOT _tcl_script_src)
+      message(FATAL_ERROR
+        "Bundled ${_bundled_tcl_lib_path} but could not locate tcl8.6/init.tcl under ${_tcl_prefix_dir}")
+    endif()
+    set(_tcl_script_dst "${_pkg_datadir}/tcl8.6")
+    file(REMOVE_RECURSE "${_tcl_script_dst}")
+    message(STATUS "Bundling Tcl runtime scripts: ${_tcl_script_src} -> ${_tcl_script_dst}")
+    file(COPY "${_tcl_script_src}/" DESTINATION "${_tcl_script_dst}"
+      FILE_PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ
+      DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+  endif()
 
   if(ECC_PLACEOPT_BUNDLE_GLIBC)
     if(NOT _pt_interp OR NOT EXISTS "${_pt_interp}")
@@ -447,6 +479,11 @@ if(ECC_PLACEOPT_STRICT_PORTABLE)
   if(_final_ldd MATCHES "=>[ \t]+/nix/store/")
     message(FATAL_ERROR
       "ECC_PLACEOPT_STRICT_PORTABLE=ON: ${_elf} still resolves runtime libraries from /nix/store:\n${_final_ldd}")
+  endif()
+  file(GLOB _tcl_bundled_sos "${_pkg_libdir}/libtcl*.so*")
+  if(_tcl_bundled_sos AND NOT EXISTS "${_pkg_datadir}/tcl8.6/init.tcl")
+    message(FATAL_ERROR
+      "ECC_PLACEOPT_STRICT_PORTABLE=ON: libtcl is bundled in ${_pkg_libdir} but ${_pkg_datadir}/tcl8.6/init.tcl is missing")
   endif()
 endif()
 

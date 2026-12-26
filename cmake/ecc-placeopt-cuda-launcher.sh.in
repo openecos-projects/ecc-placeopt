@@ -23,6 +23,12 @@ if [ -z "${ECC_PLACEOPT_SHARE_DIR:-}" ] && [ -d "$share_dir" ]; then
   export ECC_PLACEOPT_SHARE_DIR="$share_dir"
 fi
 
+if [ -f "$share_dir/tcl8.6/init.tcl" ]; then
+  if [ -z "${TCL_LIBRARY:-}" ] || [ ! -f "${TCL_LIBRARY}/init.tcl" ]; then
+    export TCL_LIBRARY="$share_dir/tcl8.6"
+  fi
+fi
+
 if [ "@ECC_PLACEOPT_ENABLE_CUDA_SH@" = "1" ] && [ "${1:-}" != "--version" ]; then
   case "${CUDA_VISIBLE_DEVICES:-__unset__}" in
     ""|-1|none|NoDevFiles)

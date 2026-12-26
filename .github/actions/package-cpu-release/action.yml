@@ -105,7 +105,8 @@ runs:
 
         cd "$cudd_build_dir"
         curl --fail --location --retry 3 --output cudd-3.0.0.tar.gz \
-          "https://raw.githubusercontent.com/davidkebo/cudd/main/cudd_versions/cudd-3.0.0.tar.gz"
+          "https://github.com/The-OpenROAD-Project/cudd/archive/refs/tags/3.0.0.tar.gz"
+        echo "62ed40e29c81fc6ca936e7f0f4e7bd3febacc23a2e22456fc5b9b33967bc6abc  cudd-3.0.0.tar.gz" | sha256sum --check --status
         tar -xzf cudd-3.0.0.tar.gz
         cd cudd-3.0.0
         CFLAGS="-O2 -fPIC" ./configure --prefix="$cudd_prefix"

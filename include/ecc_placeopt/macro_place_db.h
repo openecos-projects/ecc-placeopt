@@ -105,6 +105,12 @@ class MacroPlaceDB {
   /// bin_centers(l, h, bin_size): centers of ceil((h - l) / bin_size) bins.
   std::vector<Real> bin_centers(double l, double h, double bin_size) const;
 
+  /// Compute power-of-two GP bin counts (num_bins_x, num_bins_y) from movable
+  /// cell geometry and placement region dimensions, capping extreme bin-to-cell
+  /// ratios on sparse macro-dominated designs.
+  static std::pair<int32_t, int32_t> compute_auto_bin_counts(double movable_area, int32_t movable_count,
+                                                             double target_density, double width, double height);
+
   /// Sorted unique clock net indices in [0, num_nets()) derived from
   /// clock_net_names and STA clock_pins (net_eligibility.clock_net_ids).
   std::vector<int32_t> clock_net_ids() const;

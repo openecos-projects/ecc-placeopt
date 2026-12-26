@@ -568,13 +568,25 @@ std::vector<Real> MacroPlaceDB::bin_centers(double l, double h, double bin_size)
   return centers;
 }
 
-namespace {
-
-/// macroPlaceDB.compute_auto_bin_counts
-std::pair<int32_t, int32_t> compute_auto_bin_counts(double movable_area, int32_t movable_count, double target_density,
-                                                    double width, double height) {
-  const double average_area = movable_area / movable_count;
-  const double ideal_bin_count = std::max(4.0, width * height * target_density / average_area);
+std::pair<int32_t, int32_t> MacroPlaceDB::compute_auto_bin_counts(double movable_area, int32_t movable_count,
+                                                                  double target_density, double width, double height) {
+  if (movable_count <= 0 || movable_area <= 0.0 || width <= 0.0 || height <= 0.0) {
+    return {4, 4};
+  }
+  const double average_area = movable_area / static_cast<double>(movable_count);
+  const double die_ideal = width * height * target_density / average_area;
+  // Classic ePlace bin sizing (width * height * target_density / average_area)
+  // assumes movable_area ~ width * height * target_density so die_ideal scales
+  // with movable_count. On sparse macro-dominated top-level designs where
+  // movable_area << core_area (e.g., glue logic + IO tie cells around hardened
+  // macros), die_ideal explodes to hundreds of bins per movable cell (bin_size
+  // approaching row_height), causing fixed boundary strips and wide standard
+  // cells to saturate whole bins and trigger Nesterov oscillation. Capping
+  // ideal_bin_count at 32 * movable_count (at most ~8 bins per movable cell)
+  // preserves fine macro/halo resolution while staying bit-identical to the
+  // classic formula for every design with movable utilization >= td / 32 (~2.7%).
+  const double sparse_cap = 32.0 * static_cast<double>(movable_count);
+  const double ideal_bin_count = std::max(4.0, std::min(die_ideal, sparse_cap));
   int64_t ratio = static_cast<int64_t>(std::pow(2.0, std::floor(std::log2(std::max(width, height) / std::min(width, height)))));
   ratio = std::min<int64_t>(ratio, 256);
   int64_t bin_count = 2;
@@ -582,6 +594,8 @@ std::pair<int32_t, int32_t> compute_auto_bin_counts(double movable_area, int32_t
   if (width > height) return {static_cast<int32_t>(std::min<int64_t>(512, bin_count * ratio)), static_cast<int32_t>(bin_count)};
   return {static_cast<int32_t>(bin_count), static_cast<int32_t>(std::min<int64_t>(512, bin_count * ratio))};
 }
+
+namespace {
 
 /// macroPlaceDB._compute_enhanced_auto_adjust_bins
 std::pair<int32_t, int32_t> compute_enhanced_auto_adjust_bins(int64_t preset_x, int64_t preset_y, double layout_height,
@@ -757,7 +771,8 @@ void MacroPlaceDB::initialize(PlaceOptConfig& cfg) {
     num_bins_x = bx;
     num_bins_y = by;
   } else if (cfg.geometry.auto_adjust_bins) {
-    auto [bx, by] = compute_auto_bin_counts(total_movable_node_area, nm, cfg.geometry.target_density, xh - xl, yh - yl);
+    auto [bx, by] = MacroPlaceDB::compute_auto_bin_counts(total_movable_node_area, nm, cfg.geometry.target_density,
+                                                          xh - xl, yh - yl);
     cfg.geometry.num_bins_x = bx;
     cfg.geometry.num_bins_y = by;
     num_bins_x = bx;

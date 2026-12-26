@@ -502,3 +502,8 @@ if(ECC_PLACEOPT_ENABLE_CUDA)
   add_test(NAME cuda_native_gpugr COMMAND test_native_gpugr --cuda)
   set_tests_properties(cuda_native_gpugr PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+add_executable(test_sparse_gp_bins flows/test_sparse_gp_bins.cpp)
+target_link_libraries(test_sparse_gp_bins PRIVATE ecc_placeopt_core)
+set_target_properties(test_sparse_gp_bins PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME sparse_gp_bins COMMAND test_sparse_gp_bins)

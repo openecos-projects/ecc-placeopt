@@ -650,13 +650,26 @@ NonLinearPlace::Result NonLinearPlace::operator()(PlaceOptConfig& cfg, MacroPlac
         !has_metric || !last->hpwl.defined() || torch::isfinite(last->hpwl).all().item<bool>();
     const bool last_ov_finite =
         !has_metric || !last->overflow.defined() || torch::isfinite(last->overflow[-1]).item<bool>();
+    const double last_ov_val = (has_metric && last->overflow.defined()) ? last->overflow[-1].item<double>() : inf;
+    const double movable_util =
+        placedb.total_space_area > 0.0 ? (placedb.total_movable_node_area / placedb.total_space_area) : 1.0;
+    const bool sparse_movable_fallback =
+        last_hpwl_finite && last_ov_finite && last_ov_val <= 0.5 &&
+        placedb.num_movable_nodes() > 0 && placedb.num_movable_nodes() <= 1024 &&
+        movable_util < 0.05;
     if (has_metric && overflow_blocks && (last_ov_high || !last_hpwl_finite || !last_ov_finite)) {
       if (inflation_s5b1 && last_hpwl_finite && last_ov_finite) {
-        std::clog << "WARNING: overflow is above stop threshold (" << last->overflow[-1].item<double>()
+        std::clog << "WARNING: overflow is above stop threshold (" << last_ov_val
                   << " > " << stop_overflow << " + " << tolerance
                   << "), proceeding to S5B1 terminal materialization & legalization instead of aborting\n";
+      } else if (sparse_movable_fallback) {
+        std::clog << "WARNING: sparse design (" << placedb.num_movable_nodes()
+                  << " movable cells, util=" << (100.0 * movable_util)
+                  << "%) ended GP with bounded finite overflow " << last_ov_val
+                  << " > " << stop_overflow << " + " << tolerance
+                  << "; proceeding with best GP coordinates instead of aborting\n";
       } else {
-        std::clog << "WARNING: overflow is significant " << last->overflow[-1].item<double>() << " (threshold "
+        std::clog << "WARNING: overflow is significant " << last_ov_val << " (threshold "
                   << stop_overflow << " + tolerance " << tolerance
                   << ") or hpwl is infinity or nan, skip legalization and detail placement steps\n";
         if (cfg.gp.plot_flag) plot(cfg, 9999, pos);

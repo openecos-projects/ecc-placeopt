@@ -12,6 +12,7 @@
 
 #include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
+#include "ecc_placeopt/io/export_sanitizer.h"
 #include "ecc_placeopt/legalizer/placement_checker.hpp"
 
 namespace ecc_placeopt::flows {
@@ -536,8 +537,8 @@ bool saveStageCheckpoint(ieco::EcoSession& session, const std::filesystem::path&
   // Flush DesignView edits in place to iDB while keeping DesignView, TimingView, and
   // resident iRT GlobalRouter alive in memory (avoiding redundant re-attach & double GR).
   if (design_attached && !session.design().flushToIdb()) return false;
-  const bool def_ok = atomicWriteFile(def_path, ".def", [](const std::filesystem::path& p) {
-    return ecc_placeopt_native::saveDef(p);
+  const bool def_ok = atomicWriteFile(def_path, ".def", [design_attached](const std::filesystem::path& p) {
+    return io::exportCleanDef(p, /*allow_prune=*/!design_attached);
   });
 
   // Detailed routing (iRT) only adds routing geometry and never edits Verilog netlist
@@ -551,8 +552,8 @@ bool saveStageCheckpoint(ieco::EcoSession& session, const std::filesystem::path&
     v_ok = linkOrCopyAtomic(reuse_cache.v_path, v_path, ".v");
   }
   if (!v_ok) {
-    v_ok = atomicWriteFile(v_path, ".v", [](const std::filesystem::path& p) {
-      return ecc_placeopt_native::saveNetlist(p);
+    v_ok = atomicWriteFile(v_path, ".v", [design_attached](const std::filesystem::path& p) {
+      return io::exportCleanVerilog(p, /*allow_prune=*/!design_attached);
     });
   }
 

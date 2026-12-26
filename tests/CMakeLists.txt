@@ -162,6 +162,14 @@ add_test(NAME no_python_runtime_wave6_field_coupled_flow
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_wave6_field_coupled_flow>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
 
+add_executable(test_export_sanitizer test_export_sanitizer.cpp)
+target_link_libraries(test_export_sanitizer PRIVATE ecc_export_sanitizer EccTools::placeopt_native)
+set_target_properties(test_export_sanitizer PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME export_sanitizer COMMAND test_export_sanitizer)
+add_test(NAME no_python_runtime_export_sanitizer
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_export_sanitizer>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 # The executable must not depend on Python at runtime.
 add_test(NAME no_python_runtime
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:ecc-placeopt>
@@ -172,7 +180,7 @@ set(_kernel_files "")
 foreach(module IN ITEMS utility_cxx ${ECC_PLACEOPT_KERNEL_MODULES})
   list(APPEND _kernel_files $<TARGET_FILE:${module}>)
 endforeach()
-list(APPEND _kernel_files $<TARGET_FILE:ecc_placeopt_core>)
+list(APPEND _kernel_files $<TARGET_FILE:ecc_placeopt_core> $<TARGET_FILE:ecc_export_sanitizer>)
 if(TARGET ecc_legalize)
   list(APPEND _kernel_files $<TARGET_FILE:ecc_legalize>)
 endif()

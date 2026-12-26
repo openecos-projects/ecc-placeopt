@@ -15,6 +15,7 @@
 
 #include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/local_cone_evaluator.hpp"
+#include "ecc_placeopt/io/export_sanitizer.h"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/clock/useful_skew.hpp"
 #include "ecc_placeopt/flows/ccopt_unified.hpp"
@@ -104,6 +105,7 @@ void runFreshDetailedRoute(ieco::EcoSession& session, const UnifiedFlowConfig& c
         !ecc_placeopt_native::readDef(def)) {
       throw std::runtime_error("failed to reload Post-GR DEF " + def.string());
     }
+    io::pruneEmptyPowerGroundStubNets();
   } else {
     std::clog << "[iECO-DR] mode=fresh source=input_def" << std::endl;
   }

@@ -153,6 +153,12 @@ add_library(ecc_placeopt_core STATIC
   ops/global_swap/global_swap.cpp
   ops/rmst_wl/rmst_wl.cpp
   ops/draw_place/draw_place.cpp)
+
+add_library(ecc_export_sanitizer STATIC io/export_sanitizer.cpp)
+target_include_directories(ecc_export_sanitizer PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(ecc_export_sanitizer PUBLIC EccTools::placeopt_native Boost::headers ZLIB::ZLIB)
+set_target_properties(ecc_export_sanitizer PROPERTIES
+  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ecc_placeopt_core PUBLIC
   ${PROJECT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/analysis/steiner
@@ -164,7 +170,7 @@ get_target_property(_ecc_iface_incs EccTools::placeopt_native INTERFACE_INCLUDE_
 foreach(_inc IN LISTS _ecc_iface_incs)
   if(_inc MATCHES "(.*/src)/platform/data_manager$")
     set(_ecc_src_root "${CMAKE_MATCH_1}")
-    set_source_files_properties(ops/gpugr/xplace_idb_adapter.cpp ops/native_gpugr/routing_maps.cpp analysis/parasitic_estimator.cpp PROPERTIES
+    set_source_files_properties(ops/gpugr/xplace_idb_adapter.cpp ops/native_gpugr/routing_maps.cpp analysis/parasitic_estimator.cpp io/export_sanitizer.cpp PROPERTIES
       COMPILE_OPTIONS "-std=gnu++20"
       INCLUDE_DIRECTORIES "${_ecc_src_root};${_ecc_src_root}/database/data/design/db_design;${_ecc_src_root}/database/data/design/db_layout;${_ecc_src_root}/database/data/design/db_property;${_ecc_src_root}/database/basic;${_ecc_src_root}/database/basic/geometry;${_ecc_src_root}/database/data/geometry;${_ecc_src_root}/database/manager/builder;${_ecc_src_root}/database/manager/builder/def_builder;${_ecc_src_root}/database/manager/builder/lef_builder;${_ecc_src_root}/database/manager/builder/verilog_builder;${_ecc_src_root}/database/manager/builder/json_builder;${_ecc_src_root}/database/manager/builder/gds_builder;${_ecc_src_root}/database/manager/builder/data_builder;${_ecc_src_root}/database/manager/builder/geometry_builder;${_ecc_src_root}/database/manager/service/def_service;${_ecc_src_root}/database/manager/service/lef_service;${_ecc_src_root}/database/manager/parser;${_ecc_src_root}/database/manager/parser/json;${_ecc_src_root}/database/manager/parser/liberty;${_ecc_src_root}/database/manager/parser/spef;${_ecc_src_root}/database/manager/parser/vcd;${_ecc_src_root}/platform/data_manager/config;${_ecc_src_root}/platform/data_manager/checker;${_ecc_src_root}/operation;${_ecc_src_root}/operation/iSTA/interface;${_ecc_src_root}/interface/tcl/tcl_engine;${_ecc_src_root}/utility;${_ecc_src_root}/utility/json;${_ecc_src_root}/third_party;${_ecc_src_root}/third_party/json;${_ecc_src_root}/third_party/lefdef/def;${_ecc_src_root}/third_party/lefdef/def/def;${_ecc_src_root}/third_party/lefdef/def/defzlib;${_ecc_src_root}/third_party/lefdef/lef;${_ecc_src_root}/third_party/parser/liberty")
   endif()
@@ -197,7 +203,7 @@ endforeach()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_libraries(ecc_placeopt_core PUBLIC stdc++)
 endif()
-target_link_libraries(ecc_placeopt_core PUBLIC torch nlohmann_json EccTools::placeopt_native ecc_steiner ecc_parasitics ${CMAKE_DL_LIBS})
+target_link_libraries(ecc_placeopt_core PUBLIC torch nlohmann_json EccTools::placeopt_native ecc_export_sanitizer ecc_steiner ecc_parasitics ${CMAKE_DL_LIBS})
 if(TARGET EccTools::ieco)
   add_library(ecc_legalize STATIC
     legalizer/incremental_abacus.cpp
@@ -300,7 +306,7 @@ if(TARGET EccTools::ieco)
     flows/route_opt_unified.cpp)
   target_include_directories(ecc_flows_unified PUBLIC ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(ecc_flows_unified PUBLIC
-    EccTools::ieco EccTools::placeopt_native ecc_legalize ecc_analysis ecc_abc_bridge
+    EccTools::ieco EccTools::placeopt_native ecc_export_sanitizer ecc_legalize ecc_analysis ecc_abc_bridge
     ecc_opt ecc_clock nlohmann_json)
   set_target_properties(ecc_flows_unified PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 

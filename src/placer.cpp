@@ -14,6 +14,7 @@
 #include <ecc_placeopt/flows/gp/midplace_repair.h>
 #include <ecc_placeopt/flows/gr_sizing.h>
 #include <ecc_placeopt/flows/congestion_inflation.h>
+#include <ecc_placeopt/io/export_sanitizer.h>
 #include <ecc_placeopt/placer.h>
 #include <ecc_placeopt/timing_model.h>
 
@@ -282,13 +283,13 @@ FinalPPA PlacementEngine::run_coarse_gp(std::optional<double> stop_overflow) {
 
 void PlacementEngine::write_back(const std::filesystem::path& def_file) const {
   ECC_PLACEOPT_PROFILE_SCOPE("output.def");
-  if (!ecc_placeopt_native::saveDef(def_file)) throw std::runtime_error("failed to write " + def_file.string());
+  if (!io::exportCleanDef(def_file)) throw std::runtime_error("failed to write " + def_file.string());
 }
 
 void PlacementEngine::write_verilog(const std::filesystem::path& verilog_file) const {
   ECC_PLACEOPT_PROFILE_SCOPE("output.verilog");
   if (verilog_file.has_parent_path()) std::filesystem::create_directories(verilog_file.parent_path());
-  if (!ecc_placeopt_native::saveNetlist(verilog_file)) {
+  if (!io::exportCleanVerilog(verilog_file)) {
     throw std::runtime_error("failed to write " + verilog_file.string());
   }
 }

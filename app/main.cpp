@@ -19,6 +19,7 @@
 #include <ecc_placeopt/config/runtime_env.h>
 #include <ecc_placeopt/flows/diff_opt.h>
 #include <ecc_placeopt/flows/diff_sizing.h>
+#include <ecc_placeopt/io/export_sanitizer.h>
 #if ECC_PLACEOPT_HAS_IECO
 #include <ecc_placeopt/analysis/utilization_util.hpp>
 #include <ecc_placeopt/flows/place_opt_unified.hpp>
@@ -391,6 +392,7 @@ int main(int argc, char** argv) {
           || !ecc_placeopt_native::initLef(lefs) || !ecc_placeopt_native::readDef(args["def"])) {
         throw std::runtime_error("failed to load the design for unified flow");
       }
+      ecc_placeopt::io::pruneEmptyPowerGroundStubNets();
 
       ecc_placeopt_native::PlaceTimingInputs tin;
       if (!cli_libs.empty()) {
@@ -1516,12 +1518,12 @@ int main(int argc, char** argv) {
       }
       if (args.count("output-def") &&
           !materializeFinalArtifact(final_ckpt_def, args["output-def"],
-                                    [](const fs::path& p) { return ecc_placeopt_native::saveDef(p); })) {
+                                    [](const fs::path& p) { return ecc_placeopt::io::exportCleanDef(p); })) {
         throw std::runtime_error("failed to write " + args["output-def"]);
       }
       if (args.count("output-verilog") &&
           !materializeFinalArtifact(final_ckpt_verilog, args["output-verilog"],
-                                    [](const fs::path& p) { return ecc_placeopt_native::saveNetlist(p); })) {
+                                    [](const fs::path& p) { return ecc_placeopt::io::exportCleanVerilog(p); })) {
         throw std::runtime_error("failed to write " + args["output-verilog"]);
       }
       ecc_placeopt_native::resetData();
@@ -1565,6 +1567,7 @@ int main(int argc, char** argv) {
         || !ecc_placeopt_native::initLef(lefs) || !ecc_placeopt_native::readDef(args["def"])) {
       throw std::runtime_error("failed to load the design");
     }
+    ecc_placeopt::io::pruneEmptyPowerGroundStubNets();
 
     PlacementEngine engine(cfg);
     if (!runtime_env().gp_state_trace_jsonl.empty()) {

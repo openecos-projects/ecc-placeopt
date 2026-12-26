@@ -23,6 +23,10 @@ concurrency:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   hygiene:
     name: Docs, YAML & Hygiene Checks
@@ -182,7 +186,7 @@ jobs:
             build-essential gcc-12 g++-12 ninja-build bison flex pkg-config patchelf \
             ca-certificates curl git unzip bzip2 tar \
             libcairo2-dev libeigen3-dev libgflags-dev libgoogle-glog-dev \
-            libgmp-dev libtbb-dev libunwind-dev libcurl4-openssl-dev \
+            libgmp-dev libhwloc-dev libtbb-dev libunwind-dev libcurl4-openssl-dev \
             libmetis-dev swig tcl tcl-dev zlib1g-dev
           rm -rf /var/lib/apt/lists/*
           curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
@@ -218,6 +222,32 @@ jobs:
           cd "$boost_source_dir"
           ./bootstrap.sh --prefix="$boost_prefix"
           ./b2 -j"$(nproc)" --with-headers install
+
+      - name: Restore CUDD 3.0.0 cache (Ubuntu 22.04)
+        id: cudd-cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/cudd-3.0.0
+          key: cudd-3.0.0-pic-ubuntu2204-gcc12-x86_64
+
+      - name: Install CUDD 3.0.0 (PIC static library for OpenSTA)
+        if: steps.cudd-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cudd_prefix="${GITHUB_WORKSPACE}/.deps/cudd-3.0.0"
+          cudd_build_dir="$(mktemp -d)"
+          trap 'rm -rf "$cudd_build_dir"' EXIT
+
+          cd "$cudd_build_dir"
+          curl --fail --location --retry 3 --output cudd-3.0.0.tar.gz \
+            "https://raw.githubusercontent.com/davidkebo/cudd/main/cudd_versions/cudd-3.0.0.tar.gz"
+          tar -xzf cudd-3.0.0.tar.gz
+          cd cudd-3.0.0
+          CC=gcc-12 CFLAGS="-O2 -fPIC" ./configure --prefix="$cudd_prefix"
+          make -j"$(nproc)"
+          make install
+          test -f "${cudd_prefix}/lib/libcudd.a"
+          test -f "${cudd_prefix}/include/cudd.h"
 
       - name: Restore LibTorch CUDA 12.8 cache
         id: torch-cuda-cache
@@ -268,6 +298,7 @@ jobs:
           src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
           bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
           boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+          cudd_prefix="${GITHUB_WORKSPACE}/.deps/cudd-3.0.0"
 
           rm -rf "$src_dir" "$bld_dir"
           git init "$src_dir"
@@ -282,6 +313,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-12 \
             -DCMAKE_CXX_COMPILER=g++-12 \
             -DCMAKE_PREFIX_PATH="$boost_root" \
+            -DCUDD_DIR="$cudd_prefix" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DBUILD_PYTHON=OFF \

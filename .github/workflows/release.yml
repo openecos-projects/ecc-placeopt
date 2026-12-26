@@ -18,6 +18,10 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   check-version:
     name: Check Tag & Version Consistency

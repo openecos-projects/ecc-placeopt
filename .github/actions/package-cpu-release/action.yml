@@ -48,7 +48,7 @@ runs:
         dnf config-manager --set-enabled crb || true
         dnf update -y curl libcurl
         dnf install -y \
-          cmake ninja-build pkgconfig patchelf mold lld curl git gcc-c++ \
+          cmake make ninja-build pkgconfig patchelf mold lld curl git gcc-c++ \
           cairo-devel gflags-devel glog-devel \
           flex flex-devel bison eigen3-devel \
           tbb-devel hwloc-devel libcurl-devel libunwind-devel \
@@ -86,6 +86,33 @@ runs:
         cd "$boost_source_dir"
         ./bootstrap.sh --prefix="$boost_prefix"
         ./b2 -j"$(nproc)" --with-headers install
+
+    - name: Restore CUDD 3.0.0 cache
+      id: cudd-cache
+      uses: actions/cache@v4
+      with:
+        path: .deps/cudd-3.0.0
+        key: cudd-3.0.0-pic-manylinux_2_34-x86_64
+
+    - name: Install CUDD 3.0.0 (PIC static library for OpenSTA)
+      if: steps.cudd-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cudd_prefix="${GITHUB_WORKSPACE}/.deps/cudd-3.0.0"
+        cudd_build_dir="$(mktemp -d)"
+        trap 'rm -rf "$cudd_build_dir"' EXIT
+
+        cd "$cudd_build_dir"
+        curl --fail --location --retry 3 --output cudd-3.0.0.tar.gz \
+          "https://raw.githubusercontent.com/davidkebo/cudd/main/cudd_versions/cudd-3.0.0.tar.gz"
+        tar -xzf cudd-3.0.0.tar.gz
+        cd cudd-3.0.0
+        CFLAGS="-O2 -fPIC" ./configure --prefix="$cudd_prefix"
+        make -j"$(nproc)"
+        make install
+        test -f "${cudd_prefix}/lib/libcudd.a"
+        test -f "${cudd_prefix}/include/cudd.h"
 
     - name: Restore LibTorch CPU cache
       id: torch-cache
@@ -142,6 +169,7 @@ runs:
         src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
         bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
         boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+        cudd_prefix="${GITHUB_WORKSPACE}/.deps/cudd-3.0.0"
 
         rm -rf "$src_dir" "$bld_dir"
         git init "$src_dir"
@@ -154,6 +182,7 @@ runs:
         cmake -G Ninja -S "$src_dir" -B "$bld_dir" \
           -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_PREFIX_PATH="$boost_root" \
+          -DCUDD_DIR="$cudd_prefix" \
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DBUILD_PYTHON=OFF \
@@ -207,10 +236,12 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
         torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${{ inputs.torch_version }}/share/cmake/Torch"
         ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
         dist_dir="${GITHUB_WORKSPACE}/${{ inputs.dist_dir }}"
 
+        CMAKE_PREFIX_PATH="$boost_root" \
         Torch_DIR="$torch_dir" \
         EccToolsPlaceopt_DIR="$ecctools_dir" \
         ./tools/package_release.sh \

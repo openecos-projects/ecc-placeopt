@@ -651,7 +651,6 @@ bool DesignViewFastEgrEvaluator::init(const ieco::DesignView& design, int32_t mi
   icfg.grid_spec.track_gcell_pitch_num = 15;
   icfg.num_threads = std::max(1, num_threads);
   icfg.build_netlist_from_idb = false;
-  icfg.exact_track_clearance = false;
 
   try {
     session_ = irt::FastEgrSession::initSynthetic(icfg, layers, obstacles);

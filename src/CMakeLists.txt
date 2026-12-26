@@ -204,7 +204,7 @@ if(TARGET EccTools::ieco)
     legalizer/placement_checker.cpp
     legalizer/legalize_core.cpp)
   target_include_directories(ecc_legalize PUBLIC ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(ecc_legalize PUBLIC EccTools::ieco)
+  target_link_libraries(ecc_legalize PUBLIC EccTools::ieco Boost::headers)
   set_target_properties(ecc_legalize PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 
   add_library(ecc_analysis STATIC

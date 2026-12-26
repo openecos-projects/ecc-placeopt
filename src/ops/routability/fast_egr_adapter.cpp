@@ -44,7 +44,6 @@ struct FastEgrAdapterState {
     std::string bottom_layer;
     std::string top_layer;
     int32_t threads = 0;
-    bool exact_track_clearance = false;
 
     bool operator==(const SessionKey& o) const = default;
   };
@@ -395,7 +394,6 @@ irt::FastEgrSession& get_or_create_l_shape_session(const PlaceOptConfig& cfg, co
   key.bottom_layer = resolve_bottom_layer(cfg);
   key.top_layer = resolve_top_layer(cfg);
   key.threads = cfg.device.num_threads;
-  key.exact_track_clearance = cfg.routability.fast_egr_exact_track_clearance;
 
   if (st.l_shape_session && st.has_l_shape_key && st.l_shape_key == key) {
     return *st.l_shape_session;
@@ -413,7 +411,6 @@ irt::FastEgrSession& get_or_create_l_shape_session(const PlaceOptConfig& cfg, co
   init_cfg.top_routing_layer = key.top_layer;
   init_cfg.num_threads = key.threads;
   init_cfg.build_netlist_from_idb = false;
-  init_cfg.exact_track_clearance = key.exact_track_clearance;
 
   st.l_shape_session = irt::FastEgrSession::initFromIdb(init_cfg);
   st.l_shape_key = key;
@@ -431,24 +428,18 @@ irt::FastEgrSession& get_or_create_area_adjust_session(const PlaceOptConfig& cfg
   const std::string bbox_mode = cfg.routability.fast_egr_area_adjust_bbox_mode.empty()
                                     ? std::string("die")
                                     : cfg.routability.fast_egr_area_adjust_bbox_mode;
-  const bool exact_clr = cfg.routability.fast_egr_area_adjust_exact_track_clearance;
 
-  if (bbox_mode == "core" && exact_clr == cfg.routability.fast_egr_exact_track_clearance) {
+  if (bbox_mode == "core") {
     return get_or_create_l_shape_session(cfg, placedb, nx, ny);
   }
 
   FastEgrAdapterState::SessionKey key;
   key.bbox_mode = bbox_mode;
-  const auto bounds = core_bounds_dbu(cfg, placedb);
-  if (bbox_mode == "core") {
-    key.bounds_milli = round_bounds_milli(bounds);
-  }
   key.nx = nx;
   key.ny = ny;
   key.bottom_layer = resolve_bottom_layer(cfg);
   key.top_layer = resolve_top_layer(cfg);
   key.threads = cfg.device.num_threads;
-  key.exact_track_clearance = exact_clr;
 
   if (st.area_adjust_session && st.has_area_adjust_key && st.area_adjust_key == key) {
     return *st.area_adjust_session;
@@ -458,23 +449,16 @@ irt::FastEgrSession& get_or_create_area_adjust_session(const PlaceOptConfig& cfg
   init_cfg.grid_spec.uniform_mode = true;
   init_cfg.grid_spec.nx = nx;
   init_cfg.grid_spec.ny = ny;
-  if (bbox_mode == "core") {
-    init_cfg.grid_spec.xl = bounds[0];
-    init_cfg.grid_spec.yl = bounds[1];
-    init_cfg.grid_spec.xh = bounds[2];
-    init_cfg.grid_spec.yh = bounds[3];
-  }
   init_cfg.bottom_routing_layer = key.bottom_layer;
   init_cfg.top_routing_layer = key.top_layer;
   init_cfg.num_threads = key.threads;
   init_cfg.build_netlist_from_idb = false;
-  init_cfg.exact_track_clearance = exact_clr;
 
   st.area_adjust_session = irt::FastEgrSession::initFromIdb(init_cfg);
   st.area_adjust_key = key;
   st.has_area_adjust_key = true;
   std::clog << "[FastEGR] Initialized AreaAdjust session (" << bbox_mode << "): grid=" << nx << "x" << ny
-            << " exact_clr=" << exact_clr << " layers=" << st.area_adjust_session->get_bottom_layer_name() << ".."
+            << " layers=" << st.area_adjust_session->get_bottom_layer_name() << ".."
             << st.area_adjust_session->get_top_layer_name() << "\n";
   return *st.area_adjust_session;
 }
@@ -482,23 +466,8 @@ irt::FastEgrSession& get_or_create_area_adjust_session(const PlaceOptConfig& cfg
 irt::FastEgrRefreshConfig make_l_shape_refresh_config(bool reset_history, bool update_history) {
   irt::FastEgrRefreshConfig rc;
   rc.num_iters = 3;
-  rc.eta = 0.5f;
-  rc.tau = 0.25f;
-  rc.w_ovfl = 10.0f;
-  rc.w_util = 1.0f;
-  rc.w_macro = 100.0f;
-  rc.hysteresis_delta = 0.10f;
-  rc.steiner_match_max_dist_bins = 1.5f;
-  rc.moved_ratio_reset_threshold = 0.50f;
-  rc.cell_move_bin_threshold = 3.0f;
   rc.reset_history = reset_history;
   rc.update_history = update_history;
-  rc.mov_pin_weight = 1.0f;
-  rc.mov_bottom_pin_coeff = 1.25f;
-  rc.mov_orth_pin_coeff = 0.10f;
-  rc.include_mov_usage_in_solver = true;
-  rc.via_weight = 0.25f;
-  rc.enable_macro_inbox_z = true;
   rc.return_topology = false;
   rc.return_soft_l_prob = false;
   rc.return_hard_l_dir = true;
@@ -803,29 +772,11 @@ torch::Tensor forward_fast_egr_area_adjust(
   pin_in.num_ignored_nets = static_cast<int32_t>(ignored.size());
   pin_in.pin_movable = pin_movable.empty() ? nullptr : pin_movable.data();
 
-  // Exact v5_die_congZ finalized preset from egr_design_doc.md (D16).
   irt::FastEgrRefreshConfig rc = make_l_shape_refresh_config(/*reset_history=*/true, /*update_history=*/false);
+  rc.enable_soft_z = true;
   rc.compute_inflation_map = true;
   rc.return_soft_l_prob = false;
   rc.return_hard_l_dir = false;
-  const auto cmode = cfg.routability.gpugr_area_adjust_congestion_mode;
-  rc.inflation_congestion_mode = (cmode == CongestionMode::MaxHvEffective) ? 1
-                                 : (cmode == CongestionMode::Union ? 2 : 0);
-  rc.eff_cap_floor_ratio = 0.25f;
-  rc.mask_macro_blocked_overflow = true;
-  rc.enable_macro_outbox_u = true;
-  rc.max_outbox_detour_bins = 48;
-  rc.outbox_detour_len_penalty = 0.05f;
-  rc.outbox_u_max_channels = 8;
-  rc.outbox_u_tau = 4.0f;
-  rc.outbox_u_trunk_spread = 6;
-  rc.solver_use_eff_cap = true;
-  rc.exempt_endpoint_macro_block = true;
-  rc.enable_congestion_z = true;
-  rc.congestion_z_max_channels = 6;
-  rc.congestion_z_tau = 2.0f;
-  rc.pin_via_bottom_coeff = 2.0f;
-  rc.pin_via_orth_coeff = 1.6f;
   rc.num_iters = 3;
 
   const auto res = session.refresh(nullptr, nullptr, 0, nullptr, rc, &pin_in);
@@ -850,7 +801,7 @@ torch::Tensor forward_fast_egr_area_adjust(
   last_metrics["route_xsize"] = static_cast<double>(gx);
   last_metrics["route_ysize"] = static_cast<double>(gy);
 
-  std::clog << "[FastEGR] inflation signal=" << to_string(cmode)
+  std::clog << "[FastEGR] inflation signal=" << to_string(cfg.routability.gpugr_area_adjust_congestion_mode)
             << " grid=" << gx << "x" << gy << " session=" << sgrid.nx << "x" << sgrid.ny
             << " ovfl_max=" << res.inflation_ovfl_max << " ovfl_mean=" << res.inflation_ovfl_mean
             << " ovfl_bin%=" << (100.0 * res.inflation_ovfl_bin_ratio)
@@ -858,7 +809,7 @@ torch::Tensor forward_fast_egr_area_adjust(
             << " v_util_max/top1=" << res.v_util_max << "/" << res.v_util_top1pct
             << " overflow_nets=" << res.num_overflow_nets
             << " est_shorts=" << res.est_shorts
-            << " outbox_detours=" << res.outbox_detour_edge_count
+            << " macro_detours=" << res.macro_detour_edge_count
             << " elapsed_ms=" << res.elapsed_ms << "\n";
   return utilization;
 }

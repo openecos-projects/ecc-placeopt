@@ -1417,8 +1417,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         if (opts.respect_dont_touch && dv.isDontTouchNet(ep_net)) continue;
         if (!dv.pinIsIoPort(ep)) {
           const ieco::InstId ep_inst = dv.pinInst(ep);
+          // Buffering a data net feeding a fixed macro/IO pad does not move or resize the
+          // macro/pad itself — only skip endpoints explicitly marked dont_touch.
           if (ep_inst != ieco::kInvalidId && dv.isInstAlive(ep_inst) &&
-              opts.respect_dont_touch && dv.isInstProtected(ep_inst)) {
+              opts.respect_dont_touch && dv.isInstDontTouch(ep_inst)) {
             continue;
           }
         }
@@ -2102,12 +2104,16 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 ieco::PointDbu place_loc = pp.desired_loc;
                 bool site_ok = true;
                 const bool is_neg_hold_plan = detail::isHoldViolating(pp.load_hold_before);
-                const int64_t eff_buf_disp_dbu =
-                    is_neg_hold_plan
-                        ? ((cur_util >= 0.90)
-                               ? std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(44) * row_h)
-                               : max_buf_disp_dbu)
-                        : std::min<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(4) * row_h);
+                const bool has_fixed_load = std::any_of(
+                    pp.live_loads.begin(), pp.live_loads.end(), [&](ieco::PinId lp) {
+                      if (!dv.isPinAlive(lp)) return false;
+                      if (dv.pinIsIoPort(lp)) return true;
+                      const ieco::InstId li = dv.pinInst(lp);
+                      return li != ieco::kInvalidId && dv.isInstAlive(li) &&
+                             (dv.isInstFixed(li) || dv.isInstProtected(li));
+                    });
+                const int64_t eff_buf_disp_dbu = detail::computeEffectiveHoldBufDispDbu(
+                    is_neg_hold_plan, has_fixed_load, cur_util, max_buf_disp_dbu, row_h);
                 const int64_t eff_neighbor_disp_dbu =
                     is_neg_hold_plan
                         ? ((cur_util >= 0.92)
@@ -2156,6 +2162,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     if (!feas.place_buf_ok) {
                       feas = abacus->queryBufferSite(pp.desired_loc.x, pp.desired_loc.y, bw,
                                                      std::max(row_h * 44, bw * 20), 0.995);
+                    }
+                    if (!feas.place_buf_ok && has_fixed_load) {
+                      feas = abacus->queryBufferSite(pp.desired_loc.x, pp.desired_loc.y, bw,
+                                                     std::max(row_h * 96, bw * 40), 0.995);
                     }
                     auto site_fits = [&](ieco::PointDbu loc) {
                       return site_dist(loc) <= eff_buf_disp_dbu &&

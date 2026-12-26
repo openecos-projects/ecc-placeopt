@@ -1806,6 +1806,342 @@ set_max_transition 0.100 [current_design]
   }
 }
 
+void testMacroHoldEndpointAndWideHaloDisp() {
+  using ecc_placeopt::opt::detail::computeEffectiveHoldBufDispDbu;
+
+  // 1. Pure displacement budget policy: fixed-macro negative-hold loads expand past 16 rows
+  //    even at low utilization (e.g. 5.2%), while non-macro low-util loads keep max_buf_disp_dbu
+  //    and optional positive-margin cushion buffering stays tightly clamped at <= 4 rows.
+  constexpr int64_t kRowH = 1800;
+  constexpr int64_t kBaseMaxDisp = 16 * kRowH;
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/true, /*has_fixed_load=*/true,
+                                       /*cur_util=*/0.052, kBaseMaxDisp, kRowH) >= 96 * kRowH,
+        "fixed-macro negative hold at low utilization must expand displacement past wide halos");
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/true, /*has_fixed_load=*/false,
+                                       /*cur_util=*/0.052, kBaseMaxDisp, kRowH) == kBaseMaxDisp,
+        "regular stdcell negative hold at low utilization must keep base max_buf_disp_dbu");
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/true, /*has_fixed_load=*/false,
+                                       /*cur_util=*/0.95, kBaseMaxDisp, kRowH) == 44 * kRowH,
+        "dense-die stdcell negative hold must keep 44-row search budget");
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/false, /*has_fixed_load=*/true,
+                                       /*cur_util=*/0.052, kBaseMaxDisp, kRowH) == 4 * kRowH,
+        "positive-margin hold cushion must stay clamped at 4 rows even for fixed loads");
+
+  // 2. Full OpenSTA + IncrementalAbacus integration: CLASS BLOCK fixed macro with a 20-row
+  //    (36 um > 16-row) halo gap to the nearest legal stdcell row at low utilization (~5%).
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("ecc_placeopt_macro_hold_halo_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  auto writeText = [](const fs::path& p, const std::string& content) {
+    std::ofstream ofs(p);
+    ofs << content;
+    ofs.close();
+  };
+
+  try {
+    const fs::path tech_lef = tmp / "tech.lef";
+    const fs::path cell_lef = tmp / "cells.lef";
+    const fs::path lib_path = tmp / "cells.lib";
+    const fs::path def_path = tmp / "design.def";
+    const fs::path sdc_path = tmp / "design.sdc";
+    const fs::path cfg_path = tmp / "db.json";
+
+    writeText(tech_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SIZE 0.2 BY 1.8 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.0001 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.0001 ;
+END M2
+END LIBRARY
+)LEF");
+
+    writeText(cell_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.8 BY 1.8 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT LAYER M1 ; RECT 0.5 0.1 0.7 0.3 ; END
+  END Y
+END BUFX1
+MACRO DFFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 1.8 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 0.5 0.1 0.7 0.3 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT LAYER M1 ; RECT 1.5 0.1 1.7 0.3 ; END
+  END Q
+END DFFX1
+MACRO SRAM_MACRO
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 40.0 BY 40.0 ;
+  PIN CLK
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 2.0 0.2 3.0 1.2 ; END
+  END CLK
+  PIN D0
+    DIRECTION INPUT ;
+    PORT LAYER M1 ; RECT 20.0 0.2 21.0 1.2 ; END
+  END D0
+END SRAM_MACRO
+END LIBRARY
+)LEF");
+
+    writeText(lib_path, R"LIB(
+library(macro_hold_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  capacitive_load_unit (1, pf);
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_derate_from_library : 1.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  lu_table_template(d2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.001, 0.200");
+  }
+  lu_table_template(c2) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.01, 0.50");
+  }
+  cell(BUFX1) {
+    area : 1.44;
+    pin(A) { direction : input; capacitance : 0.004; max_transition : 0.50; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.50;
+      max_transition : 0.50;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        cell_rise(d2) { values("0.120, 0.220", "0.140, 0.240"); }
+        cell_fall(d2) { values("0.120, 0.220", "0.140, 0.240"); }
+        rise_transition(d2) { values("0.020, 0.080", "0.030, 0.090"); }
+        fall_transition(d2) { values("0.020, 0.080", "0.030, 0.090"); }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 3.60;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.004; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.003;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2) { values("0.050, 0.050", "0.050, 0.050"); }
+        fall_constraint(c2) { values("0.050, 0.050", "0.050, 0.050"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2) { values("0.020, 0.020", "0.020, 0.020"); }
+        fall_constraint(c2) { values("0.020, 0.020", "0.020, 0.020"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.20;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(d2) { values("0.050, 0.090", "0.060, 0.100"); }
+        cell_fall(d2) { values("0.050, 0.090", "0.060, 0.100"); }
+        rise_transition(d2) { values("0.015, 0.060", "0.020, 0.070"); }
+        fall_transition(d2) { values("0.015, 0.060", "0.020, 0.070"); }
+      }
+    }
+  }
+  cell(SRAM_MACRO) {
+    area : 1600.0;
+    dont_use : true;
+    pin(CLK) { direction : input; clock : true; capacitance : 0.010; }
+    pin(D0) {
+      direction : input;
+      capacitance : 0.005;
+      timing() {
+        related_pin : "CLK";
+        timing_type : setup_rising;
+        rise_constraint(c2) { values("0.100, 0.100", "0.100, 0.100"); }
+        fall_constraint(c2) { values("0.100, 0.100", "0.100, 0.100"); }
+      }
+      timing() {
+        related_pin : "CLK";
+        timing_type : hold_rising;
+        rise_constraint(c2) { values("0.220, 0.220", "0.220, 0.220"); }
+        fall_constraint(c2) { values("0.220, 0.220", "0.220, 0.220"); }
+      }
+    }
+  }
+}
+)LIB");
+
+    // Die: 100 um x 120 um. Stdcell rows only at y in [0, 21.6 um] (12 rows).
+    // Fixed SRAM_MACRO sits at y = 57.6 um -> 36.0 um (20 rows > 16-row base limit) halo gap!
+    std::string def_text = R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN macro_hold_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 100000 120000 ) ;
+)DEF";
+    for (int r = 0; r < 12; ++r) {
+      def_text += "ROW ROW_" + std::to_string(r) + " core 0 " + std::to_string(r * 1800) +
+                  " N DO 500 BY 1 STEP 200 0 ;\n";
+    }
+    def_text += R"DEF(PINS 2 ;
+- clk + NET clk + DIRECTION INPUT + USE CLOCK + FIXED ( 0 0 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- d_in + NET d_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 1800 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+END PINS
+COMPONENTS 2 ;
+- u_launch DFFX1 + PLACED ( 20000 19800 ) N ;
+- u_sram SRAM_MACRO + FIXED ( 10000 57600 ) N ;
+END COMPONENTS
+NETS 3 ;
+- clk ( PIN clk ) ( u_launch CK ) ( u_sram CLK ) + USE CLOCK ;
+- d_in ( PIN d_in ) ( u_launch D ) ;
+- wdata ( u_launch Q ) ( u_sram D0 ) ;
+END NETS
+END DESIGN
+)DEF";
+    writeText(def_path, def_text);
+    writeText(sdc_path, R"SDC(
+create_clock -name clk -period 10.000 [get_ports clk]
+set_propagated_clock [get_clocks clk]
+set_input_delay 0.500 -clock clk [get_ports d_in]
+)SDC");
+    writeText(cfg_path, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
+                            "\",\"lef_paths\":[\"" + cell_lef.string() + "\"]}}");
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg_path, "", ""}), "macro_hold initConfig");
+    check(ecc_placeopt_native::initTechLef(tech_lef), "macro_hold initTechLef");
+    check(ecc_placeopt_native::initLef({cell_lef}), "macro_hold initLef");
+    check(ecc_placeopt_native::readDef(def_path), "macro_hold readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "macro_hold attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "macro_hold test requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib_path.string()};
+    ocfg.sdc_path = sdc_path.string();
+    ocfg.top_module_name = "macro_hold_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "macro_hold attach OpenSTA");
+
+    auto& dv = sess.design();
+    auto& tv = sess.timing();
+    const ieco::InstId sram_id = dv.findInst("u_sram");
+    check(sram_id != ieco::kInvalidId && dv.isInstFixed(sram_id) && dv.isInstProtected(sram_id),
+          "u_sram must be FIXED and protected (CLASS BLOCK)");
+    const ieco::PointDbu sram_loc_before = dv.instLocation(sram_id);
+
+    ecc_placeopt::analysis::ParasiticEstimator parasitics(dv, tv, nullptr);
+    parasitics.estimateAllPlacementRc(/*include_clocks=*/false);
+    tv.updateIncremental();
+    const auto m_before = tv.globalMetrics();
+    check(m_before.hold_wns < -100.0e-12f,
+          "expected genuine negative hold violation on u_sram/D0 before repair");
+
+    ecc_placeopt::legalizer::IncrementalAbacus abacus;
+    check(abacus.init(dv), "macro_hold IncrementalAbacus init");
+    const auto scale = ecc_placeopt::analysis::TechDesignScale::calibrate(dv, tv);
+
+    ecc_placeopt::opt::RepairHoldOptions hopts;
+    hopts.hold_margin_s = 0.0f;
+    hopts.max_disp_rows = 12.0f;
+    hopts.extra_site_radius_rows = 12;
+    hopts.respect_dont_touch = true;
+    const auto rh = ecc_placeopt::opt::runRepairHold(sess, parasitics, scale, &abacus, hopts);
+    const auto m_after = tv.globalMetrics();
+
+    check(rh.inserted_buffers >= 1u,
+          "runRepairHold must insert hold buffer(s) for CLASS BLOCK macro endpoint");
+    check(rh.disp_rollbacks == 0u,
+          "wide macro halo (>16 rows) must not cause displacement rollback on fixed macro hold");
+    check(m_after.hold_wns >= 0.0f,
+          "hold WNS on fixed macro endpoint must close to >= 0.0s after repair");
+    check(dv.instLocation(sram_id).x == sram_loc_before.x &&
+              dv.instLocation(sram_id).y == sram_loc_before.y,
+          "fixed macro u_sram must not move during hold repair");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] macro hold endpoint & wide-halo disp: bufs=" << rh.inserted_buffers
+              << " hold_wns=" << (m_before.hold_wns * 1e12f) << "->" << (m_after.hold_wns * 1e12f)
+              << "ps\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1821,6 +2157,7 @@ int main() {
     testC5UsefulSkew();
     testDaboulHeldEdgeWeightsAndRound2Options();
     testV13Track4HfnClockAndAreaReserve();
+    testMacroHoldEndpointAndWideHaloDisp();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

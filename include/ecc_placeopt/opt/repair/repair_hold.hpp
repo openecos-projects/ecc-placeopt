@@ -312,6 +312,28 @@ inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_s
   return true;
 }
 
+/// Effective maximum placement displacement (in DBU) from `desired_loc` for a newly inserted
+/// hold buffer. Genuine negative-hold endpoints on fixed/macro/IO-pad instances may have pin
+/// locations separated from the nearest legal standard-cell row by a wide macro halo or recessed
+/// pin offset (> 16 rows) even on low-utilization floorplans; expand their placement displacement
+/// budget cleanly (while `queryBufferSite` still searches tight rings first and picks the closest
+/// legal site). Optional positive-margin cushion buffers stay tightly bounded (`<= 4 * row_h`).
+inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fixed_load,
+                                              double cur_util, int64_t max_buf_disp_dbu,
+                                              int64_t row_h_dbu) {
+  const int64_t rh = std::max<int64_t>(1, row_h_dbu);
+  if (!is_neg_hold_plan) {
+    return std::min<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(4) * rh);
+  }
+  if (has_fixed_load) {
+    return std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(96) * rh);
+  }
+  if (cur_util >= 0.90) {
+    return std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(44) * rh);
+  }
+  return max_buf_disp_dbu;
+}
+
 /// Binary-search chunk bisection for zero-area hold closure: given `count` edits [0, count)
 /// whose combined batch failed a global timing/DRV guard, recursively split failing sub-ranges
 /// down to individual culprits, committing every valid sub-range via `try_commit_range(lo, hi)`

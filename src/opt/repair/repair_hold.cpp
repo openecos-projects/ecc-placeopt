@@ -3084,9 +3084,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         tns_stalled &&
         (cur_raw_hold >= -1e-12f || quarantined_pins.empty() || pass_bufs >= 350u);
     const bool cushion_hold_plateau =
-        (pass_pre_m.hold_wns >= -1e-12f) && (pass_bufs >= 350u) &&
+        (pass >= 1u) && (pass_pre_m.hold_wns >= -1e-12f) && (pass_bufs >= 350u) &&
         std::isfinite(pass_pre_raw_hold) && std::isfinite(cur_raw_hold) &&
-        (cur_raw_hold < pass_pre_raw_hold + 0.5e-12f);
+        (cur_raw_hold < pass_pre_raw_hold + 0.5e-12f) &&
+        (quarantined_pins.empty() || pass >= 2u);
     const bool pass_plateau = neg_hold_plateau || cushion_hold_plateau;
     if (pass_plateau) {
       std::clog << "[iECO-HOLD] plateau stop after pass " << (pass + 1)

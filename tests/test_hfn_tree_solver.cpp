@@ -940,6 +940,52 @@ void test20000AllConstrainedSocScalability() {
         "Check10: 20k all-constrained solve exceeded runtime budget (" + std::to_string(ms) + "ms)");
 }
 
+// ----------------------------------------------------------------------------
+// Check 11: Slightly Over-Cap BalancedRef Must Preserve valid=true & Depth Guard
+//   Regression test: evaluateHfnPlanAnalytical must populate full timing/DRV/depth
+//   metrics on BalancedRef even when an internal net slightly exceeds max_cap_f,
+//   so selectBestHfnCandidateAnalytical NEVER bypasses `ev.max_depth <= bev.max_depth + 2u`!
+// ----------------------------------------------------------------------------
+void testOverCapBalancedRefPreservesDepthGuard() {
+  const auto pal = makeStandardPalette();
+  auto drv = makeDriver(/*r_drv=*/1200.0f, /*max_cap=*/18e-15f);  // intentionally tight driver max_cap
+  const auto opts = makeBaseOptions();
+
+  std::vector<HfnSinkRecord> sinks;
+  for (uint32_t i = 0; i < 32; ++i) {
+    const int32_t x = static_cast<int32_t>((i % 8) * 16000 + 8000);
+    const int32_t y = static_cast<int32_t>((i / 8) * 16000 + 8000);
+    sinks.push_back(makeSink(i, {x, y}, (i == 0) ? -600e-12f : 200e-12f,
+                             (i == 0) ? -600e-12f : 200e-12f, 3.0e-15f));
+  }
+  HfnCandidatePlan bal = makeBalancedRef(sinks, drv, pal, opts, /*leaf_grp=*/8u);
+  check(bal.valid,
+        "Check11: evaluateHfnPlanAnalytical must keep valid=true on slightly over-cap BalancedRef");
+  check(bal.pred_drv_vios > 0u,
+        "Check11: tight driver max_cap must be counted in pred_drv_vios rather than invalidating");
+  check(bal.max_depth > 0u && std::isfinite(bal.pred_setup_wns_s),
+        "Check11: BalancedRef depth and timing must stay finite for depth-guard enforcement");
+
+  // Synthesize a deep DP candidate with depth = bal.max_depth + 5 that appears DRV-clean and
+  // faster: selectBestHfnCandidateAnalytical MUST reject it on the depth guard (`<= bal + 2`)!
+  HfnCandidatePlan deep_dp = bal;
+  deep_dp.kind = HfnCandidateKind::kTimingOpt;
+  deep_dp.max_depth = bal.max_depth + 5u;
+  deep_dp.pred_drv_vios = 0u;
+  deep_dp.pred_worst_cap_ratio = 0.5f;
+  deep_dp.pred_worst_slew_ratio = 0.5f;
+  deep_dp.pred_setup_wns_s = bal.pred_setup_wns_s + 100e-12f;
+  deep_dp.pred_setup_tns_s = bal.pred_setup_tns_s + 100e-12f;
+
+  const std::vector<HfnCandidatePlan> cands = {bal, deep_dp};
+  const int w = selectBestHfnCandidateAnalytical(cands, opts);
+  std::cout << "[Check11 OverCapBalDepthGuard] bal(valid=" << bal.valid
+            << ",drv=" << bal.pred_drv_vios << ",d=" << bal.max_depth
+            << ") deep_dp(d=" << deep_dp.max_depth << ") winner=" << w << "\n";
+  check(w == 0,
+        "Check11: selectBestHfnCandidateAnalytical must enforce max_depth <= bal + 2 even when Bal has DRV");
+}
+
 }  // namespace
 
 int main() {
@@ -954,6 +1000,7 @@ int main() {
     testSlewDegradationEffortAndLargeConstrainedNet();
     testUltraDenseCompactBudget();
     test20000AllConstrainedSocScalability();
+    testOverCapBalancedRefPreservesDepthGuard();
     std::cout << "test_hfn_tree_solver PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

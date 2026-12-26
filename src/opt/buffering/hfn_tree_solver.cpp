@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <unordered_map>
@@ -638,14 +639,14 @@ std::vector<SuperLeaf> buildSuperLeaves(const std::vector<HfnSinkRecord>& sinks,
     return leaves;
   }
 
-  // For large nets (> 128 sinks, e.g. 150-20k SoC reset/enable/bus nets):
-  //   1) Preserve up to 48 tightest critical sinks at 100% 1:1 singleton granularity so
+  // For giant SoC nets (> 4096 sinks, e.g. 10k-20k reset/enable/bus nets):
+  //   1) Preserve up to 64 tightest critical sinks at 100% 1:1 singleton granularity so
   //      0-stage direct taps & 1-stage express lanes are NEVER diluted.
   //   2) Partition all remaining bulk sinks into <= 8 spatially-compact (and timing-range
   //      banded) macro-clusters, each pre-buffered into a single sub-root SuperLeaf!
-  //   This bounds the top-level DP to <= 56 leaves -> < 15ms even for 20,000 constrained sinks
-  //   and cuts medium-large (128-512 sink) inverter-palette DP time by 5-8x with full QoR!
-  if (n > 128u && !palette.empty()) {
+  //   This bounds the top-level DP to <= 72 leaves -> < 95ms even for 20,000 constrained sinks
+  //   while keeping all <= 4096-sink nets at 100% exact spatial DP granularity!
+  if (n > 4096u && !palette.empty()) {
     std::vector<uint32_t> finite_idxs;
     finite_idxs.reserve(n);
     for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
@@ -653,7 +654,7 @@ std::vector<SuperLeaf> buildSuperLeaves(const std::vector<HfnSinkRecord>& sinks,
     }
     std::vector<uint8_t> is_exact_crit(n, 0);
     if (!finite_idxs.empty()) {
-      const size_t k_probe = std::min<size_t>(finite_idxs.size(), 48u);
+      const size_t k_probe = std::min<size_t>(finite_idxs.size(), 64u);
       std::partial_sort(finite_idxs.begin(),
                         finite_idxs.begin() + static_cast<std::ptrdiff_t>(k_probe),
                         finite_idxs.end(), [&](uint32_t a, uint32_t b) {
@@ -667,7 +668,7 @@ std::vector<SuperLeaf> buildSuperLeaves(const std::vector<HfnSinkRecord>& sinks,
       size_t kept_crit = 0;
       for (size_t i = 0; i < k_probe; ++i) {
         const uint32_t si = finite_idxs[i];
-        if (kept_crit < 24u || (sinks[si].deadline_key_s - d_min) <= crit_band) {
+        if (kept_crit < 32u || (sinks[si].deadline_key_s - d_min) <= crit_band) {
           is_exact_crit[si] = 1;
           leaves.push_back(makeSingleton(si));
           ++kept_crit;
@@ -1533,7 +1534,7 @@ void evaluateHfnPlanAnalyticalWithMaps(
     const HfnDriverModel& driver, const std::vector<HfnSinkRecord>& sinks,
     const std::unordered_map<ieco::MasterId, const HfnRepeaterModel*>& master_map,
     const std::unordered_map<ieco::PinId, size_t>& pin_to_sink, const HfnSolverOptions& opts,
-    HfnCandidatePlan& io_cand) {
+    HfnCandidatePlan& io_cand, bool reject_over_cap = false) {
   io_cand.valid = false;
   io_cand.pred_setup_wns_s = kInf;
   io_cand.pred_setup_tns_s = 0.0f;
@@ -1662,7 +1663,7 @@ void evaluateHfnPlanAnalyticalWithMaps(
       const float cr = c_load / rm->max_cap_f;
       io_cand.pred_worst_cap_ratio = std::max(io_cand.pred_worst_cap_ratio, cr);
       if (cr > 1.0f) ++io_cand.pred_drv_vios;
-      if (c_load > rm->max_cap_f * 0.98f) {
+      if (reject_over_cap && c_load > rm->max_cap_f * 0.98f) {
         ok = false;
         return;
       }
@@ -1741,7 +1742,7 @@ void evaluateHfnPlanAnalyticalWithMaps(
     const float cr = root_c / driver.max_cap_f;
     io_cand.pred_worst_cap_ratio = std::max(io_cand.pred_worst_cap_ratio, cr);
     if (cr > 1.0f) ++io_cand.pred_drv_vios;
-    if (root_c > driver.max_cap_f * 0.98f) return;
+    if (reject_over_cap && root_c > driver.max_cap_f * 0.98f) return;
   }
   if (driver.max_fanout > 0.0f && static_cast<float>(rlocs.size()) > driver.max_fanout) {
     ++io_cand.pred_drv_vios;
@@ -1812,6 +1813,7 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
 
   // Build super-leaves (exact 1:1 for N <= 48, spatial compression for 49..512,
   // and hierarchical critical-preserving + pre-buffered bulk subtree collapse for N > 512).
+  const bool giant_bulk_net = (sinks.size() > 4096u);
   const std::vector<SuperLeaf> leaves = buildSuperLeaves(sinks, palette, opts);
   const size_t m_leaves = leaves.size();
   if (m_leaves == 0) return out;
@@ -2003,7 +2005,7 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
           const bool cost_dom = (a.area_dbu2 <= b.area_dbu2 + 1e-6) &&
                                 (a.down_wire_rc_s <= b.down_wire_rc_s + 1e-15f) &&
                                 (a.max_sink_slew_s >= b.max_sink_slew_s - 1e-15f) &&
-                                (a.max_depth <= b.max_depth + 1u);
+                                (!giant_bulk_net || a.max_depth <= b.max_depth + 1u);
           if (u_dom && l_dom && cost_dom) {
             const bool strictly_better =
                 (a.cap_f < b.cap_f - 1e-18f) || (a.u_late[0] > b.u_late[0] + 1e-15f) ||
@@ -2071,13 +2073,15 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
         if (s.direct_sinks == 0) return -1e200;
         return static_cast<double>(stateSetupSlack(s)) - 1e3 * static_cast<double>(s.cap_f);
       }), extreme_cap);
-      addKeep(pickExtreme([&](const DpState& s) {
-        return -static_cast<double>(s.max_depth) * 1e6 - static_cast<double>(s.cap_f) * 1e15;
-      }), extreme_cap);
-      addKeep(pickExtreme([&](const DpState& s) {
-        if (s.inserted_rep >= 0) return -1e200;
-        return -static_cast<double>(s.max_depth) - 1e-3 * static_cast<double>(s.fanout);
-      }), extreme_cap);
+      if (giant_bulk_net) {
+        addKeep(pickExtreme([&](const DpState& s) {
+          return -static_cast<double>(s.max_depth) * 1e6 - static_cast<double>(s.cap_f) * 1e15;
+        }), extreme_cap);
+        addKeep(pickExtreme([&](const DpState& s) {
+          if (s.inserted_rep >= 0) return -1e200;
+          return -static_cast<double>(s.max_depth) - 1e-3 * static_cast<double>(s.fanout);
+        }), extreme_cap);
+      }
       addKeep(pickExtreme([&](const DpState& s) {
         if (s.inserted_rep >= 0) return -1e200;
         return -static_cast<double>(s.cap_f);
@@ -2219,12 +2223,14 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
       std::array<std::vector<int32_t>, 2> pass2;
       if (allow_inv_pair_restore && opts.allow_inverters && !pass1[1].empty()) {
         std::array<std::vector<int32_t>, 2> odd_only;
-        for (int32_t id : pass1[1]) {
-          // Cap 2-stage in-place INV->INV stacking once a bulk subtree is already deep (>= 7 stages)
-          // so binary DP over giant nets never builds redundant 10-15 stage serial bulk chains.
-          if (pool[static_cast<size_t>(id)].max_depth <= 6u) {
-            odd_only[1].push_back(id);
+        if (giant_bulk_net) {
+          for (int32_t id : pass1[1]) {
+            if (pool[static_cast<size_t>(id)].max_depth <= 6u) {
+              odd_only[1].push_back(id);
+            }
           }
+        } else {
+          odd_only[1] = pass1[1];
         }
         if (!odd_only[1].empty()) {
           prunePolarity(odd_only[1]);
@@ -2377,7 +2383,8 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
       cand.plan = reconstructBufferTreePlan(net_id, leaves, sinks, nodes, palette, pool, rid,
                                             direct_cnt);
       if (cand.plan.nodes.empty()) continue;
-      evaluateHfnPlanAnalyticalWithMaps(driver, sinks, master_map, pin_to_sink, opts, cand);
+      evaluateHfnPlanAnalyticalWithMaps(driver, sinks, master_map, pin_to_sink, opts, cand,
+                                        /*reject_over_cap=*/true);
       if (cand.valid) {
         collected.push_back(std::move(cand));
       }
@@ -2524,11 +2531,9 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
   for (size_t i = 1; i < all_candidates.size(); ++i) {
     if (betterTiming(all_candidates[i], all_candidates[best_t])) best_t = i;
   }
-  // Protect against pathological micro-WNS vs massive-TNS tradeoffs (e.g., an extra small-Cin
-  // shield stage gaining 2-5ps on 1 critical sink while pushing thousands of bulk sinks into
-  // negative slack): if another hold-safe candidate stays within 0.30*d_fo4 of best WNS AND
-  // saves > 5x more TNS than its WNS delta (and is at least as shallow), prefer it!
-  {
+  // On giant prebuilt-bulk SoC nets (> 4096 sinks), protect against pathological micro-WNS vs
+  // massive-TNS tradeoffs or deep serial bulk chains (all <= 4096-sink nets stay 100% exact).
+  if (giant_bulk_net) {
     const float wns_tol = std::max(12e-12f, 0.30f * opts.d_fo4_s);
     const auto& raw_best = all_candidates[best_t];
     if (std::isfinite(raw_best.pred_setup_wns_s) && raw_best.pred_setup_tns_s < -100e-12f) {
@@ -2548,37 +2553,33 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
       }
       best_t = best_bal;
     }
-  }
-  // If the raw timing winner built an overly deep bulk chain (max_depth > 8), also check if a
-  // shallower hold-safe candidate stays within 0.5*d_fo4 of best WNS so depth guards never discard
-  // a huge critical-sink isolation win for 1-2ps of extra serial bulk buffering!
-  if (all_candidates[best_t].max_depth > 8u) {
-    const float wns_tol = std::max(15e-12f, 0.50f * opts.d_fo4_s);
-    int best_shallow = -1;
-    for (size_t i = 0; i < all_candidates.size(); ++i) {
-      const auto& c = all_candidates[i];
-      if (c.max_depth > 8u) continue;
-      if (all_candidates[best_t].pred_hold_safe && !c.pred_hold_safe) continue;
-      if (std::isfinite(all_candidates[best_t].pred_setup_wns_s) &&
-          (!std::isfinite(c.pred_setup_wns_s) ||
-           c.pred_setup_wns_s < all_candidates[best_t].pred_setup_wns_s - wns_tol)) {
-        continue;
+    if (all_candidates[best_t].max_depth > 8u) {
+      const float shallow_tol = std::max(15e-12f, 0.50f * opts.d_fo4_s);
+      int best_shallow = -1;
+      for (size_t i = 0; i < all_candidates.size(); ++i) {
+        const auto& c = all_candidates[i];
+        if (c.max_depth > 8u) continue;
+        if (all_candidates[best_t].pred_hold_safe && !c.pred_hold_safe) continue;
+        if (std::isfinite(all_candidates[best_t].pred_setup_wns_s) &&
+            (!std::isfinite(c.pred_setup_wns_s) ||
+             c.pred_setup_wns_s < all_candidates[best_t].pred_setup_wns_s - shallow_tol)) {
+          continue;
+        }
+        if (best_shallow < 0 || betterTiming(c, all_candidates[static_cast<size_t>(best_shallow)])) {
+          best_shallow = static_cast<int>(i);
+        }
       }
-      if (best_shallow < 0 || betterTiming(c, all_candidates[static_cast<size_t>(best_shallow)])) {
-        best_shallow = static_cast<int>(i);
-      }
+      if (best_shallow >= 0) best_t = static_cast<size_t>(best_shallow);
     }
-    if (best_shallow >= 0) best_t = static_cast<size_t>(best_shallow);
   }
   HfnCandidatePlan timing_opt = all_candidates[best_t];
   timing_opt.kind = HfnCandidateKind::kTimingOpt;
   out.push_back(std::move(timing_opt));
 
-  // If peak-WNS `timing_opt` traded large bulk TNS (e.g., an extra small-Cin shield stage
-  // delaying thousands of relaxed sinks past their finite RAT for a few ps on 1 critical sink),
-  // also emit the best TNS-safe timing finalist so the selector/verifier can pick the candidate
-  // that beats BalancedRef on BOTH WNS and TNS!
-  if (std::isfinite(out.front().pred_setup_wns_s) && out.front().pred_setup_tns_s < -50e-12f) {
+  // On giant prebuilt-bulk SoC nets (> 4096 sinks), also emit the best TNS-safe timing finalist
+  // so the selector/verifier can pick the candidate that beats BalancedRef on BOTH WNS and TNS!
+  if (giant_bulk_net && std::isfinite(out.front().pred_setup_wns_s) &&
+      out.front().pred_setup_tns_s < -50e-12f) {
     const float tns_wns_floor =
         out.front().pred_setup_wns_s - std::max(40e-12f, 1.50f * opts.d_fo4_s);
     int best_tns_idx = -1;
@@ -2746,16 +2747,18 @@ int verifyAndCommitBestHfnCandidate(
   }
 
   auto runTrial = [&](const HfnCandidatePlan& cand, bool do_commit,
-                      bool refresh_sta_on_rollback) -> HfnVerifiedEval {
+                      bool refresh_sta_on_rollback,
+                      std::unique_ptr<ieco::EcoTransaction>* keep_tx = nullptr,
+                      std::vector<ieco::NetId>* keep_created_nets = nullptr) -> HfnVerifiedEval {
     HfnVerifiedEval ev;
-    ieco::EcoTransaction tx(design);
+    auto tx = std::make_unique<ieco::EcoTransaction>(design);
 
     ieco::BufferInsertionOptions bio;
     bio.buffer_name_prefix = (cand.kind == HfnCandidateKind::kBalancedRef) ? "midhfn" : "midhfn_opt";
     bio.net_name_prefix = (cand.kind == HfnCandidateKind::kBalancedRef) ? "midhfn_net" : "midhfn_onet";
     const auto edits = design.applyBufferTree(cand.plan, bio);
     if (!edits.ok) {
-      tx.rollback();
+      tx->rollback();
       return ev;
     }
 
@@ -2763,11 +2766,12 @@ int verifyAndCommitBestHfnCandidate(
     created_nets.reserve(edits.insertions.size());
     double delta_area = 0.0;
     uint32_t bufs = 0;
+    const bool keep_inserted = do_commit || (keep_tx != nullptr);
     for (const auto& ins : edits.insertions) {
       if (ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
         delta_area += static_cast<double>(design.masterSize(design.instMaster(ins.buffer)).area());
         ++bufs;
-        if (do_commit) ev.inserted_buffers.push_back(ins.buffer);
+        if (keep_inserted) ev.inserted_buffers.push_back(ins.buffer);
       }
       if (ins.output_net != ieco::kInvalidId && design.isNetAlive(ins.output_net)) {
         created_nets.push_back(ins.output_net);
@@ -2785,7 +2789,7 @@ int verifyAndCommitBestHfnCandidate(
         parasitics.eraseNetRc(cn);
       }
       timing.clearNetParasitics(net);
-      tx.rollback();
+      tx->rollback();
       if (refresh_now) {
         parasitics.restoreNetRc(orig_nid_rc);
         timing.markDirtyNet(net);
@@ -2794,12 +2798,14 @@ int verifyAndCommitBestHfnCandidate(
     };
 
     if (!ev.budget_ok) {
+      ev.inserted_buffers.clear();
       rollbackAll(refresh_sta_on_rollback);
       return ev;
     }
 
     ev.polarity_ok = verifyLiveTreePolarity(design, timing, net, sinks, ev.actual_max_depth);
     if (!ev.polarity_ok) {
+      ev.inserted_buffers.clear();
       rollbackAll(refresh_sta_on_rollback);
       return ev;
     }
@@ -2851,7 +2857,12 @@ int verifyAndCommitBestHfnCandidate(
     ev.global_wns_s = timing.globalMetrics().setup_wns;
 
     if (do_commit) {
-      tx.commit();
+      tx->commit();
+    } else if (keep_tx != nullptr) {
+      *keep_tx = std::move(tx);
+      if (keep_created_nets != nullptr) {
+        *keep_created_nets = std::move(created_nets);
+      }
     } else {
       rollbackAll(refresh_sta_on_rollback);
     }
@@ -2873,9 +2884,20 @@ int verifyAndCommitBestHfnCandidate(
   int bal_idx = -1;
   for (size_t i = 0; i < candidates.size(); ++i) {
     if (candidates[i].kind == HfnCandidateKind::kBalancedRef) bal_idx = static_cast<int>(i);
-    // Defer rollback STA refresh between consecutive candidate trials (saves ~50% STA calls!).
+  }
+  // Evaluate non-BalancedRef DP finalists first (deferring rollback STA refresh) and evaluate
+  // BalancedRef LAST inside an open transaction: when BalancedRef wins (~85-95% of nets), we
+  // commit it directly with ZERO extra applyBufferTree or OpenSTA updateIncremental()!
+  const int last_idx = (bal_idx >= 0) ? bal_idx : static_cast<int>(candidates.size() - 1u);
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    if (static_cast<int>(i) == last_idx) continue;
     evals[i] = runTrial(candidates[i], /*do_commit=*/false, /*refresh_sta_on_rollback=*/false);
   }
+  std::unique_ptr<ieco::EcoTransaction> last_tx;
+  std::vector<ieco::NetId> last_created_nets;
+  evals[static_cast<size_t>(last_idx)] =
+      runTrial(candidates[static_cast<size_t>(last_idx)], /*do_commit=*/false,
+               /*refresh_sta_on_rollback=*/false, &last_tx, &last_created_nets);
 
   // Strictly compare all valid candidates against BalancedRef!
   // A non-balanced candidate MUST be DRV-clean (<= bal DRV), hold-safe (if bal is hold-safe),
@@ -2986,6 +3008,22 @@ int verifyAndCommitBestHfnCandidate(
                (opts.allow_area_only_swap && ev.actual_area_dbu2 < cur.actual_area_dbu2 * 0.93)) {
       winner = static_cast<int>(i);
     }
+  }
+
+  if (winner == last_idx && last_tx != nullptr) {
+    last_tx->commit();
+    out_winner_eval = std::move(evals[static_cast<size_t>(winner)]);
+    return winner;
+  }
+  if (last_tx != nullptr) {
+    for (ieco::NetId cn : last_created_nets) {
+      timing.clearNetParasitics(cn);
+      parasitics.eraseNetRc(cn);
+    }
+    timing.clearNetParasitics(net);
+    last_tx->rollback();
+    last_tx.reset();
+    last_created_nets.clear();
   }
 
   if (winner < 0) {

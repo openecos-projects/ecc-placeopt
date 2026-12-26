@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Standalone flow-wide 3D congestion-aware CapTable parasitic model:
-//   - Generic `.captbl` parser (PROCESS_VARIATION + BASIC_CAP_TABLE)
+//   - Generic `.captbl` (PROCESS_VARIATION + BASIC_CAP_TABLE) and native
+//     `OPEN_CAPTAB 1.0` `.captab` (LAYER_RC + PREROUTE_CAP_TABLE) parser
 //     with zero PDK- or metal-stack-specific hardcodes
-//   - Open-plate vs dual-plate vertical shielding floors derived directly from the table
+//   - Open-plate vs dual-plate vertical shielding floors (and exact 4-plate
+//     bilinear electrostatic interpolation for OPEN_CAPTAB 1.0)
 //   - 3D GCell utilization field `Grid3DUtil` updatable from ExactEgr / GR / Steiner at any stage
 //     (Placement, Pre-CTS, CTS, Post-CTS, Post-GR)
 //   - Analytical 3D electrostatics: u_sig = u^0.90, u_clk = u^2, 5-tier geometric spacing
 //     expectation, inter-layer grating shielding S_k = d_k / (d_k + (1 - d_k) * alpha_k),
-//     and pure cut-via capacitance C_via
+//     and cut-via resistance/capacitance (R_via, C_via)
 #pragma once
 
 #include <array>
@@ -47,6 +49,33 @@ enum class ResistanceWidthConvention : uint8_t {
   kTechnologyEffectiveWidth,
 };
 
+enum class CapTableFormat : uint8_t {
+  kUnknown = 0,
+  kLegacyCapTbl,
+  kOpenCapTab,
+};
+
+enum class PlateConfig : uint8_t {
+  kOpen = 0,   // No metal plate below or above (substrate reference only)
+  kBelow = 1,  // Metal plate below, open above
+  kAbove = 2,  // Open below, metal plate above
+  kBoth = 3,   // Metal plates both below and above
+};
+
+struct OpenCapRow {
+  double width_um = 0.0;
+  double space_um = 0.0;  // +inf for isolated ("inf") entries
+  double c_ground_ff_per_um = 0.0;
+  double c_below_ff_per_um = 0.0;
+  double c_above_ff_per_um = 0.0;
+  double c_lateral_ff_per_um = 0.0;  // Per-side lateral coupling capacitance
+
+  double cVertFfPerUm() const {
+    return c_ground_ff_per_um + c_below_ff_per_um + c_above_ff_per_um;
+  }
+  double cTotalFfPerUm() const { return cVertFfPerUm() + 2.0 * c_lateral_ff_per_um; }
+};
+
 struct CapTableLayerData {
   std::string name;
   int32_t metal_number = -1;  // Parsed trailing integer (e.g. M1/MET1 -> 1), -1 if non-numeric
@@ -67,10 +96,13 @@ struct CapTableLayerData {
   };
   double min_w_carea_ff_per_um = 0.0;
   std::vector<SpacingRow> min_w_rows;
-  // 5 nominal spacing tiers [minSp, 2x, 3x, 4x, iso] from BASIC_CAP_TABLE at minimum width
+  // 5 nominal spacing tiers [minSp, 2x, 3x, 4x, iso] from BASIC_CAP_TABLE or OPEN_CAPTAB at min width
   std::array<double, 5> tier_space_um{};
   std::array<double, 5> tier_cfrg_ff_per_um{};
   std::array<double, 5> tier_cc_ff_per_um{};
+  // Exact 4-plate capacitance rows populated when loaded from OPEN_CAPTAB 1.0 PREROUTE_CAP_TABLE.
+  std::array<std::vector<OpenCapRow>, 4> plate_rows;
+  bool has_plate_tables = false;
   bool has_cap_tiers = false;
   bool is_top_open_plate = false;
 };
@@ -80,6 +112,17 @@ struct CapTableViaData {
   std::string bottom_layer;
   std::string top_layer;
   double resistance_ohm = 0.0;
+  double capacitance_ff = 0.0;  // Characterized per-cut via capacitance (fF/cut), if present
+  double nominal_temperature_c = 25.0;
+  double thermal_c1_per_c = 0.0;
+  double thermal_c2_per_c2 = 0.0;
+
+  double resistanceAtTemperature(double t_c) const {
+    if (resistance_ohm <= 0.0) return 0.0;
+    const double dt = t_c - nominal_temperature_c;
+    const double scale = 1.0 + thermal_c1_per_c * dt + thermal_c2_per_c2 * dt * dt;
+    return resistance_ohm * (scale > 0.0 ? scale : 0.0);
+  }
 };
 
 struct CapTable3DParams {
@@ -172,10 +215,14 @@ class CapTable3DModel {
   double layerResOhmPerM(int32_t layer, double temp_c,
                          ResistanceWidthConvention width_conv =
                              ResistanceWidthConvention::kDrawnWidth) const;
-  /// Summed via resistance (Ohm) across `lower_layer <-> upper_layer` from PROCESS_VARIATION VIAs.
+  /// Summed via resistance (Ohm) across `lower_layer <-> upper_layer` from table VIA definitions.
   double viaResOhm(int32_t lower_layer, int32_t upper_layer) const;
+  /// Temperature-corrected summed via resistance (Ohm) across `lower_layer <-> upper_layer`.
+  double viaResOhm(int32_t lower_layer, int32_t upper_layer, double temp_c) const;
 
   // --- Introspection ---
+  CapTableFormat format() const { return format_; }
+  double nominalTemperatureC() const { return nominal_temperature_c_; }
   size_t numCapTableLayers() const { return raw_layers_.size(); }
   size_t numBoundLayers() const { return bound_layers_.size(); }
   const std::vector<CapTableLayerData>& capTableLayers() const { return raw_layers_; }
@@ -196,12 +243,18 @@ class CapTable3DModel {
     std::array<double, 5> tier_space_um{};
     std::array<double, 5> tier_cfrg_ff_per_um{};
     std::array<double, 5> tier_cc_ff_per_um{};
+    // Width- and pitch-interpolated 5-tier total cap (fF/um) per PlateConfig for OPEN_CAPTAB 1.0.
+    bool has_plate_tiers = false;
+    std::array<bool, 4> has_plate{};
+    std::array<std::array<double, 5>, 4> plate_tier_ctot_ff_per_um{};
     double res_ohm_per_m = 0.0;
     bool is_open_top = false;
     double iso_sig_f_per_m = 0.0;
     double iso_clk_f_per_m = 0.0;
   };
 
+  bool parseOpenCapTab(std::string_view content, std::string* err);
+  bool parseLegacyCapTbl(std::string_view content, std::string* err);
   void deriveTableShieldingFloors();
   void bindDefaultFromRaw();
   void rebuildPrecomputedCapGrids();
@@ -211,11 +264,15 @@ class CapTable3DModel {
                         bool is_clock) const;
 
   bool loaded_ = false;
+  CapTableFormat format_ = CapTableFormat::kUnknown;
+  double nominal_temperature_c_ = 25.0;
   CapTable3DParams params_{};
   std::vector<CapTableLayerData> raw_layers_;
   std::vector<CapTableViaData> raw_vias_;
   std::vector<BoundLayer> bound_layers_;
-  std::vector<double> via_res_step_ohm_;  // via_res_step_ohm_[l] = R(via between l and l+1)
+  std::vector<double> via_res_step_ohm_;   // via_res_step_ohm_[l] = R(via between l and l+1)
+  std::vector<double> via_cap_step_ff_;    // via_cap_step_ff_[l] = C_via(fF/cut between l and l+1)
+  std::vector<int32_t> via_step_raw_idx_;  // raw_vias_ index for step l, or -1 if uncharacterized
 
   // Open-plate vs dual-plate vertical shielding floors derived from BASIC_CAP_TABLE
   double dual_area_floor_ = 0.13;

@@ -67,6 +67,154 @@ bool parseDouble(std::string_view s, double& out) {
   return end != tmp.c_str() && *end == '\0' && std::isfinite(out);
 }
 
+bool parseSpaceOrInf(std::string_view s, double& out) {
+  const std::string u = toUpperAscii(s);
+  if (u == "INF" || u == "+INF" || u == "INFINITY") {
+    out = std::numeric_limits<double>::infinity();
+    return true;
+  }
+  return parseDouble(s, out) && out > 0.0;
+}
+
+bool parsePlateConfig(std::string_view s, PlateConfig& out) {
+  const std::string u = toUpperAscii(s);
+  if (u == "OPEN") {
+    out = PlateConfig::kOpen;
+    return true;
+  }
+  if (u == "BELOW") {
+    out = PlateConfig::kBelow;
+    return true;
+  }
+  if (u == "ABOVE") {
+    out = PlateConfig::kAbove;
+    return true;
+  }
+  if (u == "BOTH") {
+    out = PlateConfig::kBoth;
+    return true;
+  }
+  return false;
+}
+
+// Evaluate total capacitance (fF/um) for an OPEN_CAPTAB plate table at arbitrary (width_um, space_um).
+// `rows` must be sorted by (width_um, space_um), with optional +inf row last per width group.
+double interpOpenPlateTotalCap(const std::vector<OpenCapRow>& rows, double width_um,
+                               double space_um) {
+  if (rows.empty()) return 0.0;
+
+  struct WidthSlice {
+    double width_um = 0.0;
+    size_t begin = 0;
+    size_t end = 0;
+  };
+  std::vector<WidthSlice> slices;
+  for (size_t i = 0; i < rows.size();) {
+    const double w = rows[i].width_um;
+    size_t j = i + 1;
+    while (j < rows.size() && std::abs(rows[j].width_um - w) <= 1e-6 * std::max(1.0, w)) {
+      ++j;
+    }
+    slices.push_back({w, i, j});
+    i = j;
+  }
+
+  auto evalSlice = [&](const WidthSlice& sl, double s_um) -> double {
+    if (sl.begin >= sl.end) return 0.0;
+    // Separate finite spacing rows from optional trailing +inf row.
+    size_t fin_end = sl.end;
+    bool has_inf = false;
+    double c_inf = 0.0;
+    while (fin_end > sl.begin && std::isinf(rows[fin_end - 1].space_um)) {
+      has_inf = true;
+      c_inf = rows[fin_end - 1].cTotalFfPerUm();
+      --fin_end;
+    }
+    if (std::isinf(s_um)) {
+      return has_inf ? c_inf : rows[sl.end - 1].cTotalFfPerUm();
+    }
+    if (fin_end == sl.begin) return c_inf;
+    if (s_um <= rows[sl.begin].space_um) return rows[sl.begin].cTotalFfPerUm();
+    if (s_um >= rows[fin_end - 1].space_um) {
+      const double c_last = rows[fin_end - 1].cTotalFfPerUm();
+      if (!has_inf) return c_last;
+      const double s_last = rows[fin_end - 1].space_um;
+      // Smooth physical 1/s decay from largest finite spacing s_last toward isolated +inf.
+      const double t = std::clamp(1.0 - s_last / std::max(s_um, s_last), 0.0, 1.0);
+      return c_last + t * (c_inf - c_last);
+    }
+    for (size_t k = sl.begin + 1; k < fin_end; ++k) {
+      if (s_um <= rows[k].space_um) {
+        const double ds = rows[k].space_um - rows[k - 1].space_um;
+        const double t = (ds > 1e-12) ? ((s_um - rows[k - 1].space_um) / ds) : 0.0;
+        const double c0 = rows[k - 1].cTotalFfPerUm();
+        const double c1 = rows[k].cTotalFfPerUm();
+        return c0 + t * (c1 - c0);
+      }
+    }
+    return rows[fin_end - 1].cTotalFfPerUm();
+  };
+
+  if (slices.size() == 1 || !(width_um > 0.0)) {
+    return evalSlice(slices.front(), space_um);
+  }
+  if (width_um <= slices.front().width_um) {
+    const double c0 = evalSlice(slices[0], space_um);
+    if (std::abs(width_um - slices[0].width_um) <= 1e-6 * std::max(1.0, slices[0].width_um)) {
+      return c0;
+    }
+    const double c1 = evalSlice(slices[1], space_um);
+    const double dw = slices[1].width_um - slices[0].width_um;
+    const double slope = (dw > 1e-12) ? std::max(0.0, (c1 - c0) / dw) : 0.0;
+    return std::max(0.25 * c0, c0 - slope * (slices[0].width_um - width_um));
+  }
+  for (size_t k = 1; k < slices.size(); ++k) {
+    if (width_um <= slices[k].width_um) {
+      const double dw = slices[k].width_um - slices[k - 1].width_um;
+      const double t = (dw > 1e-12) ? ((width_um - slices[k - 1].width_um) / dw) : 0.0;
+      const double c0 = evalSlice(slices[k - 1], space_um);
+      const double c1 = evalSlice(slices[k], space_um);
+      return c0 + t * (c1 - c0);
+    }
+  }
+  // Linear area-capacitance extrapolation above the widest tabulated width.
+  const auto& s_prev = slices[slices.size() - 2];
+  const auto& s_last = slices.back();
+  const double c_prev = evalSlice(s_prev, space_um);
+  const double c_last = evalSlice(s_last, space_um);
+  const double dw = s_last.width_um - s_prev.width_um;
+  const double slope = (dw > 1e-12) ? std::max(0.0, (c_last - c_prev) / dw) : 0.0;
+  return c_last + slope * (width_um - s_last.width_um);
+}
+
+std::string stripComment(std::string_view line) {
+  const size_t hash = line.find('#');
+  if (hash != std::string_view::npos) line = line.substr(0, hash);
+  return trim(line);
+}
+
+bool detectOpenCapTabFormat(std::string_view content, std::string* version_out) {
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string_view::npos) nl = content.size();
+    const std::string line = stripComment(content.substr(pos, nl - pos));
+    pos = (nl < content.size()) ? (nl + 1) : content.size();
+    if (line.empty()) continue;
+    const auto toks = splitWhitespace(line);
+    if (toks.empty()) continue;
+    const std::string k0 = toUpperAscii(toks[0]);
+    if (k0 == "FORMAT" && toks.size() >= 2 && toUpperAscii(toks[1]) == "OPEN_CAPTAB") {
+      if (version_out && toks.size() >= 3) *version_out = toks[2];
+      return true;
+    }
+    if (k0 == "PROCESS_VARIATION" || k0 == "BASIC_CAP_TABLE" || k0 == "VERSIONNUMBER") {
+      return false;
+    }
+  }
+  return false;
+}
+
 int32_t locateEdgeBin(const std::vector<int32_t>& edges, int32_t coord) {
   const int32_t n = static_cast<int32_t>(edges.size()) - 1;
   if (n <= 0) return 0;
@@ -141,10 +289,14 @@ Grid3DUtil Grid3DUtil::makeUniform(int32_t num_layers, int32_t x0_dbu, int32_t y
 
 void CapTable3DModel::clear() {
   loaded_ = false;
+  format_ = CapTableFormat::kUnknown;
+  nominal_temperature_c_ = 25.0;
   raw_layers_.clear();
   raw_vias_.clear();
   bound_layers_.clear();
   via_res_step_ohm_.clear();
+  via_cap_step_ff_.clear();
+  via_step_raw_idx_.clear();
   dual_area_floor_ = 0.13;
   open_area_floor_ = 0.22;
   dual_frg_floor_ = 0.70;
@@ -167,6 +319,310 @@ bool CapTable3DModel::loadFromFile(const std::filesystem::path& captbl_path, std
 
 bool CapTable3DModel::parseFromString(std::string_view content, std::string* err) {
   clear();
+  std::string open_ver;
+  if (detectOpenCapTabFormat(content, &open_ver)) {
+    if (!open_ver.empty()) {
+      const size_t dot = open_ver.find('.');
+      const std::string major = (dot == std::string::npos) ? open_ver : open_ver.substr(0, dot);
+      if (major != "1") {
+        if (err) *err = "unsupported OPEN_CAPTAB major version: " + open_ver;
+        return false;
+      }
+    }
+    return parseOpenCapTab(content, err);
+  }
+  return parseLegacyCapTbl(content, err);
+}
+
+bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err) {
+  enum class Section : uint8_t { kHeader = 0, kLayerRc, kPreRouteCapTable };
+  Section sec = Section::kHeader;
+  double nom_temp_c = 25.0;
+
+  std::unordered_map<std::string, size_t> name_to_raw_idx;
+  auto getOrAddLayer = [&](const std::string& raw_name) -> size_t {
+    const std::string key = toUpperAscii(raw_name);
+    auto it = name_to_raw_idx.find(key);
+    if (it != name_to_raw_idx.end()) return it->second;
+    const size_t idx = raw_layers_.size();
+    CapTableLayerData ld;
+    ld.name = raw_name;
+    ld.metal_number = parseTrailingMetalNumber(raw_name);
+    ld.sheet_res.nominal_temperature_c = nom_temp_c;
+    raw_layers_.push_back(std::move(ld));
+    name_to_raw_idx.emplace(key, idx);
+    return idx;
+  };
+
+  int32_t cur_cap_layer_idx = -1;
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string_view::npos) nl = content.size();
+    const std::string line = stripComment(content.substr(pos, nl - pos));
+    pos = (nl < content.size()) ? (nl + 1) : content.size();
+    if (line.empty()) continue;
+
+    const auto toks = splitWhitespace(line);
+    if (toks.empty()) continue;
+    const std::string k0 = toUpperAscii(toks[0]);
+
+    if (k0 == "BEGIN" && toks.size() >= 2) {
+      const std::string blk = toUpperAscii(toks[1]);
+      if (blk == "LAYER_RC") {
+        sec = Section::kLayerRc;
+      } else if (blk == "PREROUTE_CAP_TABLE") {
+        sec = Section::kPreRouteCapTable;
+        cur_cap_layer_idx = -1;
+      }
+      continue;
+    }
+    if (k0 == "END") {
+      if (toks.size() >= 2) {
+        const std::string blk = toUpperAscii(toks[1]);
+        if (blk == "LAYER" && sec == Section::kPreRouteCapTable) {
+          cur_cap_layer_idx = -1;
+          continue;
+        }
+        if (blk == "LAYER_RC" || blk == "PREROUTE_CAP_TABLE") {
+          sec = Section::kHeader;
+          cur_cap_layer_idx = -1;
+          continue;
+        }
+      } else if (sec == Section::kPreRouteCapTable && cur_cap_layer_idx >= 0) {
+        cur_cap_layer_idx = -1;
+        continue;
+      }
+      continue;
+    }
+
+    if (sec == Section::kHeader) {
+      double val = 0.0;
+      if ((k0 == "TEMP_C" || k0 == "NOMINAL_TEMPERATURE" || k0 == "TEMPERATURE_C") &&
+          toks.size() >= 2 && parseDouble(toks[1], val)) {
+        nom_temp_c = val;
+        nominal_temperature_c_ = val;
+      }
+      continue;
+    }
+
+    if (sec == Section::kLayerRc) {
+      if (k0 == "METAL" && toks.size() >= 7) {
+        // METAL name min_w min_s gap_below gap_above r_sheet [crt1 [crt2]]
+        const size_t idx = getOrAddLayer(toks[1]);
+        auto& ld = raw_layers_[idx];
+        ld.sheet_res.nominal_temperature_c = nom_temp_c;
+        double v = 0.0;
+        if (parseDouble(toks[2], v) && v > 0.0) ld.min_width_um = v;
+        if (parseDouble(toks[3], v) && v > 0.0) ld.min_space_um = v;
+        if (toUpperAscii(toks[4]) != "OPEN" && parseDouble(toks[4], v) && v > 0.0) {
+          ld.h_gap_below_um = v;
+        }
+        if (toUpperAscii(toks[5]) == "OPEN") {
+          ld.h_gap_above_um = 0.0;
+          ld.is_top_open_plate = true;
+        } else if (parseDouble(toks[5], v) && v > 0.0) {
+          ld.h_gap_above_um = v;
+        }
+        if (parseDouble(toks[6], v) && v >= 0.0) {
+          ld.sheet_res_ohm_per_sq = v;
+          ld.sheet_res.resistance_ohm_per_sq = v;
+        }
+        if (toks.size() >= 8 && parseDouble(toks[7], v)) {
+          ld.sheet_res.thermal_c1_per_c = v;
+        }
+        if (toks.size() >= 9 && parseDouble(toks[8], v)) {
+          ld.sheet_res.thermal_c2_per_c2 = v;
+        }
+      } else if (k0 == "VIA" && toks.size() >= 5) {
+        // VIA name from to r_via [c_via [crt1 [crt2]]]
+        CapTableViaData via;
+        via.name = toks[1];
+        via.bottom_layer = toks[2];
+        via.top_layer = toks[3];
+        via.nominal_temperature_c = nom_temp_c;
+        double v = 0.0;
+        if (parseDouble(toks[4], v) && v >= 0.0) via.resistance_ohm = v;
+        if (toks.size() >= 6 && parseDouble(toks[5], v) && v >= 0.0) via.capacitance_ff = v;
+        if (toks.size() >= 7 && parseDouble(toks[6], v)) via.thermal_c1_per_c = v;
+        if (toks.size() >= 8 && parseDouble(toks[7], v)) via.thermal_c2_per_c2 = v;
+        raw_vias_.push_back(std::move(via));
+      }
+      continue;
+    }
+
+    if (sec == Section::kPreRouteCapTable) {
+      if (k0 == "LAYER" && toks.size() >= 2) {
+        cur_cap_layer_idx = static_cast<int32_t>(getOrAddLayer(toks[1]));
+        continue;
+      }
+      if (cur_cap_layer_idx < 0) continue;
+      PlateConfig pc = PlateConfig::kOpen;
+      if (toks.size() >= 7 && parsePlateConfig(toks[0], pc)) {
+        OpenCapRow r;
+        if (parseDouble(toks[1], r.width_um) && r.width_um > 0.0 &&
+            parseSpaceOrInf(toks[2], r.space_um) &&
+            parseDouble(toks[3], r.c_ground_ff_per_um) && r.c_ground_ff_per_um >= 0.0 &&
+            parseDouble(toks[4], r.c_below_ff_per_um) && r.c_below_ff_per_um >= 0.0 &&
+            parseDouble(toks[5], r.c_above_ff_per_um) && r.c_above_ff_per_um >= 0.0 &&
+            parseDouble(toks[6], r.c_lateral_ff_per_um) && r.c_lateral_ff_per_um >= 0.0) {
+          raw_layers_[static_cast<size_t>(cur_cap_layer_idx)]
+              .plate_rows[static_cast<size_t>(pc)]
+              .push_back(r);
+        }
+      }
+    }
+  }
+
+  // Canonicalize each layer's 4-plate tables and derive standard 5-tier & Carea/Cfrg/Cc summaries.
+  size_t layers_with_caps = 0;
+  for (auto& ld : raw_layers_) {
+    ld.sheet_res.nominal_temperature_c = nom_temp_c;
+    bool any_plate = false;
+    for (auto& prow : ld.plate_rows) {
+      if (prow.empty()) continue;
+      any_plate = true;
+      std::sort(prow.begin(), prow.end(), [](const OpenCapRow& a, const OpenCapRow& b) {
+        if (a.width_um != b.width_um) return a.width_um < b.width_um;
+        return a.space_um < b.space_um;
+      });
+    }
+    if (!any_plate) continue;
+    ld.has_plate_tables = true;
+
+    const bool has_both = !ld.plate_rows[static_cast<size_t>(PlateConfig::kBoth)].empty();
+    const bool has_below = !ld.plate_rows[static_cast<size_t>(PlateConfig::kBelow)].empty();
+    const bool has_above = !ld.plate_rows[static_cast<size_t>(PlateConfig::kAbove)].empty();
+    if (!has_both && !has_above) {
+      ld.is_top_open_plate = true;
+    }
+
+    const PlateConfig ref_pc = has_both
+                                   ? PlateConfig::kBoth
+                                   : (has_below ? PlateConfig::kBelow
+                                                : (has_above ? PlateConfig::kAbove
+                                                             : PlateConfig::kOpen));
+    const auto& ref_rows = ld.plate_rows[static_cast<size_t>(ref_pc)];
+    const double min_w = ref_rows.front().width_um;
+    if (ld.min_width_um <= 0.0) ld.min_width_um = min_w;
+
+    std::vector<OpenCapRow> mw_rows;
+    for (const auto& r : ref_rows) {
+      if (std::abs(r.width_um - min_w) <= 1e-6 * std::max(1.0, min_w)) {
+        mw_rows.push_back(r);
+      }
+    }
+    if (mw_rows.empty()) continue;
+
+    // Derive parallel-plate area capacitance density d(c_vert)/d(width) from multi-width rows
+    // at the tightest spacing (constant fringe across width -> linear slope is exact Carea/um).
+    const double s0 = mw_rows.front().space_um;
+    const double cvert0 = mw_rows.front().cVertFfPerUm();
+    double carea_min_w = 0.5 * cvert0;
+    for (const auto& r : ref_rows) {
+      if (r.width_um > min_w * (1.0 + 1e-4) &&
+          ((std::isinf(s0) && std::isinf(r.space_um)) ||
+           (!std::isinf(s0) && !std::isinf(r.space_um) &&
+            std::abs(r.space_um - s0) <= 1e-5 * std::max(1.0, s0)))) {
+        const double slope = (r.cVertFfPerUm() - cvert0) / (r.width_um - min_w);
+        if (std::isfinite(slope) && slope >= 0.0) {
+          carea_min_w = std::clamp(slope * min_w, 0.0, cvert0);
+          break;
+        }
+      }
+    }
+    ld.min_w_carea_ff_per_um = carea_min_w;
+
+    // Determine largest finite spacing so an isolated ("inf") row gets a finite sentinel in min_w_rows.
+    double max_fin_space = 0.0;
+    double first_fin_space = 0.0;
+    for (const auto& r : mw_rows) {
+      if (!std::isinf(r.space_um)) {
+        if (first_fin_space <= 0.0) first_fin_space = r.space_um;
+        max_fin_space = std::max(max_fin_space, r.space_um);
+      }
+    }
+    if (ld.min_space_um <= 0.0) {
+      ld.min_space_um = (first_fin_space > 0.0) ? first_fin_space : ld.min_width_um;
+    }
+    const double iso_sentinel =
+        std::max(10.0 * ld.min_space_um, 2.0 * std::max(max_fin_space, ld.min_space_um));
+
+    ld.min_w_rows.clear();
+    ld.min_w_rows.reserve(mw_rows.size());
+    for (const auto& r : mw_rows) {
+      const double sp = std::isinf(r.space_um) ? iso_sentinel : r.space_um;
+      const double cfrg = std::max(0.0, 0.5 * (r.cVertFfPerUm() - carea_min_w));
+      ld.min_w_rows.push_back({sp, cfrg, r.c_lateral_ff_per_um});
+    }
+
+    auto interpMinWRow = [&](double sp, double& out_cfrg, double& out_cc) {
+      if (ld.min_w_rows.empty()) {
+        out_cfrg = 0.0;
+        out_cc = 0.0;
+        return;
+      }
+      if (sp <= ld.min_w_rows.front().space_um) {
+        out_cfrg = ld.min_w_rows.front().cfrg_ff_per_um;
+        out_cc = ld.min_w_rows.front().cc_ff_per_um;
+        return;
+      }
+      if (sp >= ld.min_w_rows.back().space_um) {
+        out_cfrg = ld.min_w_rows.back().cfrg_ff_per_um;
+        out_cc = ld.min_w_rows.back().cc_ff_per_um;
+        return;
+      }
+      for (size_t k = 1; k < ld.min_w_rows.size(); ++k) {
+        if (sp <= ld.min_w_rows[k].space_um) {
+          const double ds = ld.min_w_rows[k].space_um - ld.min_w_rows[k - 1].space_um;
+          const double t = (ds > 1e-12) ? ((sp - ld.min_w_rows[k - 1].space_um) / ds) : 0.0;
+          out_cfrg = ld.min_w_rows[k - 1].cfrg_ff_per_um +
+                     t * (ld.min_w_rows[k].cfrg_ff_per_um - ld.min_w_rows[k - 1].cfrg_ff_per_um);
+          out_cc = ld.min_w_rows[k - 1].cc_ff_per_um +
+                   t * (ld.min_w_rows[k].cc_ff_per_um - ld.min_w_rows[k - 1].cc_ff_per_um);
+          return;
+        }
+      }
+      out_cfrg = ld.min_w_rows.back().cfrg_ff_per_um;
+      out_cc = ld.min_w_rows.back().cc_ff_per_um;
+    };
+
+    const double base_sp = ld.min_space_um;
+    const std::array<double, 5> target_sp = {base_sp, 2.0 * base_sp, 3.0 * base_sp, 4.0 * base_sp,
+                                             ld.min_w_rows.back().space_um};
+    for (size_t t = 0; t < 5; ++t) {
+      ld.tier_space_um[t] = target_sp[t];
+      interpMinWRow(target_sp[t], ld.tier_cfrg_ff_per_um[t], ld.tier_cc_ff_per_um[t]);
+    }
+    ld.has_cap_tiers = true;
+    ++layers_with_caps;
+  }
+
+  if (layers_with_caps == 0) {
+    if (err) *err = "OPEN_CAPTAB contains no valid PREROUTE_CAP_TABLE layer entries";
+    clear();
+    return false;
+  }
+
+  // Fill any omitted inter-layer gap symmetrically from the neighboring metal entry.
+  for (size_t i = 0; i + 1 < raw_layers_.size(); ++i) {
+    auto& lo = raw_layers_[i];
+    auto& hi = raw_layers_[i + 1];
+    if (lo.h_gap_above_um <= 0.0 && hi.h_gap_below_um > 0.0 && !lo.is_top_open_plate) {
+      lo.h_gap_above_um = hi.h_gap_below_um;
+    } else if (hi.h_gap_below_um <= 0.0 && lo.h_gap_above_um > 0.0) {
+      hi.h_gap_below_um = lo.h_gap_above_um;
+    }
+  }
+
+  deriveTableShieldingFloors();
+  format_ = CapTableFormat::kOpenCapTab;
+  loaded_ = true;
+  bindDefaultFromRaw();
+  return true;
+}
+
+bool CapTable3DModel::parseLegacyCapTbl(std::string_view content, std::string* err) {
 
   enum class Section : uint8_t { kNone = 0, kProcVar, kBasicCap };
   enum class PvBlock : uint8_t { kNone = 0, kLayer, kVia };
@@ -417,6 +873,8 @@ bool CapTable3DModel::parseFromString(std::string_view content, std::string* err
   }
 
   deriveTableShieldingFloors();
+  nominal_temperature_c_ = pv_global_nom_temp_c;
+  format_ = CapTableFormat::kLegacyCapTbl;
   loaded_ = true;
   bindDefaultFromRaw();
   return true;
@@ -520,6 +978,8 @@ void CapTable3DModel::setParams(const CapTable3DParams& params) {
 void CapTable3DModel::bindLayerGeometry(std::span<const LayerGeometry> design_layers) {
   bound_layers_.clear();
   via_res_step_ohm_.clear();
+  via_cap_step_ff_.clear();
+  via_step_raw_idx_.clear();
   if (!loaded_ || raw_layers_.empty()) return;
 
   // Build ordered list of CapTable layers that have valid BASIC_CAP_TABLE tiers.
@@ -619,6 +1079,28 @@ void CapTable3DModel::bindLayerGeometry(std::span<const LayerGeometry> design_la
       bl.tier_cc_ff_per_um = rl.tier_cc_ff_per_um;
     }
 
+    if (rl.has_plate_tables) {
+      const double min_sp = (rl.min_space_um > 0.0) ? rl.min_space_um : rl.tier_space_um[0];
+      std::array<double, 5> query_sp{};
+      for (size_t j = 0; j < 4; ++j) {
+        query_sp[j] =
+            std::max(min_sp, static_cast<double>(j + 1) * bl.pitch_um - bl.nom_width_um);
+      }
+      query_sp[4] = std::numeric_limits<double>::infinity();
+      bl.has_plate_tiers = true;
+      for (size_t p = 0; p < 4; ++p) {
+        if (rl.plate_rows[p].empty()) {
+          bl.has_plate[p] = false;
+          continue;
+        }
+        bl.has_plate[p] = true;
+        for (size_t t = 0; t < 5; ++t) {
+          bl.plate_tier_ctot_ff_per_um[p][t] =
+              interpOpenPlateTotalCap(rl.plate_rows[p], bl.nom_width_um, query_sp[t]);
+        }
+      }
+    }
+
     if (rl.sheet_res_ohm_per_sq > 0.0 && bl.nom_width_um > 0.0) {
       // Ohm/sq / width_um * 1e6 um/m = Ohm/m
       bl.res_ohm_per_m = (rl.sheet_res_ohm_per_sq / bl.nom_width_um) * 1e6;
@@ -626,8 +1108,10 @@ void CapTable3DModel::bindLayerGeometry(std::span<const LayerGeometry> design_la
     bl.is_open_top = rl.is_top_open_plate || (l + 1 == design_layers.size());
   }
 
-  // Map inter-layer via resistances from PROCESS_VARIATION VIA blocks.
+  // Map inter-layer via resistances and cut capacitances from parsed VIA blocks.
   via_res_step_ohm_.assign(bound_layers_.size(), 0.0);
+  via_cap_step_ff_.assign(bound_layers_.size(), 0.0);
+  via_step_raw_idx_.assign(bound_layers_.size(), -1);
   auto matchLayerNameToRaw = [&](const std::string& name) -> int32_t {
     const std::string u = toUpperAscii(name);
     for (size_t i = 0; i < raw_layers_.size(); ++i) {
@@ -644,12 +1128,15 @@ void CapTable3DModel::bindLayerGeometry(std::span<const LayerGeometry> design_la
   for (size_t l = 0; l + 1 < bound_layers_.size(); ++l) {
     const int32_t r_lo = bound_layers_[l].raw_idx;
     const int32_t r_hi = bound_layers_[l + 1].raw_idx;
-    for (const auto& v : raw_vias_) {
-      if (v.resistance_ohm <= 0.0) continue;
+    for (size_t vi = 0; vi < raw_vias_.size(); ++vi) {
+      const auto& v = raw_vias_[vi];
+      if (v.resistance_ohm <= 0.0 && v.capacitance_ff <= 0.0) continue;
       const int32_t vb = matchLayerNameToRaw(v.bottom_layer);
       const int32_t vt = matchLayerNameToRaw(v.top_layer);
       if ((vb == r_lo && vt == r_hi) || (vb == r_hi && vt == r_lo)) {
         via_res_step_ohm_[l] = v.resistance_ohm;
+        via_cap_step_ff_[l] = v.capacitance_ff;
+        via_step_raw_idx_[l] = static_cast<int32_t>(vi);
         break;
       }
     }
@@ -702,6 +1189,40 @@ double CapTable3DModel::evalLayerCapFf(int32_t layer, double u_self, double s_be
   const double om = 1.0 - u_eff;
   const double om2 = om * om;
   const std::array<double, 5> p = {u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
+
+  // Exact 4-plate bilinear electrostatic evaluation when loaded from OPEN_CAPTAB 1.0.
+  if (bl.has_plate_tiers) {
+    std::array<double, 4> c_plate{};
+    for (size_t q = 0; q < 4; ++q) {
+      if (!bl.has_plate[q]) continue;
+      double acc = 0.0;
+      for (size_t t = 0; t < 5; ++t) acc += p[t] * bl.plate_tier_ctot_ff_per_um[q][t];
+      c_plate[q] = acc;
+    }
+    constexpr size_t kOpen = static_cast<size_t>(PlateConfig::kOpen);
+    constexpr size_t kBelow = static_cast<size_t>(PlateConfig::kBelow);
+    constexpr size_t kAbove = static_cast<size_t>(PlateConfig::kAbove);
+    constexpr size_t kBoth = static_cast<size_t>(PlateConfig::kBoth);
+
+    const double c_open = bl.has_plate[kOpen]
+                              ? c_plate[kOpen]
+                              : (bl.has_plate[kBelow] ? c_plate[kBelow]
+                                                      : (bl.has_plate[kAbove] ? c_plate[kAbove]
+                                                                              : c_plate[kBoth]));
+    const double c_below =
+        bl.has_plate[kBelow] ? c_plate[kBelow] : (bl.has_plate[kBoth] ? c_plate[kBoth] : c_open);
+    const double c_above =
+        bl.has_plate[kAbove] ? c_plate[kAbove] : (bl.has_plate[kBoth] ? c_plate[kBoth] : c_open);
+    const double c_both =
+        bl.has_plate[kBoth] ? c_plate[kBoth]
+                            : (bl.has_plate[kBelow] ? c_below : (bl.has_plate[kAbove] ? c_above : c_open));
+
+    const double sb = std::clamp(s_below, 0.0, 1.0);
+    const bool can_shield_above = bl.has_plate[kAbove] || bl.has_plate[kBoth];
+    const double sa = can_shield_above ? std::clamp(s_above, 0.0, 1.0) : 0.0;
+    return (1.0 - sb) * (1.0 - sa) * c_open + sb * (1.0 - sa) * c_below +
+           (1.0 - sb) * sa * c_above + sb * sa * c_both;
+  }
 
   double c_frg = 0.0;
   double c_cc = 0.0;
@@ -899,7 +1420,19 @@ double CapTable3DModel::viaCapF(int32_t lower_layer, int32_t upper_layer, int32_
   if (!loaded_ || cuts <= 0) return 0.0;
   const int32_t span = std::abs(upper_layer - lower_layer);
   if (span == 0) return 0.0;
-  return static_cast<double>(span) * static_cast<double>(cuts) * params_.via_cut_cap_ff * 1e-15;
+  if (via_cap_step_ff_.empty()) {
+    return static_cast<double>(span) * static_cast<double>(cuts) * params_.via_cut_cap_ff * 1e-15;
+  }
+  const int32_t lo = std::clamp(std::min(lower_layer, upper_layer), 0,
+                                static_cast<int32_t>(via_cap_step_ff_.size()) - 1);
+  const int32_t hi = std::clamp(std::max(lower_layer, upper_layer), 0,
+                                static_cast<int32_t>(via_cap_step_ff_.size()) - 1);
+  double total_ff = 0.0;
+  for (int32_t l = lo; l < hi; ++l) {
+    const double step_ff = via_cap_step_ff_[static_cast<size_t>(l)];
+    total_ff += (step_ff > 0.0) ? step_ff : params_.via_cut_cap_ff;
+  }
+  return total_ff * static_cast<double>(cuts) * 1e-15;
 }
 
 double CapTable3DModel::layerResOhmPerM(int32_t layer) const {
@@ -936,6 +1469,26 @@ double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer) cons
   double r = 0.0;
   for (int32_t l = lo; l < hi; ++l) {
     r += via_res_step_ohm_[static_cast<size_t>(l)];
+  }
+  return r;
+}
+
+double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer, double temp_c) const {
+  if (!loaded_ || via_res_step_ohm_.empty()) return 0.0;
+  const int32_t lo = std::clamp(std::min(lower_layer, upper_layer), 0,
+                                static_cast<int32_t>(via_res_step_ohm_.size()) - 1);
+  const int32_t hi = std::clamp(std::max(lower_layer, upper_layer), 0,
+                                static_cast<int32_t>(via_res_step_ohm_.size()) - 1);
+  double r = 0.0;
+  for (int32_t l = lo; l < hi; ++l) {
+    const int32_t vi = (static_cast<size_t>(l) < via_step_raw_idx_.size())
+                           ? via_step_raw_idx_[static_cast<size_t>(l)]
+                           : -1;
+    if (vi >= 0 && static_cast<size_t>(vi) < raw_vias_.size()) {
+      r += raw_vias_[static_cast<size_t>(vi)].resistanceAtTemperature(temp_c);
+    } else {
+      r += via_res_step_ohm_[static_cast<size_t>(l)];
+    }
   }
   return r;
 }

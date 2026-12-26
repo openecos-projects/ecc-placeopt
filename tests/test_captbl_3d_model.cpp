@@ -407,6 +407,263 @@ END_BASIC_CAP_TABLE
   std::cout << "[PASS] CapTable3DModel drawn-width temperature-dependent resistance & PG vertical shielding\n";
 }
 
+// Self-contained synthetic 4-layer OPEN_CAPTAB 1.0 fixture covering:
+//   - METAL LAYER_RC (min_w, min_s, gap_below, gap_above including `open` top, r_sheet, crt1, crt2)
+//   - VIA LAYER_RC (r_via, c_via, crt1, crt2)
+//   - PREROUTE_CAP_TABLE (open/below/above/both plates, multi-width rows, finite + `inf` spacings)
+constexpr const char* kSyntheticOpenCapTab = R"(
+# OpenCapTab 1.0 | Units: um, fF/um, fF/cut, ohm/sq, ohm, C
+FORMAT   OPEN_CAPTAB 1.0
+PROCESS  SYNTHETIC_4M_WORST
+TEMP_C   25.0
+
+BEGIN LAYER_RC
+  # METAL name   min_w  min_s  gap_below  gap_above   r_sheet         crt1         crt2
+  METAL M1      0.090  0.090    0.16000    0.07000   0.08500   3.2000e-03   6.0000e-06
+  METAL M2      0.100  0.100    0.07000    0.07000   0.06500   3.1000e-03   2.5000e-06
+  METAL M3      0.100  0.100    0.07000    0.45000   0.06500   3.1000e-03   2.5000e-06
+  METAL TOP     0.400  0.400    0.45000       open   0.01800   3.7000e-03   4.0000e-06
+
+  # VIA name    from   to        r_via    c_via         crt1         crt2
+  VIA   V1      M1     M2      2.00000  0.01800   1.0000e-03   0.0000e+00
+  VIA   V2      M2     M3      2.00000  0.01800   1.0000e-03   0.0000e+00
+  VIA   VT      M3     TOP     0.30000  0.15000   0.0000e+00   0.0000e+00
+END LAYER_RC
+
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open      0.090    0.090   0.018000   0.000000   0.000000   0.120000
+    open      0.090    0.180   0.023000   0.000000   0.000000   0.064000
+    open      0.090    0.450   0.035000   0.000000   0.000000   0.028000
+    open      0.090      inf   0.068000   0.000000   0.000000   0.000000
+    open      0.180    0.090   0.023000   0.000000   0.000000   0.126000
+    open      0.180      inf   0.076000   0.000000   0.000000   0.000000
+    below     0.090    0.090   0.000030   0.038000   0.000000   0.114000
+    below     0.090    0.180   0.000040   0.051000   0.000000   0.055000
+    below     0.090    0.450   0.000060   0.076000   0.000000   0.019000
+    below     0.090      inf   0.000090   0.106000   0.000000   0.000000
+    below     0.180    0.090   0.000040   0.054000   0.000000   0.118000
+    below     0.180      inf   0.000100   0.128000   0.000000   0.000000
+    above     0.090    0.090   0.011000   0.000000   0.078000   0.104000
+    above     0.090    0.180   0.015000   0.000000   0.099000   0.046000
+    above     0.090    0.450   0.023000   0.000000   0.126000   0.012000
+    above     0.090      inf   0.029000   0.000000   0.141000   0.000000
+    both      0.090    0.090   0.000000   0.030000   0.076000   0.099000
+    both      0.090    0.180   0.000000   0.042000   0.097000   0.039000
+    both      0.090    0.450   0.000000   0.061000   0.122000   0.006000
+    both      0.090      inf   0.000000   0.067000   0.127000   0.000000
+    both      0.180    0.090   0.000000   0.045000   0.116000   0.100000
+    both      0.180      inf   0.000000   0.090000   0.175000   0.000000
+  END LAYER
+
+  LAYER M2
+    open      0.100    0.100   0.015000   0.000000   0.000000   0.116000
+    open      0.100    0.200   0.019000   0.000000   0.000000   0.061000
+    open      0.100    0.300   0.022000   0.000000   0.000000   0.043000
+    open      0.100    0.500   0.028000   0.000000   0.000000   0.028000
+    open      0.100    0.800   0.035000   0.000000   0.000000   0.018000
+    open      0.100      inf   0.060000   0.000000   0.000000   0.000000
+    open      0.200    0.100   0.018000   0.000000   0.000000   0.122000
+    open      0.200    0.300   0.026000   0.000000   0.000000   0.047000
+    open      0.200      inf   0.068000   0.000000   0.000000   0.000000
+    below     0.100    0.100   0.000030   0.089000   0.000000   0.099000
+    below     0.100    0.200   0.000040   0.111000   0.000000   0.044000
+    below     0.100    0.300   0.000050   0.124000   0.000000   0.027000
+    below     0.100    0.500   0.000060   0.139000   0.000000   0.014000
+    below     0.100    0.800   0.000070   0.150000   0.000000   0.007000
+    below     0.100      inf   0.000080   0.162000   0.000000   0.000000
+    below     0.200    0.100   0.000040   0.135000   0.000000   0.102000
+    below     0.200    0.300   0.000060   0.172000   0.000000   0.029000
+    below     0.200      inf   0.000100   0.215000   0.000000   0.000000
+    above     0.100    0.100   0.008000   0.000000   0.086000   0.098000
+    above     0.100    0.200   0.011000   0.000000   0.108000   0.043000
+    above     0.100    0.300   0.013000   0.000000   0.121000   0.025000
+    above     0.100    0.500   0.017000   0.000000   0.135000   0.011000
+    above     0.100    0.800   0.019000   0.000000   0.144000   0.004000
+    above     0.100      inf   0.021000   0.000000   0.151000   0.000000
+    above     0.200    0.100   0.011000   0.000000   0.130000   0.101000
+    above     0.200    0.300   0.017000   0.000000   0.168000   0.027000
+    above     0.200      inf   0.026000   0.000000   0.205000   0.000000
+    both      0.100    0.100   0.000000   0.082000   0.083000   0.083000
+    both      0.100    0.200   0.000000   0.102000   0.105000   0.027000
+    both      0.100    0.300   0.000000   0.113000   0.117000   0.011000
+    both      0.100    0.500   0.000000   0.121000   0.126000   0.002000
+    both      0.100    0.800   0.000000   0.123000   0.128000   0.000200
+    both      0.100      inf   0.000000   0.123000   0.128000   0.000000
+    both      0.200    0.100   0.000000   0.127000   0.128000   0.083000
+    both      0.200    0.300   0.000000   0.160000   0.162000   0.011000
+    both      0.200      inf   0.000000   0.172000   0.175000   0.000000
+  END LAYER
+
+  LAYER M3
+    open      0.100    0.100   0.013000   0.000000   0.000000   0.118000
+    open      0.100    0.300   0.019000   0.000000   0.000000   0.045000
+    open      0.100    0.800   0.030000   0.000000   0.000000   0.019000
+    open      0.100      inf   0.055000   0.000000   0.000000   0.000000
+    below     0.100    0.100   0.000030   0.091000   0.000000   0.109000
+    below     0.100    0.300   0.000050   0.126000   0.000000   0.033000
+    below     0.100    0.800   0.000070   0.153000   0.000000   0.010000
+    below     0.100      inf   0.000090   0.170000   0.000000   0.000000
+    above     0.100    0.100   0.010000   0.000000   0.018000   0.115000
+    above     0.100    0.300   0.016000   0.000000   0.028000   0.040000
+    above     0.100    0.800   0.024000   0.000000   0.041000   0.012000
+    above     0.100      inf   0.032000   0.000000   0.050000   0.000000
+    both      0.100    0.100   0.000000   0.084000   0.014000   0.107000
+    both      0.100    0.300   0.000000   0.116000   0.023000   0.029000
+    both      0.100    0.800   0.000000   0.138000   0.034000   0.005000
+    both      0.100      inf   0.000000   0.144000   0.037000   0.000000
+    both      0.200    0.100   0.000000   0.128000   0.019000   0.110000
+    both      0.200      inf   0.000000   0.194000   0.046000   0.000000
+  END LAYER
+
+  LAYER TOP
+    open      0.400    0.400   0.022000   0.000000   0.000000   0.145000
+    open      0.400    0.800   0.030000   0.000000   0.000000   0.070000
+    open      0.400    2.000   0.045000   0.000000   0.000000   0.026000
+    open      0.400      inf   0.072000   0.000000   0.000000   0.000000
+    below     0.400    0.400   0.000100   0.052000   0.000000   0.138000
+    below     0.400    0.800   0.000150   0.072000   0.000000   0.062000
+    below     0.400    2.000   0.000220   0.100000   0.000000   0.020000
+    below     0.400      inf   0.000300   0.128000   0.000000   0.000000
+    below     0.800    0.400   0.000150   0.082000   0.000000   0.142000
+    below     0.800      inf   0.000400   0.190000   0.000000   0.000000
+  END LAYER
+END PREROUTE_CAP_TABLE
+)";
+
+void testOpenCapTab10ParsingAndPhysics() {
+  CapTable3DModel model;
+  std::string err;
+  check(model.parseFromString(kSyntheticOpenCapTab, &err),
+        "OPEN_CAPTAB 1.0 parseFromString must succeed");
+  check(model.isLoaded(), "OPEN_CAPTAB 1.0 model must report loaded");
+  check(model.format() == CapTableFormat::kOpenCapTab,
+        "OPEN_CAPTAB 1.0 format must be auto-detected");
+  check(approx(model.nominalTemperatureC(), 25.0, 1e-9),
+        "OPEN_CAPTAB 1.0 TEMP_C must parse as 25.0 C");
+  check(model.numCapTableLayers() == 4u, "OPEN_CAPTAB 1.0 must parse all 4 METAL layers");
+  check(model.capTableVias().size() == 3u, "OPEN_CAPTAB 1.0 must parse all 3 VIA definitions");
+
+  // Verify LAYER_RC geometry, directional gaps, open-top flag, and thermal coefficients.
+  const auto& m1 = model.capTableLayers()[0];
+  const auto& m2 = model.capTableLayers()[1];
+  const auto& m3 = model.capTableLayers()[2];
+  const auto& top = model.capTableLayers()[3];
+  check(approx(m1.min_width_um, 0.090, 1e-9) && approx(m1.min_space_um, 0.090, 1e-9),
+        "OPEN_CAPTAB M1 min_w/min_s must parse accurately");
+  check(approx(m1.h_gap_below_um, 0.160, 1e-9) && approx(m1.h_gap_above_um, 0.070, 1e-9),
+        "OPEN_CAPTAB M1 directional gaps must parse accurately");
+  check(approx(m3.h_gap_below_um, 0.070, 1e-9) && approx(m3.h_gap_above_um, 0.450, 1e-9),
+        "OPEN_CAPTAB M3 asymmetric gaps must parse accurately");
+  check(top.is_top_open_plate && approx(top.h_gap_above_um, 0.0, 1e-9),
+        "OPEN_CAPTAB `open` gap_above must mark top layer as open-top");
+  check(approx(m2.sheet_res.resistance_ohm_per_sq, 0.065, 1e-9) &&
+            approx(m2.sheet_res.thermal_c1_per_c, 3.1e-3, 1e-12) &&
+            approx(m2.sheet_res.thermal_c2_per_c2, 2.5e-6, 1e-12),
+        "OPEN_CAPTAB metal r_sheet, crt1, crt2 must parse accurately");
+  check(m2.has_plate_tables && m2.plate_rows[static_cast<size_t>(PlateConfig::kOpen)].size() == 9u &&
+            m2.plate_rows[static_cast<size_t>(PlateConfig::kBoth)].size() == 9u,
+        "OPEN_CAPTAB M2 must populate all 4 plate tables");
+  check(top.has_plate_tables && top.plate_rows[static_cast<size_t>(PlateConfig::kAbove)].empty() &&
+            top.plate_rows[static_cast<size_t>(PlateConfig::kBoth)].empty(),
+        "OPEN_CAPTAB TOP open-top layer must have only open/below plates");
+
+  // Bind a 4-layer stack (matching M1..M3 via numeric match and TOP via exact name).
+  std::vector<LayerGeometry> geom = {
+      {"MET1", 0.090, 0.200, true},
+      {"MET2", 0.100, 0.200, false},
+      {"MET3", 0.100, 0.200, true},
+      {"TOP", 0.400, 0.800, false},
+  };
+  model.bindLayerGeometry(geom);
+  check(model.numBoundLayers() == 4u, "OPEN_CAPTAB must bind all 4 design layers");
+
+  // Per-via R_via, C_via, and thermal via resistance scaling.
+  check(approx(model.viaResOhm(0, 2), 4.0, 1e-9), "V1+V2 resistance must sum to 4.0 Ohm");
+  check(approx(model.viaResOhm(0, 3), 4.3, 1e-9), "V1+V2+VT resistance must sum to 4.3 Ohm");
+  check(approx(model.viaCapF(0, 2, 1), 0.036e-15, 1e-19),
+        "OPEN_CAPTAB viaCapF(M1->M3, 1 cut) must sum V1+V2 c_via = 0.036 fF");
+  check(approx(model.viaCapF(2, 3, 2), 0.300e-15, 1e-19),
+        "OPEN_CAPTAB viaCapF(M3->TOP, 2 cuts) must scale VT c_via by cuts");
+  check(approx(model.viaResOhm(0, 2, 125.0), 4.0 * (1.0 + 1e-3 * 100.0), 1e-9),
+        "OPEN_CAPTAB viaResOhm(T=125C) must apply via crt1 thermal scaling");
+
+  // Thermal sheet resistance scaling: T_nom = 25C -> 125C (hot) and -40C (cold).
+  const double r_m2_25 = model.layerResOhmPerM(1, 25.0);
+  const double r_m2_125 = model.layerResOhmPerM(1, 125.0);
+  const double r_m2_m40 = model.layerResOhmPerM(1, -40.0);
+  const double exp_m2_25 = (0.065 / 0.100) * 1e6;
+  const double exp_m2_125 =
+      (0.065 * (1.0 + 3.1e-3 * 100.0 + 2.5e-6 * 10000.0) / 0.100) * 1e6;
+  const double exp_m2_m40 =
+      (0.065 * (1.0 + 3.1e-3 * (-65.0) + 2.5e-6 * 4225.0) / 0.100) * 1e6;
+  check(approx(r_m2_25, exp_m2_25, 1.0), "OPEN_CAPTAB 25C R/m must equal r_sheet / W * 1e6");
+  check(approx(r_m2_125, exp_m2_125, 1.0), "OPEN_CAPTAB 125C R/m must match quadratic TCR");
+  check(approx(r_m2_m40, exp_m2_m40, 1.0), "OPEN_CAPTAB -40C R/m must match quadratic TCR");
+  check(r_m2_m40 < r_m2_25 && r_m2_25 < r_m2_125,
+        "Metal resistance must increase monotonically from -40C -> 25C -> 125C");
+
+  // Monotonic 3D utilization scaling & clock vs signal separation on interior M2 and open-top TOP.
+  const double m2_sparse = model.capPerMicronForUtilFf(1, 0.05, 0.05, 0.05, false);
+  const double m2_mid = model.capPerMicronForUtilFf(1, 0.50, 0.50, 0.50, false);
+  const double m2_dense = model.capPerMicronForUtilFf(1, 0.95, 0.95, 0.95, false);
+  check(m2_sparse < m2_mid && m2_mid < m2_dense,
+        "OPEN_CAPTAB M2 signal cap/um must strictly increase from sparse -> mid -> dense");
+  const double m2_mid_clk = model.capPerMicronForUtilFf(1, 0.50, 0.50, 0.50, true);
+  check(m2_mid_clk < m2_mid - 0.005,
+        "OPEN_CAPTAB clock net (u^2) must have strictly lower cap than signal net (u^0.90)");
+
+  // Exact open-top TOP layer shielding: u_above has no effect, u_below strictly increases cap.
+  const double top_u0_lo = model.capPerMicronForUtilFf(3, 0.20, 0.00, 0.00, false);
+  const double top_u0_hi = model.capPerMicronForUtilFf(3, 0.20, 0.90, 0.00, false);
+  const double top_u1_hi = model.capPerMicronForUtilFf(3, 0.90, 0.90, 0.00, false);
+  check(top_u0_lo < top_u0_hi && top_u0_hi < top_u1_hi,
+        "OPEN_CAPTAB open-top layer cap must increase monotonically with u_below and u_self");
+
+  // Asymmetric vertical shielding on M3 (gap_below=0.070um vs gap_above=0.450um):
+  // equal utilization below must add strictly more shielding capacitance than above.
+  const double m3_below = model.capPerMicronForUtilFf(2, 0.40, 0.85, 0.00, false);
+  const double m3_above = model.capPerMicronForUtilFf(2, 0.40, 0.00, 0.85, false);
+  check(m3_below > m3_above + 0.01,
+        "OPEN_CAPTAB M3 closer lower plate (0.07um) must shield more strongly than upper (0.45um)");
+
+  // Multi-width interpolation: wider drawn M2 (0.20um) must yield strictly higher cap than 0.10um.
+  CapTable3DModel wide_model;
+  check(wide_model.parseFromString(kSyntheticOpenCapTab), "wide OPEN_CAPTAB parse failed");
+  std::vector<LayerGeometry> wide_geom = {
+      {"MET1", 0.090, 0.200, true},
+      {"MET2", 0.200, 0.300, false},
+      {"MET3", 0.100, 0.200, true},
+      {"TOP", 0.400, 0.800, false},
+  };
+  wide_model.bindLayerGeometry(wide_geom);
+  const double m2_narrow_iso = model.capPerMicronForUtilFf(1, 0.0, 0.80, 0.80, false);
+  const double m2_wide_iso = wide_model.capPerMicronForUtilFf(1, 0.0, 0.80, 0.80, false);
+  check(m2_wide_iso > m2_narrow_iso + 0.03,
+        "OPEN_CAPTAB wider drawn width (0.20um vs 0.10um) must increase isolated capacitance");
+
+  // 3D GCell grid heterogeneity & exact segmentCapF integration on OPEN_CAPTAB.
+  auto grid = Grid3DUtil::makeUniform(4, 0, 0, 20000, 10000, 2, 1, 0.05f);
+  for (int32_t l = 0; l < 4; ++l) grid.at(l, 0, 1) = 0.90f;
+  model.updateUtilizationGrid(grid);
+  const double c_l = model.capPerMicronFf(1, 0, 0, false);
+  const double c_r = model.capPerMicronFf(1, 0, 1, false);
+  check(c_r > c_l * 1.25, "OPEN_CAPTAB congested GCell cap must exceed sparse GCell cap");
+  const double seg_f = model.segmentCapF(1, 5000, 5000, 15000, 5000, 1000.0, false);
+  check(approx(seg_f, (5.0 * c_l + 5.0 * c_r) * 1e-15, 1e-18),
+        "OPEN_CAPTAB segmentCapF must integrate exact GCell lengths");
+
+  // Reject unsupported major version cleanly.
+  CapTable3DModel bad_ver;
+  std::string bad_err;
+  check(!bad_ver.parseFromString("FORMAT OPEN_CAPTAB 2.0\nBEGIN LAYER_RC\nEND LAYER_RC\n",
+                                 &bad_err) &&
+            !bad_ver.isLoaded() && !bad_err.empty(),
+        "Unsupported OPEN_CAPTAB major version must fail cleanly with error message");
+
+  std::cout << "[PASS] CapTable3DModel OPEN_CAPTAB 1.0 parsing, 4-plate shielding, thermal TCR & via R/C\n";
+}
+
 }  // namespace
 
 int main() {
@@ -414,6 +671,7 @@ int main() {
     testParseAndShieldDerivation();
     testElectrostaticPhysicsAndGridIntegration();
     testDrawnWidthTemperatureResistance();
+    testOpenCapTab10ParsingAndPhysics();
     std::cout << "ALL test_captbl_3d_model PASSED\n";
     return 0;
   } catch (const std::exception& e) {

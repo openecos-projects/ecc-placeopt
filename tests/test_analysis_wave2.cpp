@@ -952,6 +952,73 @@ int main() {
       check(early_r_res_only > early_r_base + 1e-3,
             "early_captbl_resistance_only must apply drawn-width temperature-corrected metal+via R");
 
+      // OPEN_CAPTAB 1.0 dual-corner loading: late `--captbl` + `--early-res-captbl` (.captab)
+      // with hot/cold temperature scaling (125C setup / -40C hold) must load natively via
+      // ParasiticEstimator and keep early capacitance untouched in resistance-only mode.
+      const fs::path late_open_captab = work_dir / "test_late_open.captab";
+      const fs::path early_open_captab = work_dir / "test_early_open.captab";
+      auto writeOpenCapTabFixture = [](const fs::path& p, double r_sq, double r_via,
+                                       double c_via, double c_lat_min) {
+        std::ofstream ofs(p);
+        ofs << "# OpenCapTab 1.0 | Units: um, fF/um, fF/cut, ohm/sq, ohm, C\n"
+            << "FORMAT OPEN_CAPTAB 1.0\n"
+            << "TEMP_C 25.0\n"
+            << "BEGIN LAYER_RC\n"
+            << "  METAL M1 0.090 0.090 0.160 0.070 " << r_sq << " 3.200e-3 6.000e-6\n"
+            << "  METAL M2 0.100 0.100 0.070 0.070 " << r_sq << " 3.100e-3 2.500e-6\n"
+            << "  METAL M3 0.100 0.100 0.070 open  " << r_sq << " 3.100e-3 2.500e-6\n"
+            << "  VIA V1 M1 M2 " << r_via << " " << c_via << " 0.0 0.0\n"
+            << "  VIA V2 M2 M3 " << r_via << " " << c_via << " 0.0 0.0\n"
+            << "END LAYER_RC\n"
+            << "BEGIN PREROUTE_CAP_TABLE\n";
+        for (const char* lname : {"M1", "M2", "M3"}) {
+          const double w = (std::string(lname) == "M1") ? 0.090 : 0.100;
+          ofs << "  LAYER " << lname << "\n"
+              << "    open  " << w << " " << w << " 0.018 0.000 0.000 " << c_lat_min << "\n"
+              << "    open  " << w << " inf 0.060 0.000 0.000 0.000\n"
+              << "    below " << w << " " << w << " 0.000 0.080 0.000 " << (c_lat_min * 0.85) << "\n"
+              << "    below " << w << " inf 0.000 0.150 0.000 0.000\n";
+          if (std::string(lname) != "M3") {
+            ofs << "    above " << w << " " << w << " 0.008 0.000 0.080 " << (c_lat_min * 0.85) << "\n"
+                << "    above " << w << " inf 0.020 0.000 0.145 0.000\n"
+                << "    both  " << w << " " << w << " 0.000 0.075 0.078 " << (c_lat_min * 0.75) << "\n"
+                << "    both  " << w << " inf 0.000 0.120 0.125 0.000\n";
+          }
+          ofs << "  END LAYER\n";
+        }
+        ofs << "END PREROUTE_CAP_TABLE\n";
+      };
+      writeOpenCapTabFixture(late_open_captab, 0.080, 2.2, 0.020, 0.120);
+      writeOpenCapTabFixture(early_open_captab, 0.145, 3.6, 0.035, 0.250);
+
+      auto open_dual_opts = hold_base_opts;
+      open_dual_opts.captbl_file = late_open_captab;
+      open_dual_opts.early_captbl_file = early_open_captab;
+      open_dual_opts.early_captbl_resistance_only = true;
+      open_dual_opts.late_temperature_c = 125.0;
+      open_dual_opts.early_temperature_c = -40.0;
+      ecc_placeopt::analysis::ParasiticEstimator open_dual_est(
+          dv, tv, &session.routing(), open_dual_opts);
+      check(open_dual_est.hasCapTableModel() &&
+                open_dual_est.capTableModel()->format() ==
+                    ecc_placeopt::parasitics::CapTableFormat::kOpenCapTab,
+            "ParasiticEstimator must auto-detect and load OPEN_CAPTAB 1.0 late captab");
+      check(open_dual_est.estimateNetGlobalRouteRc(n2),
+            "OPEN_CAPTAB 1.0 dual-corner GR extraction failed");
+      const auto snap_open_dual = open_dual_est.snapshotNetRc(n2);
+      check(snap_open_dual.has_early_rc &&
+                snap_open_dual.early_tree.segments.size() == snap_base.early_tree.segments.size(),
+            "OPEN_CAPTAB 1.0 early-res-captbl must preserve early RC tree structure");
+      double open_early_c = 0.0, open_early_r = 0.0;
+      for (const auto& s : snap_open_dual.early_tree.segments) {
+        open_early_c += s.capacitance_f;
+        open_early_r += s.resistance_ohm;
+      }
+      check(std::abs(open_early_c - early_c_base) < 1e-21,
+            "OPEN_CAPTAB 1.0 early-res-captbl must keep early wire capacitance untouched");
+      check(open_early_r > early_r_base + 1e-3,
+            "OPEN_CAPTAB 1.0 early-res-captbl must apply early temperature-corrected metal+via R");
+
       // Placement-stage non-vacuum utilization grid & SPECIALNETS PG stripe occupancy:
       // 1) Placement-stage ParasiticEstimator (routing == nullptr) must NEVER evaluate CapTable3D
       //    at u=0.0 isolated vacuum when cells/nets exist!

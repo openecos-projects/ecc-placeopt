@@ -167,7 +167,7 @@ jobs:
     needs: detect-cuda-changes
     if: needs.detect-cuda-changes.outputs.run_cuda == 'true'
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.8.0-devel-ubuntu22.04
+    container: nvidia/cuda:12.8.0-devel-ubuntu24.04
     timeout-minutes: 120
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -183,7 +183,7 @@ jobs:
           set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential gcc-12 g++-12 ninja-build bison flex libfl-dev pkg-config patchelf \
+            build-essential gcc-13 g++-13 ninja-build bison flex libfl-dev pkg-config patchelf \
             ca-certificates curl git unzip bzip2 tar \
             libcairo2-dev libeigen3-dev libgflags-dev libgoogle-glog-dev \
             libgmp-dev libhwloc-dev libtbb-dev libunwind-dev libcurl4-openssl-dev \
@@ -200,7 +200,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .deps/boost-1.91.0
-          key: boost-1.91.0-headers-ubuntu2204-x86_64
+          key: boost-1.91.0-headers-ubuntu2404-x86_64
 
       - name: Install Boost 1.91.0 headers
         if: steps.boost-cache.outputs.cache-hit != 'true'
@@ -229,14 +229,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .deps/boost-1.91.0
-          key: boost-1.91.0-headers-ubuntu2204-x86_64
+          key: boost-1.91.0-headers-ubuntu2404-x86_64
 
-      - name: Restore CUDD 3.0.0 cache (Ubuntu 22.04)
+      - name: Restore CUDD 3.0.0 cache (Ubuntu 24.04)
         id: cudd-cache
         uses: actions/cache/restore@v4
         with:
           path: .deps/cudd-3.0.0
-          key: cudd-3.0.0-pic-ubuntu2204-gcc12-x86_64
+          key: cudd-3.0.0-pic-ubuntu2404-gcc13-x86_64
 
       - name: Install CUDD 3.0.0 (PIC static library for OpenSTA)
         if: steps.cudd-cache.outputs.cache-hit != 'true'
@@ -252,19 +252,19 @@ jobs:
           echo "62ed40e29c81fc6ca936e7f0f4e7bd3febacc23a2e22456fc5b9b33967bc6abc  cudd-3.0.0.tar.gz" | sha256sum --check --status
           tar -xzf cudd-3.0.0.tar.gz
           cd cudd-3.0.0
-          CC=gcc-12 CFLAGS="-O2 -fPIC" ./configure --prefix="$cudd_prefix"
+          CC=gcc-13 CFLAGS="-O2 -fPIC" ./configure --prefix="$cudd_prefix"
           make -j"$(nproc)"
           make install
           test -f "${cudd_prefix}/lib/libcudd.a"
           test -f "${cudd_prefix}/include/cudd.h"
 
-      - name: Save CUDD 3.0.0 cache (Ubuntu 22.04)
+      - name: Save CUDD 3.0.0 cache (Ubuntu 24.04)
         if: steps.cudd-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: .deps/cudd-3.0.0
-          key: cudd-3.0.0-pic-ubuntu2204-gcc12-x86_64
+          key: cudd-3.0.0-pic-ubuntu2404-gcc13-x86_64
 
       - name: Restore Berkeley ABC source cache
         id: abc-cache
@@ -340,16 +340,16 @@ jobs:
           fi
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore EccToolsPlaceopt cache (Ubuntu 22.04)
+      - name: Restore EccToolsPlaceopt cache (Ubuntu 24.04)
         id: ecctools-cache
         uses: actions/cache/restore@v4
         with:
           path: |
             .deps/ecc-tools-src
             .deps/ecc-tools-build
-          key: ecctools-placeopt-opensta-on-ubuntu2204-gcc12-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+          key: ecctools-placeopt-opensta-on-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
 
-      - name: Build EccToolsPlaceopt (Ubuntu 22.04, GCC 12)
+      - name: Build EccToolsPlaceopt (Ubuntu 24.04, GCC 13)
         if: steps.ecctools-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -368,8 +368,8 @@ jobs:
 
           cmake -G Ninja -S "$src_dir" -B "$bld_dir" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=gcc-12 \
-            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_PREFIX_PATH="$boost_root" \
             -DCUDD_DIR="$cudd_prefix" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
@@ -384,7 +384,7 @@ jobs:
           cmake --build "$bld_dir" --target placedb_dump -j "$(nproc)"
           test -f "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
 
-      - name: Save EccToolsPlaceopt cache (Ubuntu 22.04)
+      - name: Save EccToolsPlaceopt cache (Ubuntu 24.04)
         if: steps.ecctools-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
@@ -392,7 +392,7 @@ jobs:
           path: |
             .deps/ecc-tools-src
             .deps/ecc-tools-build
-          key: ecctools-placeopt-opensta-on-ubuntu2204-gcc12-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+          key: ecctools-placeopt-opensta-on-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
 
       - name: Configure and compile CUDA kernels and binaries (compile-only check)
         run: |
@@ -405,9 +405,9 @@ jobs:
 
           cmake -G Ninja -S . -B build-cuda-check \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=gcc-12 \
-            -DCMAKE_CXX_COMPILER=g++-12 \
-            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12 \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 \
             -DCMAKE_CUDA_ARCHITECTURES=89 \
             -DCMAKE_PREFIX_PATH="$boost_root" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Phase 1 Engine A1 Verification Suite (BonnLogic DP + Native NLDM Tree Mapper +
 // ReplacementPlan Preservation Closure + Raw-Support Truth-Table Proof + OpenSTA ECO):
 //   Test 1: Exhaustive truth-table verification of BonnLogic Eq. (6)/(7) DP for m=2..10

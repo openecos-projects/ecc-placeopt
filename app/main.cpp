@@ -79,7 +79,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--hold-margin <ns>] [--slew-margin <frac|pct>] [--cap-margin <frac|pct>]\n"
         "  [--max-fanout <N>] [--max-utilization <ratio>] (default: 0.96)\n"
         "\n"
-        "Placement, Resynthesis & S5B1 Optimization:\n"
+        "Placement, Resynthesis & Cone Optimization:\n"
         "  [--s4-dmetric-mainline <0|1>] [--enable-fast-egr <0|1>] [--disable-gp-routability <0|1>]\n"
         "  [--l-shape-pr600-align <0|1>] [--enable-coarse-fine-split <0|1>] [--deferred-midplace-opt <0|1>]\n"
         "  [--enable-preplace-drv <0|1>] [--enable-preplace-lowstack-resyn <0|1>]\n"
@@ -92,7 +92,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--enable-midplace-resyn-v2-wire-load <0|1>] [--enable-midplace-resyn-v2-b2b <0|1>]\n"
         "  [--phase2-engine <skip|abc|physyn>] [--phase2-max-cones <N>] [--phase2-shadow <0|1>]\n"
         "  [--phymap-shadow <positive-cone-count>]\n"
-        "  [--s5b1-buffering <0|1>] [--s5b1-cone-opt <0|1>] [--s5b1-cone-opt-windows <N>] [--s5b1-cone-opt-area-budget <frac>]\n"
+        "  [--inflation-buffering <0|1>] [--cone-opt <0|1>] [--cone-opt-windows <N>] [--cone-opt-area-budget <frac>]\n"
         "  [--enable-stage2b-diff-sizing <0|1>] [--enable-post-place-resyn <0|1>]\n"
         "  [--enable-post-place-resyn-a1 <0|1>] [--enable-post-place-resyn-a2 <0|1>]\n"
         "  [--coneopt-slack-loss-cones <0|1>] [--coneopt-per-group-band <0|1>]\n"
@@ -137,7 +137,6 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
     std::cout << "ecc-placeopt " << version() << " (" << git_commit()
-              << ", ECC-DreamPlace " << reference_commit()
               << ", LibTorch " << torch_version() << ", CUDA=" << (cuda_built() ? "on" : "off") << ")\n";
     return 0;
   }
@@ -322,6 +321,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--phase2-max-cones must be a nonnegative integer");
           phase2.max_cones = static_cast<uint32_t>(std::stoull(n));
         }
+      }
+      if (ieco::TimingView::isOpenStaAvailable()) {
+        std::cout << "[ecc-placeopt] Notice: linked with OpenSTA (GPLv3).\n";
       }
       const fs::path db_config_path = args["db-config"];
       std::ifstream db_stream(db_config_path);
@@ -999,12 +1001,19 @@ int main(int argc, char** argv) {
         const bool enable_fast_egr =
             !args.count("enable-fast-egr") ||
             (args["enable-fast-egr"] != "0" && args["enable-fast-egr"] != "false");
+        const bool has_inf_buf = args.count("inflation-buffering") || args.count("s5b1-buffering");
+        const std::string inf_buf_val = args.count("inflation-buffering")
+            ? args["inflation-buffering"]
+            : (args.count("s5b1-buffering") ? args["s5b1-buffering"] : "");
         const bool enable_s5b1_buffering =
-            args.count("s5b1-buffering") &&
-            (args["s5b1-buffering"] != "0" && args["s5b1-buffering"] != "false");
+            has_inf_buf && (inf_buf_val != "0" && inf_buf_val != "false");
+        const bool has_cone_opt = args.count("cone-opt") || args.count("s5b1-cone-opt");
+        const std::string cone_opt_val = args.count("cone-opt")
+            ? args["cone-opt"]
+            : (args.count("s5b1-cone-opt") ? args["s5b1-cone-opt"] : "");
         const bool enable_s5b1_cone_opt =
-            args.count("s5b1-cone-opt")
-                ? (args["s5b1-cone-opt"] != "0" && args["s5b1-cone-opt"] != "false")
+            has_cone_opt
+                ? (cone_opt_val != "0" && cone_opt_val != "false")
                 : (enforce_s4_mainline && !enable_s5b1_buffering);
         const bool disable_gp_routability =
             args.count("disable-gp-routability") &&
@@ -1090,17 +1099,21 @@ int main(int argc, char** argv) {
             pcfg.discrete.s5b1_cone_opt_max_utilization =
                 std::min(pcfg.discrete.s5b1_cone_opt_max_utilization, ucfg.max_utilization);
             pcfg.discrete.s5b1_cone_opt_slack_loss_cones = ucfg.coneopt_slack_loss_cones;
-            if (args.count("s5b1-cone-opt-windows")) {
-              const int64_t wins = std::stoll(args["s5b1-cone-opt-windows"]);
+            if (args.count("cone-opt-windows") || args.count("s5b1-cone-opt-windows")) {
+              const std::string& raw_wins = args.count("cone-opt-windows")
+                  ? args["cone-opt-windows"] : args["s5b1-cone-opt-windows"];
+              const int64_t wins = std::stoll(raw_wins);
               if (wins < 1) {
-                throw std::invalid_argument("--s5b1-cone-opt-windows must be >= 1");
+                throw std::invalid_argument("--cone-opt-windows must be >= 1");
               }
               pcfg.discrete.s5b1_cone_opt_max_windows = wins;
             }
-            if (args.count("s5b1-cone-opt-area-budget")) {
-              const double ab = std::stod(args["s5b1-cone-opt-area-budget"]);
+            if (args.count("cone-opt-area-budget") || args.count("s5b1-cone-opt-area-budget")) {
+              const std::string& raw_ab = args.count("cone-opt-area-budget")
+                  ? args["cone-opt-area-budget"] : args["s5b1-cone-opt-area-budget"];
+              const double ab = std::stod(raw_ab);
               if (!std::isfinite(ab) || ab < 0.0 || ab > 0.25) {
-                throw std::invalid_argument("--s5b1-cone-opt-area-budget must be in [0.0, 0.25]");
+                throw std::invalid_argument("--cone-opt-area-budget must be in [0.0, 0.25]");
               }
               pcfg.discrete.s5b1_cone_opt_area_budget_fraction = ab;
             }
@@ -1135,11 +1148,11 @@ int main(int argc, char** argv) {
             pcfg.discrete.s5b1_cone_opt_dont_use = ucfg.dont_use_patterns;
             pcfg.discrete.s5b1_cone_opt_slew_margin = ucfg.slew_margin;
             pcfg.discrete.s5b1_cone_opt_cap_margin = ucfg.cap_margin;
-            if (!args.count("s5b1-buffering")) {
+            if (!has_inf_buf) {
               pcfg.discrete.timing_opt_buffering_enabled = false;
             }
           } else if (!allow_cone_opt || disable_gp_routability ||
-                     (args.count("s5b1-cone-opt") && !enable_s5b1_cone_opt)) {
+                     (has_cone_opt && !enable_s5b1_cone_opt)) {
             pcfg.discrete.s5b1_cone_opt_enabled = false;
           }
           // Always wire StarTdp 3D ExactEgr calibration & route-layer metadata for Fine GP.
@@ -1481,6 +1494,11 @@ int main(int argc, char** argv) {
     }
 
     // ECC create_db_engine: config, tech LEF, LEFs, then the DEF input.
+#if ECC_PLACEOPT_HAS_IECO
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      std::cout << "[ecc-placeopt] Notice: linked with OpenSTA (GPLv3).\n";
+    }
+#endif
     const fs::path db_config_path = args["db-config"];
     std::ifstream db_stream(db_config_path);
     if (!db_stream) throw std::runtime_error("cannot read " + db_config_path.string());

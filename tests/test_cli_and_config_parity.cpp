@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Verifies CLI --help / -h / --version / error exit codes, 100% usage parity
 // for key unified-flow and CapTable3D flags, PDK-agnostic buffer defaults, and
 // loadSizerRcConfigJson() parsing of RC, CapTable3D, temperature, and margin fields.
@@ -66,6 +66,10 @@ void testCliParity(const std::string& bin) {
   const std::string expected_prefix = std::string("ecc-placeopt ") + ecc_placeopt::version() + " ";
   check(ver.output.rfind(expected_prefix, 0) == 0,
         "--version output must start with '" + expected_prefix + "', got: " + ver.output);
+  check(ver.output.find("ECC-DreamPlace") == std::string::npos,
+        "--version output must not contain legacy 'ECC-DreamPlace': " + ver.output);
+  check(ver.output.find("OpenSTA (GPLv3)") == std::string::npos,
+        "--version output must not emit runtime OpenSTA notice: " + ver.output);
 
   // 2. --help and -h both exit 0 and advertise all key production flags
   for (const char* flag : {"--help", "-h"}) {
@@ -90,6 +94,8 @@ void testCliParity(const std::string& bin) {
         "--rt-config",
         "--enable-two-tier-hfn",
         "--enable-midplace-lowstack-resyn",
+        "--cone-opt",
+        "--inflation-buffering",
         "--prehold-coneopt-unlock-hold",
         "--telemetry-json",
         "--help",
@@ -99,6 +105,11 @@ void testCliParity(const std::string& bin) {
       check(help.output.find(tok) != std::string::npos,
             std::string(flag) + " output missing required token: " + tok);
     }
+    check(help.output.find("S5B1") == std::string::npos &&
+              help.output.find("--s5b1-") == std::string::npos,
+          std::string(flag) + " output must not expose legacy s5b1 names");
+    check(help.output.find("OpenSTA (GPLv3)") == std::string::npos,
+          std::string(flag) + " output must not emit runtime OpenSTA notice");
   }
 
   // 3. Unsupported mode exits 2 with clean message (no legacy "not migrated yet")

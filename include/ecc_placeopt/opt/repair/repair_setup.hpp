@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native RepairSetup + Post-GR Stage 3s strict zero-displacement same-footprint
 // VT/sizing polish (runZeroDispSameFootprintPolish).
 #pragma once

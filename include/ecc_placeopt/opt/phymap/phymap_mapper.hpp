@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // 3-Pass Physically-Aware 2D NLDM + Wire RC + Required-Time Standard-Cell Mapper.
 //
 // Pass 1: NLDM + Elmore wire RC timing pass -> PO-anchored required times.

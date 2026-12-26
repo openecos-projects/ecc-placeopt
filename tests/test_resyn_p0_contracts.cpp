@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Phase 0 P0-Contract & Independent Fresh-Backend Rollback Oracle Verification Suite:
 //   Test 1 (P0-A): Unresolved functional input fails closed (zero fabricated 0),
 //                  multi-driver rejection, explicit self-loop rejection

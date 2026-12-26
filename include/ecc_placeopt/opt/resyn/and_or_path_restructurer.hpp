@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Module A — Engine A1: BonnLogic physical-wire-delay-aware AND-OR / MUX2
 // critical tree restructuring (exact paper Eq. (6) & Eq. (7) undetermined-circuit
 // DP + minimax Huffman + native TimingView NLDM dual-polarity tree mapper +

@@ -14,8 +14,6 @@ namespace ecc_placeopt {
 
 const char* version() { return ECC_PLACEOPT_VERSION_STR; }
 
-const char* reference_commit() { return "90e33037a5e747f93bac867e8e1f7cda55d1319a"; }
-
 const char* git_commit() { return ECC_PLACEOPT_GIT_COMMIT_STR; }
 
 bool cuda_built() {

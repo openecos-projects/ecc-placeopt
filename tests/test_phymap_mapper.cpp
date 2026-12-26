@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unit tests for PhyMap-NLDM (MVP 1):
 //   1. Exhaustive NP4 canonicalization verification across all 65,536 truth tables.
 //   2. Multi-output AIG + K=4 cut enumeration + 3-pass NLDM mapping bit-exact simulation

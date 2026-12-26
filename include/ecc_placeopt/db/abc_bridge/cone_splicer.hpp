@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // In-memory ABC cone resynthesis, delay-oriented mapping (`map -D`, never `-A`),
 // formal equivalence check (`Abc_NtkDarCec`), and transactional splicing back
 // into ieco::DesignView via DesignView::replaceCone().

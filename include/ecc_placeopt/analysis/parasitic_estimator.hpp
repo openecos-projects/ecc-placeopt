@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native 4-state ParasiticEstimator (kNone, kPlacement, kGlobalRouting, kSpef)
 // replacing OpenROAD est::EstimateParasitics:
 //   - FLUTE / Prim-Dijkstra Steiner RC builder with macro/blockage detour

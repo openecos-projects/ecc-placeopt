@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native Wave 6 field-coupled midplace / post-GP repair bridge on ieco::EcoSession.
 #include <ecc_placeopt/flows/repair_buffering.h>
 

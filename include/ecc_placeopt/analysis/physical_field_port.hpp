@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // LibTorch-free read-only physical field query port (density potential phi(x,y),
 // bin utilization, and 3D routing congestion overflow) consumed by src/opt/
 // (AbcResyn, BufferTree, RepeaterTreeOpt, RepairSetup, AreaRecovery).

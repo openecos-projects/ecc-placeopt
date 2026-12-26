@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/analysis/critical_cone_graph.hpp"
 
 #include <algorithm>

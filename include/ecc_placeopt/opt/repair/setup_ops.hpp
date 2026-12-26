@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Atomic and compound setup optimization operators built on LocalConeEvaluator,
 // CellCandidates, DelayPenaltyTable, DualPolarityVg, and PhysicalFieldPort.
 #pragma once

@@ -23,7 +23,6 @@ set(ECC_TOOLS_SOURCE_DIR "" CACHE PATH "Optional path to ecc-tools source tree f
 include(GNUInstallDirs)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-set(ECC_PLACEOPT_REFERENCE_COMMIT "90e33037a5e747f93bac867e8e1f7cda55d1319a")
 if(NOT ECC_PLACEOPT_GIT_COMMIT)
   execute_process(
     COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD

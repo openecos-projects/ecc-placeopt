@@ -1,7 +1,7 @@
 # ecc-placeopt
 
 [![Release](https://img.shields.io/badge/Release-v0.1.0-brightgreen.svg)](CHANGELOG.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](CMakeLists.txt)
 [![Nix](https://img.shields.io/badge/Nix-Flake-5277C3.svg)](flake.nix)
 
@@ -44,7 +44,7 @@ cmake --build build-cpu -j "$(nproc)"
 ctest --test-dir build-cpu --output-on-failure
 ```
 
-For joint source builds with `ecc-tools`, pass `-DECC_TOOLS_SOURCE_DIR=/path/to/ecc-tools` (with `-DIECO_ENABLE_OPENSTA=ON` when enabling the optional GPLv3 OpenSTA timing backend). See [Build & Packaging Guide](docs/build-and-packaging.md) for CUDA, Nix (`nix develop`), Docker FHS, and standalone tarball (`./tools/package_release.sh`) instructions.
+For joint source builds with `ecc-tools`, pass `-DECC_TOOLS_SOURCE_DIR=/path/to/ecc-tools` (with `-DIECO_ENABLE_OPENSTA=ON` when enabling the optional OpenSTA timing backend). See [Build & Packaging Guide](docs/build-and-packaging.md) for CUDA, Nix (`nix develop`), Docker FHS, and standalone tarball (`./tools/package_release.sh`) instructions.
 
 ### 2. Run Unified P&R Flow
 
@@ -105,8 +105,6 @@ ecc-placeopt --version
 
 ## License & Third-Party Notices
 
-`ecc-placeopt` is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
+`ecc-placeopt` is licensed under the **MIT License** — see [LICENSE](LICENSE).
 
-Third-party components and attribution requirements (including Limbo/LEMON, FLUTE Attribution Assurance License, Xplace GPUGR subset, `nlohmann/json`, NVIDIA CUB, and `x86-simd-sort`) are documented in [NOTICE](NOTICE) and [thirdparty/README.md](thirdparty/README.md).
-
-> **Optional OpenSTA Backend Notice**: When `ecc-tools` is built with `-DIECO_ENABLE_OPENSTA=ON`, the linked OpenSTA timing backend is licensed under **GPLv3**. Builds with `-DIECO_ENABLE_OPENSTA=OFF` use only the native `iSTA` timing backend.
+Third-party components and attribution requirements (including Limbo/LEMON, FLUTE Attribution Assurance License, Xplace GPUGR subset, `nlohmann/json`, NVIDIA CUB, and `x86-simd-sort`) are documented in [NOTICE](NOTICE) and [thirdparty/README.md](thirdparty/README.md). Optional builds linked with OpenSTA emit a runtime notice at flow startup; see [Build & Packaging Guide](docs/build-and-packaging.md).

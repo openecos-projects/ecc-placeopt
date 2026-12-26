@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone BufferedNet tree IR (Load / Wire / Junction / Buffer) replacing
 // OpenROAD rsz::BufferedNet. Supports both placement FLUTE/PD Steiner trees and
 // 3D Global Routing trees (droute buffering), with blockage-aware location guards

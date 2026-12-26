@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Multi-net GOBI (Global Buffering Optimizer) over iECO + BufferedNet,
 // dispatching to GPU gobiCudaSolve (--fmad=false) when CUDA is available and
 // falling back automatically to CPU Van Ginneken forest solver.

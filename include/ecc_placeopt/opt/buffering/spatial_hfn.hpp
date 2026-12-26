@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native Spatial High-Fanout Net (HFN) Repeater Tree Synthesizer (PR #600
 // midplace-hfn / postcts-hfn parity on pure ieco::DesignView + TimingView):
 //   - Technology-agnostic physics-calibrated trunk/leaf buffer selection

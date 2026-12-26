@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified single-process flow configuration (PlaceOptConfig v2), stage
 // checkpoint helpers (--stop-after / --resume-from), GPU cache release hook,
 // and structured JSON telemetry.

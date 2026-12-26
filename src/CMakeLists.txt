@@ -131,7 +131,7 @@ add_library(ecc_placeopt_core STATIC
   ops/steiner_topo/egr_l_direction.cpp
   place_obj/l_shape.cpp
   flows/l_shape_iteration.cpp
-  flows/inflation_s5b1.cpp
+  flows/congestion_inflation.cpp
   ops/timing_propagation/discrete_actions.cpp
   ops/timing_propagation/action_cell_aat.cpp
   ops/hpwl/hpwl.cpp

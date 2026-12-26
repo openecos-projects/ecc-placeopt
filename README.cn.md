@@ -1,7 +1,7 @@
 # ecc-placeopt
 
 [![Release](https://img.shields.io/badge/Release-v0.1.0-brightgreen.svg)](CHANGELOG.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](CMakeLists.txt)
 [![Nix](https://img.shields.io/badge/Nix-Flake-5277C3.svg)](flake.nix)
 
@@ -43,7 +43,7 @@ cmake --build build-cpu -j "$(nproc)"
 ctest --test-dir build-cpu --output-on-failure
 ```
 
-如需与 `ecc-tools` 联合源码构建，可传入 `-DECC_TOOLS_SOURCE_DIR=/path/to/ecc-tools`（启用可选 GPLv3 OpenSTA 时序后端时配合 `-DIECO_ENABLE_OPENSTA=ON`）。CUDA、Nix（`nix develop`）、Docker FHS 与独立压缩包发布（`./tools/package_release.sh`）详见 [构建与打包指南](docs/build-and-packaging.md)。
+如需与 `ecc-tools` 联合源码构建，可传入 `-DECC_TOOLS_SOURCE_DIR=/path/to/ecc-tools`（启用可选 OpenSTA 时序后端时配合 `-DIECO_ENABLE_OPENSTA=ON`）。CUDA、Nix（`nix develop`）、Docker FHS 与独立压缩包发布（`./tools/package_release.sh`）详见 [构建与打包指南](docs/build-and-packaging.md)。
 
 ### 2. 运行统一 P&R 流程
 
@@ -93,6 +93,4 @@ ecc-placeopt --version
 
 ## 许可证与第三方声明
 
-`ecc-placeopt` 采用 **Apache License 2.0** 开源协议，详见 [LICENSE](LICENSE)。第三方组件与归属声明见 [NOTICE](NOTICE) 及 [thirdparty/README.md](thirdparty/README.md)。
-
-> **可选 OpenSTA 后端说明**：当 `ecc-tools` 启用 `-DIECO_ENABLE_OPENSTA=ON` 构建时，链接的 OpenSTA 时序后端遵循 **GPLv3** 协议；关闭该选项时仅使用原生 `iSTA` 时序后端。
+`ecc-placeopt` 采用 **MIT License** 开源协议，详见 [LICENSE](LICENSE)。第三方组件与归属声明见 [NOTICE](NOTICE) 及 [thirdparty/README.md](thirdparty/README.md)。启用可选 OpenSTA 时序后端的构建会在流程启动时输出运行时提示，详见 [构建与打包指南](docs/build-and-packaging.md)。

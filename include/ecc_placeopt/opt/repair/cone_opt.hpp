@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Multi-phase Critical-Cone Multi-Operator Setup Optimizer (ConeOpt)
 // natively powered by LocalConeEvaluator + CellCandidates + DelayPenaltyTable
 // + PhysicalFieldPort + DualPolarityVg.

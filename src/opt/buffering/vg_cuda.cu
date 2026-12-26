@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/buffering/vg_cuda.hpp"
 
 #include <cuda_runtime.h>

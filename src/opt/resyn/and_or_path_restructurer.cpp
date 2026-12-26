@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/resyn/and_or_path_restructurer.hpp"
 
 #include <algorithm>

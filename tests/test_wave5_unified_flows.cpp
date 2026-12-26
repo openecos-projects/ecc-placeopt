@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Wave 5 end-to-end verification (pure C++, zero LibTorch, zero Python, zero OpenROAD):
 //   1. VtGroups + DelayPenaltyTable (DAP) + CellCandidates (compact HFN leaf & same-footprint)
 //   2. VG CUDA (--fmad=false) vs CPU bit-exact parity + Dual-Polarity VG + PBBI + GOBI + PathSearch

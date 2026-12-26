@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Adversarial Unit Tests for CriticalConeGraph, VirtualSlackGraph, BonnRoiCostModel,
 // and OpGainCalibrator (covering critical counterexamples & invariants).
 

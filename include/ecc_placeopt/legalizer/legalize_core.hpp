@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified native legalizer facade consolidating IncrementalAbacus, single-sided
 // padding, protected-instance preservation, and strict checkPlacement validation.
 #pragma once

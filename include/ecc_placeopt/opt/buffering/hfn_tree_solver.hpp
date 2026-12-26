@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified, patch-free High-Fanout Net (HFN) Buffer-Tree Synthesis Engine:
 //   - Continuous Dual-Window Per-Sink Timing Model (Late U_r/U_f + Early L_r/L_f + ConstraintState)
 //   - Dual Complementary O(N log N) Candidate Hierarchies (Spatial KD ∪ Continuous-Deadline Temporal)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Module B — Step B1: Endpoint-conditioned epsilon-critical DAG + per-cluster
 // mutually exclusive mandatory spine scheduling + anchored net-boundary Dinic
 // min-cut (exact PI/PO hypergraph gadgets counting unique boundary nets once)

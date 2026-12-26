@@ -45,7 +45,7 @@ cmake --build build-joint -j "$(nproc)"
 ctest --test-dir build-joint --output-on-failure -j "$(nproc)"
 ```
 
-> **Licensing Note**: Enabling `-DIECO_ENABLE_OPENSTA=ON` links OpenSTA (GPLv3) into `EccTools::ieco`. Set `-DIECO_ENABLE_OPENSTA=OFF` for pure Apache-2.0 / native `iSTA`-only builds.
+> **Licensing Note**: `ecc-placeopt` itself is licensed under the MIT License. Enabling `-DIECO_ENABLE_OPENSTA=ON` links optional OpenSTA into `EccTools::ieco` and emits a GPLv3 notice in the runtime startup log; set `-DIECO_ENABLE_OPENSTA=OFF` for native `iSTA`-only builds without OpenSTA linkage.
 
 ### 3. CUDA Build
 
@@ -115,7 +115,7 @@ For native Ubuntu 22.04 FHS builds (`GLIBC_2.35`, `/lib64/ld-linux-x86-64.so.2`,
 │   └── glibc/                        # Optional bundled loader & glibc (when ECC_PLACEOPT_BUNDLE_GLIBC=ON)
 └── share/ecc-placeopt/
     ├── build-manifest.json           # Version (0.1.0), Git SHA, Torch/CUDA provenance, ELF & LUT SHA-256
-    ├── licenses/                     # Apache-2.0 LICENSE, NOTICE, thirdparty/README.md, LICENSE.flute
+    ├── licenses/                     # MIT LICENSE, NOTICE, thirdparty/README.md, LICENSE.flute
     ├── flute/lut.ICCAD2015/{POWV9,POST9}.dat
     └── xplace/flute/{POWV9,POST9}.dat
 ```

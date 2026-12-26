@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native Multi-Tier & Hold3 v2 RepairHold engine:
 //   - Same-width strong-drive multi-tier hold buffer selection (prevents weak
 //     0.5x hold buffers from beating strong 1.4x buffers at identical footprint)

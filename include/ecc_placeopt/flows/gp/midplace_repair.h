@@ -7,7 +7,7 @@
 
 #include <ecc_placeopt/eval_metrics.h>
 #include <ecc_placeopt/flows/gp/continuation.h>
-#include <ecc_placeopt/flows/inflation_s5b1.h>
+#include <ecc_placeopt/flows/congestion_inflation.h>
 #include <ecc_placeopt/flows/repair_buffering.h>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/ops/discrete_gradient_topk/runtime_cells.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unit & Exhaustive Reference Tests for the Unified HFN Buffer-Tree Synthesis Engine
 // (Dual-Window, Dual-Polarity Bounded-Pareto DP + Continuous Temporal-Spatial Hierarchy).
 

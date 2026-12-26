@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native placement legality checker & single-cell legalCellPos snap replacing OpenDP.
 #pragma once
 

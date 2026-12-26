@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Exact timing-arc CriticalConeGraph + scale-invariant Kirchoff-conserved dual
 // multiplicity weights (Bonn-ROI + ecc-sizer CriticalConeGraph parity) +
 // VirtualSlackGraph for wave-level arrival/required propagation.

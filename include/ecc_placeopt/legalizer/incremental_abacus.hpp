@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Incremental cluster-based Abacus legalizer for ECO sizing & buffering,
 // natively backed by EccTools::ieco (ieco::DesignView / ieco::InstId).
 #pragma once

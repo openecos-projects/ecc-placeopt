@@ -13,7 +13,7 @@
 #include <ecc_placeopt/flows/diff_sizing.h>
 #include <ecc_placeopt/flows/discrete/buffering_filter.h>
 #include <ecc_placeopt/cell_padding.h>
-#include <ecc_placeopt/flows/inflation_s5b1.h>
+#include <ecc_placeopt/flows/congestion_inflation.h>
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/non_linear_place.h>
 #include <ecc_placeopt/ops/legality_check/legality_check.h>

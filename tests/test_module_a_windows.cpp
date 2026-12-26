@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Phase 1 Engine A2 Verification Suite (TRETS'11 Witness-Based Compact Reconvergent
 // Convex Window + Unified Physical Arrival Bias + D_span Relaxation + Live CEC + OpenSTA):
 //   Test 1: Reconvergent witness recollection (T -> witness -> I0) + empty-TFO fallback.

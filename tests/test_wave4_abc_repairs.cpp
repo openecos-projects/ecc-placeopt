@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Wave 4 verification (pure C++, zero LibTorch, zero Python, zero OpenROAD):
 //   1. AbcConeBridge: physical-area genlib builder + high-stack & delay filter +
 //      cone extraction + ABC resyn/map (no -A) + formal CEC 100% pass + replaceCone splice

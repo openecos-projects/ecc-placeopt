@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // CPU reference implementation of vgCpuSolve (always built) plus CPU fallback
 // stubs for vgCudaAvailable/vgCudaSelect/vgCudaSolve when CUDA is disabled.
 #include "ecc_placeopt/opt/buffering/vg_cuda.hpp"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified Bonn-ROI cost model, per-operator measured-gain calibrator, and
 // read-only 2-stage NLDM analytical pre-prober (ecc-sizer FastSize parity).
 #pragma once

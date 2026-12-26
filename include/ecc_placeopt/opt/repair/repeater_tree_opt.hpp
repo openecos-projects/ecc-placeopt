@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Polarity-aware multi-stage BUF/INV repeater tree optimizer (RepeaterTreeOpt)
 // with compact HFN leaf buffer selection (Plan Section 6 item 2),
 // PhysicalFieldPort density budgeting, and Dual-Polarity Van Ginneken portfolio.

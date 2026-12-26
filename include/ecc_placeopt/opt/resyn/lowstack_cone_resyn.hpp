@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone Low-Stack Critical-Cone Resynthesis:
 //   Selects backward-closed convex critical combinational cones (default top-30% by
 //   endpoint slack), protects arithmetic/parity atoms (ADDF/ADDH/FA/HA/XOR3/XNOR3),

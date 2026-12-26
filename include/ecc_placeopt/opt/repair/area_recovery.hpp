@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // AreaRecovery: three non-expanding / net-reducing recovery passes synchronized
 // with IncrementalAbacus & LocalConeEvaluator:
 //   1. OverdriveTrim : trim oversized gates where smaller cell improves 2-stage delay

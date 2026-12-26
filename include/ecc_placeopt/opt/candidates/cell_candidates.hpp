@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native equivalent-cell, VT/drive candidate selector, and compact HFN leaf
 // repeater selector backed by ieco::DesignView + ieco::TimingView + VtGroups.
 #pragma once

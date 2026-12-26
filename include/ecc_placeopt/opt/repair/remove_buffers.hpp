@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native RemoveBuffers pass backed by ieco::DesignView::removeBuffer() and
 // ieco::TimingView::isMasterBuffer() (replaces OpenROAD remove_buffers).
 #pragma once

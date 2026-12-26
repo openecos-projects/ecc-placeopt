@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified single-process CCOPT flow:
 //   Thin iCTS invocation (Exclusive Writer Protocol) -> setPropagatedClock(true)
 //   -> Post-CTS RepairDesign -> ConeOpt -> Dual-Corner UsefulSkew

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Path-Based Buffer Insertion (PBBI, DAC 2005 Sze et al. Section 4.2)
 // natively built over ieco::DesignView + ieco::TimingView + BufferedNet.
 #pragma once

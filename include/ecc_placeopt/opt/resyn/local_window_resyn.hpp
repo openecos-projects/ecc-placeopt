@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Module A — Engine A2: TRETS'11 witness-based compact reconvergent convex window
 // extraction (6-80 gates, 1-4 POs, external combinational reentry convexity check)
 // + unified-domain physical arrival bias & mapper-domain D_span ABC resynthesis

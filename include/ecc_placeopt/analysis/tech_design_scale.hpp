@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Process- and design-derived physical scale anchors (1:1 port of ecc-sizer
 // TechDesignScale + LefLayerRC) natively calibrated from ieco::DesignView and
 // ieco::TimingView without any PDK-hardcoded thresholds or OpenROAD headers.

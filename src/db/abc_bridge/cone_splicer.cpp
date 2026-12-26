@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/db/abc_bridge/cone_splicer.hpp"
 
 #include <algorithm>

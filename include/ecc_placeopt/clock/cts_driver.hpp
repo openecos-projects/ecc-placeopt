@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Thin C++ iCTS driver enforcing the Exclusive Writer Lifecycle Protocol:
 //   1. EcoSession::flushAllAndDetach() (compacts Tombstones, reconnects VDD/VSS)
 //   2. ecc_placeopt_native::runNativeCts(config_file, work_dir) (zero iCTS internal changes!)

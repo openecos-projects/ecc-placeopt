@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Wave 6 end-to-end verification (zero LibTorch, zero Python, zero OpenROAD):
 //   1. PhysicalFieldPort density/congestion grid coupling into RepeaterTreeOpt
 //      (hotspot >92% suppresses HFN buffer insertion; sparse <50% allows compact HFN!)

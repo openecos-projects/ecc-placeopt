@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone GPU GOBI buffering kernel backend (compiled with CUDA --fmad=false).
 #pragma once
 

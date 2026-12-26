@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/db/abc_bridge/abc_liberty_builder.hpp"
 
 #include <algorithm>

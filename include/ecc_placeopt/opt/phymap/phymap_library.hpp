@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // White-box K<=4 NLDM Standard-Cell Library Index for PhyMap-NLDM.
 // Built directly from ieco::DesignView + ieco::TimingView with exact 2D NLDM
 // bilinear interpolation and O(1) NP4 truth-table canonicalization.

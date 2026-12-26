@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Lillis-Cheng-Lin Dual-Polarity (BUF + INV) Van Ginneken Pareto-frontier DP
 // + multi-net CUDA/CPU Van Ginneken forest solver backed natively by iECO.
 #pragma once

@@ -1,12 +1,8 @@
 #pragma once
 
-/// @file inflation_s5b1.h
-/// @brief flows/inflation_s5b1.py (InflationS5B1: fixed-center sizing
-/// windows before each routability inflation) with
-/// flows/timing_opt_schedule.py, flows/timing_phase_coefficients.py,
-/// flows/discrete_timing_common.timing_sizing_coefficients,
-/// routability/cooptimization_area.coordinate_area and the sizing-only part
-/// of flows/committed_topology.finalize_discrete_window.
+/// @file congestion_inflation.h
+/// @brief Fixed-center sizing and cone-optimization windows interleaved with
+/// routability congestion inflation.
 ///
 /// The lut_action owner (DiscreteTimingOwner) runs each window. Supported
 /// segment/discrete Route-B buffering is owned by the native segment lane;

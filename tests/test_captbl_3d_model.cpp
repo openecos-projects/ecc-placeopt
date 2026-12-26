@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unit tests for standalone flow-wide CapTable3DModel + ParasiticEstimator integration.
 #include <cmath>
 #include <filesystem>

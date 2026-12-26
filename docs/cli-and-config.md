@@ -81,7 +81,7 @@
 - `--enable-coarse-fine-split <0|1>` (default `1`), `--deferred-midplace-opt <0|1>` (default `1`): Split Coarse GP → Physical-Lens Resyn → lightweight HFN Midplace → cold Fine GP.
 - `--enable-midplace-lowstack-resyn <0|1>`, `--phase2-engine <skip|abc|physyn>`, `--phase2-max-cones <N>`, `--phase2-shadow <0|1>`.
 - `--enable-two-tier-hfn <0|1>`, `--enable-preplace-drv <0|1>`, `--enable-midplace-resyn <0|1>`.
-- `--s5b1-cone-opt <0|1>`, `--s5b1-cone-opt-windows <N>`, `--s5b1-cone-opt-area-budget <frac>`, `--s5b1-buffering <0|1>`.
+- `--cone-opt <0|1>`, `--cone-opt-windows <N>`, `--cone-opt-area-budget <frac>`, `--inflation-buffering <0|1>`.
 
 ### CTS, Routing & Post-GR
 - `--cts-config <cts.json>`, `--cts-work-dir <dir>`: Native `iCTS` configuration and working directory.

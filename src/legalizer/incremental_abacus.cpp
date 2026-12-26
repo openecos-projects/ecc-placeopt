@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/legalizer/incremental_abacus.hpp"
 
 #include <algorithm>

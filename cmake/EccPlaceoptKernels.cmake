@@ -1,4 +1,4 @@
-# Build the vendored ECC-DreamPlace kernels listed in src/ops/modules.txt.
+# Build the standalone operator kernel modules listed in src/ops/modules.txt.
 #
 # Each upstream Python extension module becomes one static library with the
 # same name and the same sources and per-file flags. Upstream modules were

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Dual-corner post-CTS Useful Clock Skew optimizer natively backed by
 // ieco::TimingView::setClockLatencyOffset + ieco::RoutingView snapshot/restore.
 //   1. Extracts reg-to-reg setup (kLate) and hold (kEarly + kLate) difference

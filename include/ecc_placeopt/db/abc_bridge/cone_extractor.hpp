@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Combinational logic cone extractor from ieco::DesignView into an in-memory
 // ABC AIG (Abc_Ntk_t*) built directly from LogicTermToken RPN formulas.
 #pragma once

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Dedicated regression & invariant CTest suite for core P0 bug fixes:
 //   - C1: Van Ginneken unconstrained PO (+inf required) handling (no fake 0.0 clamping!)
 //   - C3: Post-GR wave rollback guard (WNS, hold, overflow, DRV accountability)
@@ -1732,7 +1732,7 @@ set_max_transition 0.100 [current_design]
 
     ieco::EcoSession sess;
     check(sess.design().attachFromCurrentIdm(), "v13_t4 attach IDM");
-    check(ieco::TimingView::isOpenStaAvailable(), "v13_t4 requires OpenSTA");
+    check(ieco::TimingView::isOpenStaAvailable(), "clock-net sync test requires OpenSTA");
     ieco::OpenStaAttachConfig ocfg;
     ocfg.max_lib_paths = {lib_path.string()};
     ocfg.sdc_path = sdc_path.string();

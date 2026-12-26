@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified single-process Post-GR / RouteOpt flow + Full End-to-End Orchestrator:
 //   Attach resident RoutingView (irt_inc) -> 3D GR & RC extraction
 //   -> Post-GR Stage 3s strict zero-displacement same-footprint VT/sizing polish

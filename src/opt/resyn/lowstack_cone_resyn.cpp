@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/resyn/lowstack_cone_resyn.hpp"
 
 #include <algorithm>

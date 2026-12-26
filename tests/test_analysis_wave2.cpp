@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Wave 2 verification for ecc_analysis (pure C++, zero LibTorch, zero Python):
 //   1. TechDesignScale FO4 calibration & LEF layer RC fallback
 //   2. ParasiticEstimator: FLUTE/PD Steiner RC, blockage-aware macro detour,

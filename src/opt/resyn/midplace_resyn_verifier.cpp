@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/resyn/midplace_resyn_verifier.hpp"
 
 #include <algorithm>

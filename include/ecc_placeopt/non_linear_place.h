@@ -16,7 +16,7 @@
 #include <ecc_placeopt/ops/routability/enhanced_inflation_controller.h>
 #include <ecc_placeopt/place_obj.h>
 #include <ecc_placeopt/flows/gp/continuation.h>
-#include <ecc_placeopt/flows/inflation_s5b1.h>
+#include <ecc_placeopt/flows/congestion_inflation.h>
 #include <ecc_placeopt/flows/timing_placement.h>
 #include <ecc_placeopt/ops/gate_projection/gate_projection.h>
 

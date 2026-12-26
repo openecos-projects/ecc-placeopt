@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Unified single-process Pre-Placement + Midplace (ABC Resyn + HFN + GOBI +
 // PhysicalFieldPort) + Legalize + Post-Placement ConeOpt & AreaRecovery flow.
 #pragma once

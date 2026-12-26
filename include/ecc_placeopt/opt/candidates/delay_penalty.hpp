@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Precomputed discrete buffer-chain Delay Penalty D(C_L) (Alpert/Chu/Hu 2002)
 // with slew propagation and (delay, output_slew) Pareto pruning, natively built
 // from ieco::DesignView + ieco::TimingView.

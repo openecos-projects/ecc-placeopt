@@ -13,7 +13,7 @@
 #include <ecc_placeopt/flows/gp/continuation.h>
 #include <ecc_placeopt/flows/gp/midplace_repair.h>
 #include <ecc_placeopt/flows/gr_sizing.h>
-#include <ecc_placeopt/flows/inflation_s5b1.h>
+#include <ecc_placeopt/flows/congestion_inflation.h>
 #include <ecc_placeopt/placer.h>
 #include <ecc_placeopt/timing_model.h>
 

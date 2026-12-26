@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Transactional PhyMap-NLDM cone resynthesis orchestrator with 100% live SAT CEC,
 // OpenSTA WNS/TNS/area guardrails, and white-box telemetry.
 #pragma once

@@ -43,7 +43,7 @@ Flagship production release replacing legacy Python `ecc-dreamplace` and externa
 - **Relocatable & Portable Linux Release Packaging**:
   - Semantic version reporting (`ecc-placeopt 0.1.0 (...)`) in CLI `--version`, `ecc_placeopt::version()`, and `share/ecc-placeopt/build-manifest.json`.
   - Full iterative transitive DSO closure bundling (`-DECC_PLACEOPT_BUNDLE_RUNTIME=ON`), optional bundled glibc loader mode (`-DECC_PLACEOPT_BUNDLE_GLIBC=ON`) for standalone execution on non-Nix Linux distributions, and strict portability verification (`-DECC_PLACEOPT_STRICT_PORTABLE=ON`).
-  - Installed Apache-2.0 and third-party attribution notices under `share/ecc-placeopt/licenses/`.
+  - Installed MIT `LICENSE` and third-party attribution notices under `share/ecc-placeopt/licenses/`.
   - Automated release packaging script (`tools/package_release.sh`) and Ubuntu 22.04 FHS release builder image (`tools/docker/Dockerfile.release`).
 
 ### Performance

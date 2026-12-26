@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Threshold-voltage grouping and DriveKey derivation (1:1 port of ecc-sizer
 // algorithms/vt_groups.h) based purely on Liberty source library, physical area,
 // and leakage power — zero PDK naming heuristics.

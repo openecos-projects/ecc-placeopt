@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone in-memory ABC Liberty / Genlib builder backed directly by
 // ieco::DesignView (physical LEF cell area — PR #600 fix!) and ieco::TimingView
 // (NLDM arc delays, input pin caps, Boolean RPN formulas, CMOS stack depth).

@@ -8,7 +8,7 @@
 
 #include <ecc_placeopt/eval_metrics.h>
 #include <ecc_placeopt/flows/gp/continuation.h>
-#include <ecc_placeopt/flows/inflation_s5b1.h>
+#include <ecc_placeopt/flows/congestion_inflation.h>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/ops/buffer_insertion/buffer_commit.h>
 #include <ecc_placeopt/ops/routability/routability_controller.h>

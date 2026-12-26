@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone GPU Van Ginneken Pareto-frontier DP backend (compiled with
 // CUDA --fmad=false for IEEE-754 bit-exact parity with CPU).
 #pragma once

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Module B — Step B2: Symmetric Pre-MidSens Identity-Arm Verifier with:
 //   - Frozen checkpoint B & ScopedSpeculativeNoPublish (zero raw iDB/PG leaks)
 //   - Matched Identity Arm C_0 (identical HFN/RD/RC/STA/FastEGR domain)

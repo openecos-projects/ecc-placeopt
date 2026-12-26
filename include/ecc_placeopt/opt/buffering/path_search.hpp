@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Critical-path candidate generation & empirical feedback scheduler
 // (EndpointSlackProfile, GainCalibration, ExplorationFrontier, PathSearch)
 // natively built over ieco::TimingView::findPathEnds + DelayPenaltyTable.

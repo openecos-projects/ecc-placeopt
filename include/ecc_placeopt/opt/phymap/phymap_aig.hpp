@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone Physically-Located 2-Input AIG & Priority K=4 Cut Enumerator
 // for PhyMap-NLDM. Zero external graph dependencies.
 #pragma once

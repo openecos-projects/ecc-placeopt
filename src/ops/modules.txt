@@ -44,8 +44,8 @@ legality_check_cpp | legality_check | cpu | build | openmp utility | src/legalit
 logsumexp_wirelength_cpp_merged | logsumexp_wirelength | cpu | build | openmp utility | src/logsumexp_wirelength_merged.cpp
 logsumexp_wirelength_cuda_merged | logsumexp_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/logsumexp_wirelength_cuda_merged.cpp src/logsumexp_wirelength_cuda_merged_kernel.cu
 logsumexp_wirelength_cuda_atomic | logsumexp_wirelength | cuda | build | openmp integrate_net_weights_cuda utility | src/logsumexp_wirelength_cuda_atomic.cpp src/logsumexp_wirelength_cuda_atomic_kernel.cu
-m2_pa_refine_cpp | m2_pa_refine | cpu | build | openmp utility | src/m2_pa_refine.cpp
-m2_soft_legalize_cpp | m2_soft_legalize | cpu | build | openmp utility | src/m2_soft_legalize.cpp
+pa_refine_cpp | pa_refine | cpu | build | openmp utility | src/pa_refine.cpp
+soft_legalize_cpp | soft_legalize | cpu | build | openmp utility | src/soft_legalize.cpp
 macro_legalize_cpp | macro_legalize | cpu | build | openmp lemon utility | src/macro_legalize.cpp
 move_boundary_cpp | move_boundary | cpu | build | openmp utility | src/move_boundary.cpp
 move_boundary_cuda | move_boundary | cuda | build | openmp utility | src/move_boundary_cuda.cpp src/move_boundary_cuda_kernel.cu

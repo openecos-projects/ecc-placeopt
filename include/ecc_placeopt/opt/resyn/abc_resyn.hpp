@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native critical-path ABC Logic Resynthesis optimizer (AbcResyn) wrapping
 // standalone ecc_abc_bridge (zero OpenROAD):
 //   - Physical LEF Master area utilization gating (PR #600 fix)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 //
 // Canonical Unified Flow (see docs/unified-flow.md for full details & rationale):
 //   Phase 0 (Pre-Place) : RemoveBuffers

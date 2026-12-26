@@ -86,7 +86,7 @@ Output Routed DEF + Verilog + Structured Telemetry JSON
 ```text
 ecc-placeopt/
 ├── CMakeLists.txt                   # C++20 build, v0.1.0, EccTools & LibTorch wiring
-├── LICENSE / NOTICE                 # Apache-2.0 & third-party attribution notices
+├── LICENSE / NOTICE                 # MIT License & third-party attribution notices
 ├── flake.nix / flake.lock           # Reproducible Nix devShell & package derivation
 ├── cmake/                           # Kernel isolation, InstallPackage.cmake, Python-free audits
 ├── include/ecc_placeopt/            # Public C++ headers (config, flows, analysis, parasitics, opt, clock, legalizer)

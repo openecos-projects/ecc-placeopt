@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native Wave 6 field-coupled midplace / post-GP repair & resynthesis bridge
 // backed directly by ieco::EcoSession + analysis::PhysicalFieldPort + ecc_opt
 // (replacing legacy 27k-LOC ops/rebuffer overlay engine).

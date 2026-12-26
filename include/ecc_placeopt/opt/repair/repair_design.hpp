@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native RepairDesign (DRV repair: max_slew, max_cap, max_fanout, long-wire
 // buffering) replacing OpenROAD rsz::RepairDesign:
 //   - Supports pre_placement / post_placement / post_gr modes

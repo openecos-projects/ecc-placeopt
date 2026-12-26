@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Native transactional local cone evaluator replacing OpenROAD/OpenDB-coupled
 // LocalConeEvaluator. Coordinates:
 //   - ieco::EcoTransaction (nested O(1) rollback)

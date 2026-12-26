@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Standalone flow-wide 3D congestion-aware CapTable parasitic model:
 //   - Generic `.captbl` parser (PROCESS_VARIATION + BASIC_CAP_TABLE)
 //     with zero PDK- or metal-stack-specific hardcodes

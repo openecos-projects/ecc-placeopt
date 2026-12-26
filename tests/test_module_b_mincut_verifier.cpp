@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Phase 2 Module B Verification Suite (Anchored Net-Boundary Dinic + Virtual-Center
 // Star PCG + CPU-only DesignViewFastEgrEvaluator + Symmetric Pre-MidSens Identity-Arm Verifier):
 //   Test 1: Exact PI/PO hypergraph gadget min-cut verification (counts multi-fanout unique PI & PO

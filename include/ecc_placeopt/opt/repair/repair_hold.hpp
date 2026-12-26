@@ -76,6 +76,7 @@ struct RepairHoldResult {
   uint32_t tier_fallbacks = 0;
   uint32_t slew_rollbacks = 0;
   uint32_t setup_rollbacks = 0;
+  uint32_t hold_reg_rollbacks = 0;
   uint32_t hold_no_gain_rollbacks = 0;
   uint32_t disp_rollbacks = 0;
   uint32_t shared_insertions = 0;
@@ -268,6 +269,18 @@ inline bool physHoldReg2RegViolated(float initial_raw_r2r_wns_s, float initial_g
   const float drop = is_tradeoff ? std::max(allowed_tradeoff_drop_s, eff_tol) : eff_tol;
   const float masked_floor = std::min(initial_raw_r2r_wns_s, setup_margin_s) - drop;
   return cur_raw_r2r_wns_s < masked_floor;
+}
+
+/// Tolerance for pass-level post-GR refresh `reg2reg` setup guard:
+/// stays strict (`base_tol_s`, >= 1.5 ps) on tight/negative setup chips to protect Fmax, while
+/// scaling modestly up to 15 ps on chips with wide positive setup headroom (e.g. +6.8 ns) so
+/// ~2 ps 3D GR wire-detour noise never rolls back an entire `--hold-margin` cushion pass.
+inline float computePostGrPassR2rTol(float initial_raw_r2r_wns_s, float base_tol_s = 1.5e-12f) {
+  const float base = std::max(base_tol_s, 1.5e-12f);
+  if (!std::isfinite(initial_raw_r2r_wns_s) || initial_raw_r2r_wns_s <= 0.0f) {
+    return base;
+  }
+  return std::max(base, std::min(15.0e-12f, 0.02f * initial_raw_r2r_wns_s));
 }
 
 /// Authoritative physical sign classification for hold slack (astra_report_8 §7.5):

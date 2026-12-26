@@ -2142,6 +2142,359 @@ set_input_delay 0.500 -clock clk [get_ports d_in]
   }
 }
 
+void testHighFanoutSiblingHoldAndPassR2rTol() {
+  // (a) Pure helper check for post-GR refresh reg2reg setup jitter tolerance.
+  using ecc_placeopt::opt::detail::computePostGrPassR2rTol;
+  using ecc_placeopt::opt::detail::physHoldReg2RegViolated;
+  check(std::abs(computePostGrPassR2rTol(40e-12f, 1.5e-12f) - 1.5e-12f) < 1e-15f,
+        "tight +40ps chip must keep strict 1.5ps post-GR r2r tolerance");
+  check(std::abs(computePostGrPassR2rTol(-50e-12f, 1.5e-12f) - 1.5e-12f) < 1e-15f,
+        "negative setup chip must keep strict 1.5ps post-GR r2r tolerance");
+  check(std::abs(computePostGrPassR2rTol(6800e-12f, 1.5e-12f) - 15.0e-12f) < 1e-15f,
+        "wide +6.8ns setup chip must scale post-GR r2r jitter tolerance up to 15ps");
+  check(!physHoldReg2RegViolated(
+            /*initial_raw_r2r=*/6800e-12f, /*initial_global=*/0.0f,
+            /*cur_raw_r2r=*/6796e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+            /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
+            computePostGrPassR2rTol(6800e-12f, 1.5e-12f)),
+        "4ps GR wire jitter on +6.8ns chip must not roll back a hold-cushion pass");
+  check(physHoldReg2RegViolated(
+            /*initial_raw_r2r=*/40e-12f, /*initial_global=*/0.0f,
+            /*cur_raw_r2r=*/36e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+            /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
+            computePostGrPassR2rTol(40e-12f, 1.5e-12f)),
+        "4ps erosion on tight +40ps chip must still be rejected");
+
+  // (b) Live netlist regression: 1 launch FF driving 12 widely-spaced capture FFs (spanning >120um,
+  //     so spatial clustering splits the net into multiple sibling HoldPlans) with ample setup
+  //     headroom (+15ns) and strong hold violations on all 12 capture FFs. Partial buffering
+  //     reduces driver load cap; RepairHold must close all 12 endpoints cleanly with 0 setup
+  //     rollbacks and hold_wns >= 0!
+  namespace fs = std::filesystem;
+  const fs::path tmp =
+      fs::temp_directory_path() / ("p0_high_fanout_sibling_hold_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  try {
+    const fs::path tlef = tmp / "tech.lef";
+    const fs::path clef = tmp / "cells.lef";
+    const fs::path lib = tmp / "cells.lib";
+    const fs::path sdc = tmp / "top.sdc";
+    const fs::path def = tmp / "top.def";
+    const fs::path cfg = tmp / "db.json";
+
+    {
+      std::ofstream out(tlef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SIZE 1.0 BY 10.0 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M2
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(clef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO DFF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.0 BY 10.0 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.5 1.0 1.5 2.0 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.5 4.0 1.5 5.0 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.5 4.0 3.5 5.0 ; END
+  END Q
+END DFF_X1
+MACRO BUF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 2.0 1.8 3.0 ; END
+  END Y
+END BUF_X1
+MACRO DLY_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.2 2.0 2.8 3.0 ; END
+  END Y
+END DLY_X1
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(lib);
+      // Give DFF_X1/Q a strong load-dependent delay so disconnecting half the sinks speeds up
+      // remaining sibling FFs by > 10ps (reproducing Bstage's high-fanout register-file net!).
+      out << R"(library(sib_hold_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  pulling_resistance_unit : "1kohm";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.001, 0.2");
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition;
+    variable_2 : related_pin_transition;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.01, 0.5");
+  }
+  cell(DFF_X1) {
+    area : 40.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.005; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.010;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+        fall_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2x2) { values("0.22, 0.22", "0.22, 0.22"); }
+        fall_constraint(c2x2) { values("0.22, 0.22", "0.22, 0.22"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.5;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(t2x2) { values("0.04, 0.16", "0.05, 0.17"); }
+        cell_fall(t2x2) { values("0.04, 0.16", "0.05, 0.17"); }
+        rise_transition(t2x2) { values("0.02, 0.08", "0.03, 0.09"); }
+        fall_transition(t2x2) { values("0.02, 0.08", "0.03, 0.09"); }
+      }
+    }
+  }
+  cell(BUF_X1) {
+    area : 20.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.2;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.06, 0.10", "0.07, 0.11"); }
+        cell_fall(t2x2) { values("0.06, 0.10", "0.07, 0.11"); }
+        rise_transition(t2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+        fall_transition(t2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+      }
+    }
+  }
+  cell(DLY_X1) {
+    area : 30.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.2;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.14, 0.18", "0.15, 0.19"); }
+        cell_fall(t2x2) { values("0.14, 0.18", "0.15, 0.19"); }
+        rise_transition(t2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+        fall_transition(t2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+      }
+    }
+  }
+}
+)";
+    }
+    {
+      std::ofstream out(sdc);
+      out << "create_clock -name clk -period 20.0 [get_ports clk]\n";
+      out << "set_input_delay 1.0 -clock clk [get_ports in_d]\n";
+      out << "set_output_delay 1.0 -clock clk [get_ports out_q]\n";
+    }
+    {
+      std::ofstream out(def);
+      out << "VERSION 5.8 ;\n"
+          << "DIVIDERCHAR \"/\" ;\n"
+          << "BUSBITCHARS \"[]\" ;\n"
+          << "DESIGN sib_hold_top ;\n"
+          << "UNITS DISTANCE MICRONS 1000 ;\n"
+          << "DIEAREA ( 0 0 ) ( 240000 120000 ) ;\n";
+      for (int r = 0; r < 10; ++r) {
+        out << "ROW r" << r << " core 0 " << (r * 10000) << " N DO 240 BY 1 STEP 1000 0 ;\n";
+      }
+      out << "PINS 3 ;\n"
+          << "  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 50000 ) N ;\n"
+          << "  - in_d + NET in_d + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 10000 ) N ;\n"
+          << "  - out_q + NET out_q + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 239000 50000 ) N ;\n"
+          << "END PINS\n"
+          << "COMPONENTS 13 ;\n"
+          << "  - ff_launch DFF_X1 + PLACED ( 10000 50000 ) N ;\n";
+      for (int i = 0; i < 12; ++i) {
+        // Space capture FFs 35um apart horizontally across 3 rows so spatial clustering (25um)
+        // produces multiple sibling HoldPlans on the same net `bus_n`.
+        const int x = 20000 + (i % 6) * 35000;
+        const int y = (i / 6) * 40000 + 20000;
+        out << "  - ff_cap_" << i << " DFF_X1 + PLACED ( " << x << " " << y << " ) N ;\n";
+      }
+      out << "END COMPONENTS\n"
+          << "NETS 4 ;\n"
+          << "  - clk ( PIN clk ) ( ff_launch CK )";
+      for (int i = 0; i < 12; ++i) out << " ( ff_cap_" << i << " CK )";
+      out << " ;\n"
+          << "  - in_d ( PIN in_d ) ( ff_launch D ) ;\n"
+          << "  - bus_n ( ff_launch Q )";
+      for (int i = 0; i < 12; ++i) out << " ( ff_cap_" << i << " D )";
+      out << " ;\n"
+          << "  - out_q ( PIN out_q ) ( ff_cap_0 Q ) ;\n"
+          << "END NETS\n"
+          << "END DESIGN\n";
+    }
+    {
+      std::ofstream out(cfg);
+      out << "{\n"
+          << "  \"INPUT\": {\n"
+          << "    \"tech_lef_path\": \"" << tlef.string() << "\",\n"
+          << "    \"lef_paths\": [\"" << clef.string() << "\"],\n"
+          << "    \"def_path\": \"" << def.string() << "\",\n"
+          << "    \"lib_paths\": [\"" << lib.string() << "\"],\n"
+          << "    \"sdc_path\": \"" << sdc.string() << "\"\n"
+          << "  }\n"
+          << "}\n";
+    }
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg, "", ""}), "sib_hold initConfig");
+    check(ecc_placeopt_native::initTechLef(tlef), "sib_hold initTechLef");
+    check(ecc_placeopt_native::initLef({clef}), "sib_hold initLef");
+    check(ecc_placeopt_native::readDef(def), "sib_hold readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "sib_hold attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "sib_hold test requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib.string()};
+    ocfg.min_lib_paths = {lib.string()};
+    ocfg.sdc_path = sdc.string();
+    ocfg.top_module_name = "sib_hold_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "sib_hold attach OpenSTA");
+    auto& dv = sess.design();
+    auto& tv = sess.timing();
+
+    ecc_placeopt::analysis::ParasiticEstimator parasitics(dv, tv, nullptr);
+    parasitics.estimateAllPlacementRc();
+    tv.updateIncremental();
+    const auto m_before = tv.globalMetrics();
+    check(m_before.hold_wns < -50.0e-12f,
+          "expected strong negative hold on 12-sink sibling bus before repair");
+
+    ecc_placeopt::legalizer::IncrementalAbacus abacus;
+    check(abacus.init(dv), "sib_hold IncrementalAbacus init");
+    const auto scale = ecc_placeopt::analysis::TechDesignScale::calibrate(dv, tv);
+
+    ecc_placeopt::opt::RepairHoldOptions hopts;
+    hopts.hold_margin_s = 30.0e-12f;
+    hopts.max_passes = 3;
+    hopts.max_buffer_percent = 3.0;
+    hopts.zero_area_first = false;
+    const auto rh = ecc_placeopt::opt::runRepairHold(sess, parasitics, scale, &abacus, hopts);
+    const auto m_after = tv.globalMetrics();
+    const auto m_after_det = tv.globalMetricsDetailed();
+
+    check(rh.inserted_buffers >= 2u,
+          "runRepairHold must insert buffers for multi-cluster high-fanout sibling net");
+    check(rh.setup_rollbacks == 0u,
+          "high-fanout sibling hold repair with +15ns setup slack must have 0 setup rollbacks");
+    check(m_after.hold_wns >= 0.0f && m_after_det.raw_hold_wns >= 25.0e-12f,
+          "all 12 sibling capture FFs must close hold cleanly with positive margin");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] high-fanout sibling hold & pass r2r tol: bufs=" << rh.inserted_buffers
+              << " rb(setup=" << rh.setup_rollbacks << ",hold_reg=" << rh.hold_reg_rollbacks
+              << ") hold_wns=" << (m_before.hold_wns * 1e12f) << "->"
+              << (m_after_det.raw_hold_wns * 1e12f) << "ps\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2158,6 +2511,7 @@ int main() {
     testDaboulHeldEdgeWeightsAndRound2Options();
     testV13Track4HfnClockAndAreaReserve();
     testMacroHoldEndpointAndWideHaloDisp();
+    testHighFanoutSiblingHoldAndPassR2rTol();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

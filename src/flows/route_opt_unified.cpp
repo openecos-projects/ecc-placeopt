@@ -2564,7 +2564,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //   (c) If any DRV buffers were inserted, re-route & run a quick surgical post-DRV setup
     //       polish so any critical-path DRV buffer gets upsized cleanly instead of stalling WNS!
     {
-      const auto pre_77_m = session.timing().globalMetrics();
+      const auto pre_77_m_det = session.timing().globalMetricsDetailed();
+      const auto& pre_77_m = pre_77_m_det.metrics;
+      const float pre_77_raw_hold =
+          std::isfinite(pre_77_m_det.raw_hold_wns) ? pre_77_m_det.raw_hold_wns : pre_77_m.hold_wns;
       const float pre_77_hold_floor = std::min(pre_77_m.hold_wns, 0.0f) - 10e-12f;
       bool any_drv_edit = false;
       bool rd_up_77a_committed = false;
@@ -3075,16 +3078,37 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           }
         }
       }
-      // If mandatory real DRV repair re-opened Hold, run a surgical post-7.7 Hold recovery pass!
+      // If mandatory real DRV repair or 7.7c structural risk buffering re-opened Hold (or eroded
+      // requested positive hold_margin_s), run a surgical post-7.7 Hold recovery pass!
+      const auto post_77_m_det = session.timing().globalMetricsDetailed();
+      const auto& post_77_m = post_77_m_det.metrics;
+      const float post_77_raw_hold = std::isfinite(post_77_m_det.raw_hold_wns)
+                                         ? post_77_m_det.raw_hold_wns
+                                         : post_77_m.hold_wns;
+      const bool need_post_77_neg_hold =
+          post_77_m.hold_wns < std::min(pre_77_m.hold_wns, 0.0f) - 1e-12f;
+      const bool need_post_77_margin_hold =
+          (cfg.hold_margin_s > 0.0f) &&
+          (post_77_raw_hold < std::min(pre_77_raw_hold, cfg.hold_margin_s) - 5e-12f);
       if (cfg.enable_hold_repair && any_drv_edit &&
-          session.timing().globalMetrics().hold_wns < std::min(pre_77_m.hold_wns, 0.0f) - 5e-12f) {
+          (need_post_77_neg_hold || need_post_77_margin_hold)) {
         abacus.init(session.design());
+        const double cur_util_77 = computePostGrUtil();
+        const double cur_ovf_77 = liveGrOverflow();
+        const bool clean_for_margin_77 = (cur_util_77 < opt_limit && cur_ovf_77 < 500.0);
         opt::RepairHoldOptions rh2_opts;
-        rh2_opts.hold_margin_s = 0.0f;
+        rh2_opts.hold_margin_s =
+            clean_for_margin_77
+                ? ((cur_util_77 >= 0.945) ? std::min(cfg.hold_margin_s, 30e-12f)
+                                          : cfg.hold_margin_s)
+                : 0.0f;
         rh2_opts.setup_margin_s = cfg.setup_margin_s;
-        rh2_opts.max_passes = 1;
-        rh2_opts.max_buffers_per_pass = 64;
+        rh2_opts.max_passes = 2;
+        rh2_opts.max_buffers_per_pass = 128;
         rh2_opts.max_utilization = std::min(cfg.max_utilization, 0.965);
+        rh2_opts.positive_margin_max_utilization = opt_limit;
+        rh2_opts.include_wider_hold_buffers = (cur_ovf_77 < 2000.0);
+        rh2_opts.extra_site_radius_rows = 12;
         rh2_opts.respect_dont_use = cfg.respect_dont_use;
         rh2_opts.respect_dont_touch = cfg.respect_dont_touch;
         opt::RepairHoldResult rh2;

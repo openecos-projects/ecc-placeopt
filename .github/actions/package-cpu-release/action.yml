@@ -60,7 +60,7 @@ runs:
 
     - name: Restore Boost 1.91.0 headers cache
       id: boost-cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: .deps/boost-1.91.0
         key: boost-1.91.0-headers-manylinux_2_34-x86_64
@@ -87,9 +87,17 @@ runs:
         ./bootstrap.sh --prefix="$boost_prefix"
         ./b2 -j"$(nproc)" --with-headers install
 
+    - name: Save Boost 1.91.0 headers cache
+      if: steps.boost-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: .deps/boost-1.91.0
+        key: boost-1.91.0-headers-manylinux_2_34-x86_64
+
     - name: Restore CUDD 3.0.0 cache
       id: cudd-cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: .deps/cudd-3.0.0
         key: cudd-3.0.0-pic-manylinux_2_34-x86_64
@@ -115,9 +123,51 @@ runs:
         test -f "${cudd_prefix}/lib/libcudd.a"
         test -f "${cudd_prefix}/include/cudd.h"
 
+    - name: Save CUDD 3.0.0 cache
+      if: steps.cudd-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: .deps/cudd-3.0.0
+        key: cudd-3.0.0-pic-manylinux_2_34-x86_64
+
+    - name: Restore Berkeley ABC source cache
+      id: abc-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: .deps/abc-d527cfab
+        key: berkeley-abc-d527cfab4ad731b767ea0a2be2021d920d3afece
+
+    - name: Download Berkeley ABC source
+      if: steps.abc-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        abc_rev="d527cfab4ad731b767ea0a2be2021d920d3afece"
+        abc_sha256="0cbf538e60d0303d0e00360d8973aaad7dae198954bed6e34cc31c9a13b3f802"
+        dest="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        curl --fail --location --retry 3 --output "${tmp_dir}/abc.tar.gz" \
+          "https://github.com/berkeley-abc/abc/archive/${abc_rev}.tar.gz"
+        echo "${abc_sha256}  ${tmp_dir}/abc.tar.gz" | sha256sum --check --status
+        tar -xzf "${tmp_dir}/abc.tar.gz" -C "$dest" --strip-components=1
+        test -f "${dest}/CMakeLists.txt"
+
+    - name: Save Berkeley ABC source cache
+      if: steps.abc-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: .deps/abc-d527cfab
+        key: berkeley-abc-d527cfab4ad731b767ea0a2be2021d920d3afece
+
     - name: Restore LibTorch CPU cache
       id: torch-cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: .deps/libtorch-cpu-${{ inputs.torch_version }}
         key: libtorch-cpu-${{ inputs.torch_version }}-linux-x86_64
@@ -139,6 +189,14 @@ runs:
         mv "${tmp_dir}/libtorch/"* "$dest/"
         test -f "${dest}/share/cmake/Torch/TorchConfig.cmake"
 
+    - name: Save LibTorch CPU cache
+      if: steps.torch-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: .deps/libtorch-cpu-${{ inputs.torch_version }}
+        key: libtorch-cpu-${{ inputs.torch_version }}-linux-x86_64
+
     - name: Resolve ecc-tools commit
       id: ecctools-ref
       shell: bash
@@ -153,7 +211,7 @@ runs:
 
     - name: Restore built EccToolsPlaceopt cache
       id: ecctools-cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: |
           .deps/ecc-tools-src
@@ -196,6 +254,16 @@ runs:
         cmake --build "$bld_dir" --target placedb_dump -j "$(nproc)"
         test -f "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
 
+    - name: Save built EccToolsPlaceopt cache
+      if: steps.ecctools-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          .deps/ecc-tools-src
+          .deps/ecc-tools-build
+        key: ecctools-placeopt-opensta-on-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
     - name: Configure and build ecc-placeopt (Release CPU)
       shell: bash
       env:
@@ -203,6 +271,7 @@ runs:
       run: |
         set -euo pipefail
         boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+        abc_src="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
         torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${{ inputs.torch_version }}/share/cmake/Torch"
         ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
         git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -213,6 +282,7 @@ runs:
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+          -DECC_PLACEOPT_ABC_SOURCE_DIR="$abc_src" \
           -DTorch_DIR="$torch_dir" \
           -DEccToolsPlaceopt_DIR="$ecctools_dir" \
           -DECC_PLACEOPT_ENABLE_CUDA=OFF \

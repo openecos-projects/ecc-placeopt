@@ -183,7 +183,7 @@ jobs:
           set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential gcc-12 g++-12 ninja-build bison flex pkg-config patchelf \
+            build-essential gcc-12 g++-12 ninja-build bison flex libfl-dev pkg-config patchelf \
             ca-certificates curl git unzip bzip2 tar \
             libcairo2-dev libeigen3-dev libgflags-dev libgoogle-glog-dev \
             libgmp-dev libhwloc-dev libtbb-dev libunwind-dev libcurl4-openssl-dev \
@@ -197,7 +197,7 @@ jobs:
 
       - name: Restore Boost 1.91.0 headers cache
         id: boost-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .deps/boost-1.91.0
           key: boost-1.91.0-headers-ubuntu2204-x86_64
@@ -223,9 +223,17 @@ jobs:
           ./bootstrap.sh --prefix="$boost_prefix"
           ./b2 -j"$(nproc)" --with-headers install
 
+      - name: Save Boost 1.91.0 headers cache
+        if: steps.boost-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .deps/boost-1.91.0
+          key: boost-1.91.0-headers-ubuntu2204-x86_64
+
       - name: Restore CUDD 3.0.0 cache (Ubuntu 22.04)
         id: cudd-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .deps/cudd-3.0.0
           key: cudd-3.0.0-pic-ubuntu2204-gcc12-x86_64
@@ -250,9 +258,50 @@ jobs:
           test -f "${cudd_prefix}/lib/libcudd.a"
           test -f "${cudd_prefix}/include/cudd.h"
 
+      - name: Save CUDD 3.0.0 cache (Ubuntu 22.04)
+        if: steps.cudd-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .deps/cudd-3.0.0
+          key: cudd-3.0.0-pic-ubuntu2204-gcc12-x86_64
+
+      - name: Restore Berkeley ABC source cache
+        id: abc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .deps/abc-d527cfab
+          key: berkeley-abc-d527cfab4ad731b767ea0a2be2021d920d3afece
+
+      - name: Download Berkeley ABC source
+        if: steps.abc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          abc_rev="d527cfab4ad731b767ea0a2be2021d920d3afece"
+          abc_sha256="0cbf538e60d0303d0e00360d8973aaad7dae198954bed6e34cc31c9a13b3f802"
+          dest="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          curl --fail --location --retry 3 --output "${tmp_dir}/abc.tar.gz" \
+            "https://github.com/berkeley-abc/abc/archive/${abc_rev}.tar.gz"
+          echo "${abc_sha256}  ${tmp_dir}/abc.tar.gz" | sha256sum --check --status
+          tar -xzf "${tmp_dir}/abc.tar.gz" -C "$dest" --strip-components=1
+          test -f "${dest}/CMakeLists.txt"
+
+      - name: Save Berkeley ABC source cache
+        if: steps.abc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .deps/abc-d527cfab
+          key: berkeley-abc-d527cfab4ad731b767ea0a2be2021d920d3afece
+
       - name: Restore LibTorch CUDA 12.8 cache
         id: torch-cuda-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .deps/libtorch-cu128-${{ env.TORCH_VERSION }}
           key: libtorch-cu128-${{ env.TORCH_VERSION }}-linux-x86_64
@@ -272,6 +321,14 @@ jobs:
           mv "${tmp_dir}/libtorch/"* "$dest/"
           test -f "${dest}/include/c10/cuda/impl/cuda_cmake_macros.h"
 
+      - name: Save LibTorch CUDA 12.8 cache
+        if: steps.torch-cuda-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .deps/libtorch-cu128-${{ env.TORCH_VERSION }}
+          key: libtorch-cu128-${{ env.TORCH_VERSION }}-linux-x86_64
+
       - name: Resolve ecc-tools commit
         id: ecctools-ref
         run: |
@@ -285,7 +342,7 @@ jobs:
 
       - name: Restore EccToolsPlaceopt cache (Ubuntu 22.04)
         id: ecctools-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             .deps/ecc-tools-src
@@ -327,10 +384,21 @@ jobs:
           cmake --build "$bld_dir" --target placedb_dump -j "$(nproc)"
           test -f "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
 
+      - name: Save EccToolsPlaceopt cache (Ubuntu 22.04)
+        if: steps.ecctools-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .deps/ecc-tools-src
+            .deps/ecc-tools-build
+          key: ecctools-placeopt-opensta-on-ubuntu2204-gcc12-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
       - name: Configure and compile CUDA kernels and binaries (compile-only check)
         run: |
           set -euo pipefail
           boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+          abc_src="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
           torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cu128-${TORCH_VERSION}/share/cmake/Torch"
           ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
           git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -345,6 +413,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+            -DECC_PLACEOPT_ABC_SOURCE_DIR="$abc_src" \
             -DTorch_DIR="$torch_dir" \
             -DEccToolsPlaceopt_DIR="$ecctools_dir" \
             -DECC_PLACEOPT_ENABLE_CUDA=ON \

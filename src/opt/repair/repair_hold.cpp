@@ -257,8 +257,6 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
   const float init_raw_setup_wns =
       std::isfinite(m0_det.raw_setup_wns) ? m0_det.raw_setup_wns : m0.setup_wns;
   const float init_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
-  const float eff_init_raw_setup_wns =
-      detail::effectiveRawSetupProtectionWns(init_raw_setup_wns, init_raw_r2r_wns);
   const bool has_pos_init_r2r = std::isfinite(init_raw_r2r_wns) && (init_raw_r2r_wns > 0.0f);
   const bool has_r2r_setup_guard = detail::hasReg2RegSetupGuard(init_raw_r2r_wns, init_setup_wns);
   const float r2r_guard_tol = std::max(global_wns_tol, 1.5e-12f);
@@ -529,15 +527,14 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         if (watched.empty()) continue;
 
         const bool cushion_only_ep = !ep_neg_hold;
-        const float eff_pre_setup_floor =
-            detail::holdCushionRawSetupFloor(pre_setup_floor, eff_init_raw_setup_wns,
-                                             cushion_only_ep, 15e-12f);
-        const float eff_post_base_floor =
-            detail::holdCushionRawSetupFloor(post_setup_floor, eff_init_raw_setup_wns,
-                                             cushion_only_ep, 2e-12f);
-
         const auto base = za_eval.measureCone(watched, local_nets);
         if (!std::isfinite(base.cone_worst_slack)) continue;
+        const float eff_pre_setup_floor = detail::holdCushionPinSetupFloor(
+            pre_setup_floor, base.cone_worst_slack, init_raw_setup_wns, init_raw_r2r_wns,
+            cushion_only_ep, 15e-12f);
+        const float eff_post_base_floor = detail::holdCushionPinSetupFloor(
+            post_setup_floor, base.cone_worst_slack, init_raw_setup_wns, init_raw_r2r_wns,
+            cushion_only_ep, 2e-12f);
         const bool safe_setup_headroom = (base.cone_worst_slack >= eff_pre_setup_floor);
         // Zero-area slower-VT tradeoff on non-WNS negative-setup paths (0.0ps WNS loss,
         // 0 buffers, strictly same-width slower-VT only!) when repairing residual negative hold:
@@ -1127,8 +1124,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   const float initial_raw_setup_wns =
       std::isfinite(m0_det_main.raw_setup_wns) ? m0_det_main.raw_setup_wns : m0.setup_wns;
   const float initial_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
-  const float eff_initial_raw_setup_wns =
-      detail::effectiveRawSetupProtectionWns(initial_raw_setup_wns, initial_raw_r2r_wns);
   const bool has_pos_initial_r2r =
       std::isfinite(initial_raw_r2r_wns) && (initial_raw_r2r_wns > 0.0f);
   const bool has_r2r_setup_guard =
@@ -1207,6 +1202,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     std::vector<ieco::PinId> loads;
     std::vector<ieco::PinId> orig_eps;
     bool is_upstream = false;
+    bool is_shared_cut = false;
     bool is_tradeoff = false;
     bool fixes_wns_cliff = false;
     double score = 0.0;
@@ -1244,6 +1240,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             ? std::min(eff_max_bufs, pass_buf_start + opts.max_buffers_per_pass)
             : eff_max_bufs;
     std::unordered_set<ieco::PinId> quarantined_pins;
+    std::unordered_set<ieco::NetId> quarantined_shared_nets;
     std::unordered_set<ieco::NetId> pass_dirty_gr_nets;
     uint32_t pass_rb_zone1 = 0;
     uint32_t pass_rb_upstream = 0;
@@ -1310,9 +1307,12 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
 
       const float base_tight_setup_thresh =
           std::max(opts.setup_margin_s, 0.0f) + 1.15f * min_tier_late_d + 15e-12f;
-      const float tight_setup_thresh = detail::holdCushionRawSetupFloor(
-          base_tight_setup_thresh, eff_initial_raw_setup_wns, !has_active_neg_hold,
-          1.15f * min_tier_late_d + 15e-12f);
+      const float tight_extra_margin = 1.15f * min_tier_late_d + 15e-12f;
+      auto tightSetupThreshForPin = [&](float pin_setup_s) -> float {
+        return detail::holdCushionPinSetupFloor(base_tight_setup_thresh, pin_setup_s,
+                                                initial_raw_setup_wns, initial_raw_r2r_wns,
+                                                !has_active_neg_hold, tight_extra_margin);
+      };
 
       // Recursive 1..3-hop Upstream Short-Branch Isolation through single-output
       // combinational merge gates (fanout <= 4) with sibling-cap verification.
@@ -1354,7 +1354,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           }
           if (dv.pinDir(ip) != ieco::PinDir::kInput || tv.isClockPin(ip)) continue;
           const float ih = tv.pinWorstSlack(ip, ieco::CornerMode::kEarly);
-          if (std::isfinite(ih) && ih < eff_hold_target + 2.0e-12f) {
+          if (detail::isHoldUpstreamEdgeViolating(ih, eff_hold_target)) {
             viol_inputs.push_back(ip);
           }
         }
@@ -1371,8 +1371,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           const float in_cap = std::max(0.0f, tv.pinInputCap(in_p));
           std::unordered_set<ieco::PinId> sk{in_p};
           const bool has_headroom =
-              std::isfinite(in_late) &&
-              in_late >= std::max(tight_setup_thresh, ep_setup + 60e-12f) &&
+              !quarantined_pins.count(in_p) && std::isfinite(in_late) &&
+              in_late >= std::max(tightSetupThreshForPin(in_late), ep_setup + 60e-12f) &&
               siblingSafeForBuf(in_net, sk, trade_bc, in_cap, cur_setup_wns);
           if (has_headroom) {
             out_cut.push_back(in_p);
@@ -1438,7 +1438,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         if (!seen_targets.insert(ep).second) continue;
 
         const float ep_setup = tv.pinWorstSlack(ep, ieco::CornerMode::kLate);
-        const bool is_zone1 = !std::isfinite(ep_setup) || (ep_setup >= tight_setup_thresh);
+        const bool is_zone1 =
+            !std::isfinite(ep_setup) || (ep_setup >= tightSetupThreshForPin(ep_setup));
         if (is_zone1) {
           auto& vec = zone1_by_net[ep_net];
           if (vec.empty()) zone1_net_order.push_back(ep_net);
@@ -1467,9 +1468,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
 
         // Fallback: if setup slack still allows finest tier without violating setup_margin_s
         // (and unclamped raw setup WNS in cushion-only mode!), keep in Zone-1 with finest tier.
-        const float fallback_setup_thresh = detail::holdCushionRawSetupFloor(
-            opts.setup_margin_s + min_tier_late_d * 0.85f, eff_initial_raw_setup_wns,
-            !has_active_neg_hold, min_tier_late_d + 5e-12f);
+        const float fallback_setup_thresh = detail::holdCushionPinSetupFloor(
+            opts.setup_margin_s + min_tier_late_d * 0.85f, ep_setup, initial_raw_setup_wns,
+            initial_raw_r2r_wns, !has_active_neg_hold, min_tier_late_d + 5e-12f);
         if (ep_setup >= fallback_setup_thresh) {
           auto& vec = zone1_by_net[ep_net];
           if (vec.empty()) zone1_net_order.push_back(ep_net);
@@ -1566,7 +1567,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           auto it = net_checked_ok.find(nid);
           if (it != net_checked_ok.end()) return it->second != 0;
           bool ok = false;
-          if (nid != ieco::kInvalidId && dv.isNetAlive(nid) && !dv.isClockNet(nid) &&
+          if (nid != ieco::kInvalidId && !quarantined_shared_nets.count(nid) &&
+              dv.isNetAlive(nid) && !dv.isClockNet(nid) &&
               !tv.isClockNet(nid) && !(opts.respect_dont_touch && dv.isDontTouchNet(nid))) {
             const ieco::PinId drv = dv.netDriverPin(nid);
             if (drv != ieco::kInvalidId && dv.isPinAlive(drv) && !dv.pinIsIoPort(drv)) {
@@ -1580,25 +1582,30 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 std::vector<ieco::PinId> sinks;
                 sinks.reserve(npins.size() - 1u);
                 float drv_late = tv.pinWorstSlack(drv, ieco::CornerMode::kLate);
-                if (std::isfinite(drv_late) && drv_late < tight_setup_thresh + 15e-12f) {
+                if (std::isfinite(drv_late) &&
+                    drv_late < tightSetupThreshForPin(drv_late) + 15e-12f) {
                   ok = false;
                 }
+                float min_sink_hold = std::numeric_limits<float>::infinity();
                 for (ieco::PinId p : npins) {
                   if (!ok) break;
                   if (p == drv || !dv.isPinAlive(p)) continue;
                   if (dv.pinDir(p) == ieco::PinDir::kInout || dv.pinIsIoPort(p) ||
-                      tv.isClockPin(p)) {
+                      tv.isClockPin(p) || quarantined_pins.count(p)) {
                     ok = false;
                     break;
                   }
                   const float sl = tv.pinWorstSlack(p, ieco::CornerMode::kLate);
-                  if (std::isfinite(sl) && sl < tight_setup_thresh) {
+                  if (std::isfinite(sl) && sl < tightSetupThreshForPin(sl)) {
                     ok = false;
                     break;
                   }
+                  const float sh = tv.pinWorstSlack(p, ieco::CornerMode::kEarly);
+                  if (std::isfinite(sh)) min_sink_hold = std::min(min_sink_hold, sh);
                   sinks.push_back(p);
                 }
-                if (ok && sinks.size() >= 2u) {
+                if (ok && sinks.size() >= 2u &&
+                    detail::isHoldUpstreamEdgeViolating(min_sink_hold, eff_hold_target)) {
                   cand_net_sinks.emplace(nid, std::move(sinks));
                 } else {
                   ok = false;
@@ -1639,7 +1646,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                   continue;
                 }
                 const float ih = tv.pinWorstSlack(ip, ieco::CornerMode::kEarly);
-                if (std::isfinite(ih) && ih < eff_hold_target + 2.0e-12f) {
+                if (detail::isHoldUpstreamEdgeViolating(ih, eff_hold_target)) {
                   q.emplace_back(ip, depth + 1u);
                 }
               }
@@ -1690,6 +1697,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           hp.loads = sinks;
           hp.orig_eps = uncov;
           hp.is_upstream = true;
+          hp.is_shared_cut = true;
           plans.push_back(std::move(hp));
           for (ieco::PinId ep : uncov) covered_by_shared_cut.insert(ep);
         }
@@ -1849,8 +1857,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         const float need_h = std::max(0.0f, tier_target_h - load_hold_before);
         const bool is_plan_cushion_only =
             !plan.is_tradeoff && !detail::isHoldViolating(load_hold_before);
-        const float plan_setup_floor = detail::holdCushionRawSetupFloor(
-            opts.setup_margin_s, eff_initial_raw_setup_wns, is_plan_cushion_only, 4.0e-12f);
+        const float plan_setup_floor = detail::holdCushionPinSetupFloor(
+            opts.setup_margin_s, load_setup_before, initial_raw_setup_wns, initial_raw_r2r_wns,
+            is_plan_cushion_only, 4.0e-12f);
         const float avail_s = std::isfinite(load_setup_before)
                                   ? (load_setup_before - plan_setup_floor)
                                   : std::numeric_limits<float>::infinity();
@@ -1955,6 +1964,17 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       };
 
       bool iter_progress = false;
+      bool shared_cut_rejected = false;
+      auto quarantinePlan = [&](const HoldPlan& plan, const std::vector<ieco::PinId>& loads) {
+        if (plan.is_shared_cut) {
+          quarantined_shared_nets.insert(plan.net);
+          for (ieco::PinId lp : loads) quarantined_pins.insert(lp);
+          shared_cut_rejected = true;
+          return;
+        }
+        for (ieco::PinId ep : plan.orig_eps) quarantined_pins.insert(ep);
+        for (ieco::PinId lp : loads) quarantined_pins.insert(lp);
+      };
 
       // Recursive batched executor with binary-split rollback on timing/slew failure.
       // Amortizes structural OpenSTA updateIncremental() over up to 64 net-disjoint buffers
@@ -1990,21 +2010,30 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
               if (pp.plan->fixes_wns_cliff) batch_fixes_wns_cliff = true;
             }
 
-            // Re-validate live loads & pre-buffer baselines right before this batch
+            // Re-validate live loads & pre-buffer baselines right before this batch.
+            // Allow multiple disjoint-load Zone-1 sibling clusters on the same high-fanout net
+            // in one atomic batch while keeping upstream/tradeoff plans net-unique.
             std::vector<PreparedPlan> active;
             active.reserve(batch.size());
             std::unordered_set<ieco::NetId> batch_nets;
+            std::unordered_set<ieco::PinId> batch_loads;
             for (auto& pp : batch) {
               if (!dv.isNetAlive(pp.plan->net)) continue;
-              if (!batch_nets.insert(pp.plan->net).second) continue;
+              const bool allow_same_net = !pp.plan->is_tradeoff && !pp.plan->is_upstream;
+              if (!allow_same_net && !batch_nets.insert(pp.plan->net).second) continue;
               std::vector<ieco::PinId> live;
               live.reserve(pp.plan->loads.size());
+              bool load_conflict = false;
               for (ieco::PinId lp : pp.plan->loads) {
                 if (dv.isPinAlive(lp) && dv.pinNet(lp) == pp.plan->net) {
+                  if (batch_loads.count(lp) > 0) {
+                    load_conflict = true;
+                    break;
+                  }
                   live.push_back(lp);
                 }
               }
-              if (live.empty()) continue;
+              if (load_conflict || live.empty()) continue;
               float lh_before = std::numeric_limits<float>::infinity();
               pp.per_load_before.clear();
               pp.per_load_before.reserve(live.size());
@@ -2021,9 +2050,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                         : (lh_before >= eff_hold_target))) {
                 continue;  // Already closed by earlier batch!
               }
-              pp.live_loads = std::move(live);
-              pp.load_hold_before = lh_before;
               if (pp.tier_idx < pp.tiers.size()) {
+                for (ieco::PinId lp : live) batch_loads.insert(lp);
+                pp.live_loads = std::move(live);
+                pp.load_hold_before = lh_before;
                 active.push_back(std::move(pp));
               }
             }
@@ -2273,8 +2303,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     pp.tier_idx = next_idx;
                     disp_fallback.push_back(std::move(pp));
                   } else {
-                    for (ieco::PinId ep : pp.plan->orig_eps) quarantined_pins.insert(ep);
-                    for (ieco::PinId lp : pp.live_loads) quarantined_pins.insert(lp);
+                    quarantinePlan(*pp.plan, pp.live_loads);
                   }
                   continue;
                 }
@@ -2352,8 +2381,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     pp.tier_idx = next_idx;
                     disp_fallback.push_back(std::move(pp));
                   } else {
-                    for (ieco::PinId ep : pp.plan->orig_eps) quarantined_pins.insert(ep);
-                    for (ieco::PinId lp : pp.live_loads) quarantined_pins.insert(lp);
+                    quarantinePlan(*pp.plan, pp.live_loads);
                   }
                   continue;
                 }
@@ -2806,8 +2834,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                   retry.push_back(std::move(pp));
                   executeHoldBatch(retry);
                 } else {
-                  for (ieco::PinId ep : pp.plan->orig_eps) quarantined_pins.insert(ep);
-                  for (ieco::PinId lp : pp.live_loads) quarantined_pins.insert(lp);
+                  quarantinePlan(*pp.plan, pp.live_loads);
                 }
               }
             }
@@ -2921,9 +2948,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           auto tiers = selectTiersForPlan(plan, live_loads, load_setup_before, load_hold_before,
                                           load_slew_before, total_load_cap, cur_g_setup);
           if (tiers.empty()) {
-            // No setup-safe tier exists for this plan: quarantine so tradeoff can unlock!
-            for (ieco::PinId ep : plan.orig_eps) quarantined_pins.insert(ep);
-            for (ieco::PinId lp : live_loads) quarantined_pins.insert(lp);
+            // No setup-safe tier exists for this plan: quarantine so fallback/tradeoff can unlock!
+            quarantinePlan(plan, live_loads);
             continue;
           }
 
@@ -2945,7 +2971,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         }
       }
 
-      if (!iter_progress) break;
+      if (!iter_progress && !shared_cut_rejected) break;
       tv.updateIncremental();
     }
 

@@ -2495,6 +2495,431 @@ END LIBRARY
   }
 }
 
+void testSharedUpstreamHoldMetEdgeNoDeadlock() {
+  using ecc_placeopt::opt::detail::holdCushionPinSetupFloor;
+  using ecc_placeopt::opt::detail::isHoldUpstreamEdgeViolating;
+
+  // 1. Unit checks on the strict upstream-edge violation filter.
+  check(isHoldUpstreamEdgeViolating(-0.1e-12f, 0.0f),
+        "strictly negative pin hold slack must be eligible when target is 0ps");
+  check(!isHoldUpstreamEdgeViolating(0.0f, 0.0f),
+        "0.0ps met pin must not be treated as violating when target is 0ps");
+  check(!isHoldUpstreamEdgeViolating(1.5e-12f, 0.0f),
+        "+1.5ps already-met shared control pin must not shadow violating endpoints");
+  check(!isHoldUpstreamEdgeViolating(std::numeric_limits<float>::quiet_NaN(), 0.0f),
+        "non-finite pin hold slack must never be eligible");
+  check(isHoldUpstreamEdgeViolating(50.0e-12f, 100.0e-12f),
+        "+50ps pin must be eligible when positive margin target is +100ps");
+  check(!isHoldUpstreamEdgeViolating(100.0e-12f, 100.0e-12f),
+        "+100ps pin must not be eligible when target is +100ps");
+
+  // 1b. Unit checks on per-pin cushion setup floor: IO-bounded pins strictly below
+  //     raw reg2reg WNS must be bounded by global raw setup WNS, not raw reg2reg WNS,
+  //     while reg2reg-frontier pins (>= raw reg2reg WNS) stay strictly protected.
+  const float base_fl = 50.0e-12f;
+  const float extra = 50.0e-12f;
+  const float g_wns = 55.0e-12f;
+  const float r2r_wns = 2950.0e-12f;
+  check(holdCushionPinSetupFloor(base_fl, 1980.0e-12f, g_wns, r2r_wns, true, extra) < 120.0e-12f,
+        "in2reg pin (+1980ps) below r2r WNS (+2950ps) must use global WNS floor, not r2r floor");
+  check(holdCushionPinSetupFloor(base_fl, 60.0e-12f, g_wns, r2r_wns, true, extra) >= 100.0e-12f,
+        "global-frontier pin (+60ps) must remain protected above global raw WNS");
+  check(holdCushionPinSetupFloor(base_fl, 2960.0e-12f, g_wns, r2r_wns, true, extra) >= 2995.0e-12f,
+        "reg2reg-frontier pin (+2960ps) must remain protected above raw reg2reg WNS");
+  check(std::abs(holdCushionPinSetupFloor(base_fl, 1980.0e-12f, g_wns, r2r_wns, false, extra) -
+                 base_fl) < 1e-15f,
+        "non-cushion (negative hold) mode must always return base floor");
+
+  // 2. End-to-end topology test: two combinational merge gates drive two separate Zone-1
+  //    violating endpoints (`hold ~= -100ps`, ample setup headroom), while both merge gates
+  //    share an upstream control net whose early hold slack is ALREADY MET in `[0, +2ps)`.
+  //    Shared upstream cut must NOT let the met control net shadow the violating endpoints!
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / "ecc_shared_up_met_hold_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  const fs::path tlef = tmp / "tech.lef";
+  const fs::path clef = tmp / "cells.lef";
+  const fs::path lib = tmp / "cells.lib";
+  const fs::path sdc = tmp / "top.sdc";
+  const fs::path def = tmp / "top.def";
+  const fs::path cfg = tmp / "db.json";
+
+  try {
+    {
+      std::ofstream out(tlef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SIZE 1.0 BY 10.0 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M2
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(clef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO DFF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.0 BY 10.0 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.5 1.0 1.5 2.0 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.5 4.0 1.5 5.0 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.5 4.0 3.5 5.0 ; END
+  END Q
+END DFF_X1
+MACRO AND2_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 5.0 0.8 6.0 ; END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 4.0 1.8 5.0 ; END
+  END Y
+END AND2_X1
+MACRO BUF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 2.0 1.8 3.0 ; END
+  END Y
+END BUF_X1
+MACRO DLY_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.2 2.0 2.8 3.0 ; END
+  END Y
+END DLY_X1
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(lib);
+      // Fast path: ff_fast/Q (0.04ns) + AND2/A->Y (0.04ns) = 0.08ns vs hold 0.18ns => -100ps.
+      // Shared control path: ff_ctrl/Q (0.04ns) + DLY_X1 (0.101ns) + AND2/B->Y (0.04ns)
+      // = 0.181ns vs hold 0.18ns => +1.0..+1.5ps (strictly inside [0, +2ps)!).
+      out << R"LIB(library(shared_up_met_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  pulling_resistance_unit : "1kohm";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.001, 0.2");
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition;
+    variable_2 : related_pin_transition;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.01, 0.5");
+  }
+  cell(DFF_X1) {
+    area : 40.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.005; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.004;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+        fall_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2x2) { values("0.18, 0.18", "0.18, 0.18"); }
+        fall_constraint(c2x2) { values("0.18, 0.18", "0.18, 0.18"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.5;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        cell_fall(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        rise_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+        fall_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+      }
+    }
+  }
+  cell(AND2_X1) {
+    area : 20.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(B) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "(A & B)";
+      max_capacitance : 0.2;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        cell_fall(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        rise_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+        fall_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+      }
+      timing() {
+        related_pin : "B";
+        cell_rise(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        cell_fall(t2x2) { values("0.04, 0.05", "0.04, 0.05"); }
+        rise_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+        fall_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+      }
+    }
+  }
+  cell(BUF_X1) {
+    area : 20.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.2;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.06, 0.07", "0.06, 0.07"); }
+        cell_fall(t2x2) { values("0.06, 0.07", "0.06, 0.07"); }
+        rise_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+        fall_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+      }
+    }
+  }
+  cell(DLY_X1) {
+    area : 30.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.2;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.1005, 0.1015", "0.1005, 0.1015"); }
+        cell_fall(t2x2) { values("0.1005, 0.1015", "0.1005, 0.1015"); }
+        rise_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+        fall_transition(t2x2) { values("0.02, 0.04", "0.02, 0.04"); }
+      }
+    }
+  }
+}
+)LIB";
+    }
+    {
+      std::ofstream out(sdc);
+      out << "create_clock -name clk -period 20.0 [get_ports clk]\n";
+      out << "set_input_delay 1.0 -clock clk [get_ports {in_d0 in_d1 in_c}]\n";
+      out << "set_output_delay 1.0 -clock clk [get_ports {out_q0 out_q1}]\n";
+    }
+    {
+      std::ofstream out(def);
+      out << "VERSION 5.8 ;\n"
+          << "DIVIDERCHAR \"/\" ;\n"
+          << "BUSBITCHARS \"[]\" ;\n"
+          << "DESIGN shared_up_top ;\n"
+          << "UNITS DISTANCE MICRONS 1000 ;\n"
+          << "DIEAREA ( 0 0 ) ( 120000 80000 ) ;\n";
+      for (int r = 0; r < 8; ++r) {
+        out << "ROW r" << r << " core 0 " << (r * 10000) << " N DO 120 BY 1 STEP 1000 0 ;\n";
+      }
+      out << "PINS 6 ;\n"
+          << "  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 40000 ) N ;\n"
+          << "  - in_d0 + NET in_d0 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 10000 ) N ;\n"
+          << "  - in_d1 + NET in_d1 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 20000 ) N ;\n"
+          << "  - in_c + NET in_c + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 30000 ) N ;\n"
+          << "  - out_q0 + NET out_q0 + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 119000 10000 ) N ;\n"
+          << "  - out_q1 + NET out_q1 + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 119000 20000 ) N ;\n"
+          << "END PINS\n"
+          << "COMPONENTS 8 ;\n"
+          << "  - ff_fast0 DFF_X1 + PLACED ( 10000 10000 ) N ;\n"
+          << "  - ff_fast1 DFF_X1 + PLACED ( 10000 30000 ) N ;\n"
+          << "  - ff_ctrl DFF_X1 + PLACED ( 10000 50000 ) N ;\n"
+          << "  - dly_ctrl DLY_X1 + PLACED ( 20000 50000 ) N ;\n"
+          << "  - g0 AND2_X1 + PLACED ( 30000 10000 ) N ;\n"
+          << "  - g1 AND2_X1 + PLACED ( 30000 30000 ) N ;\n"
+          << "  - ff_cap0 DFF_X1 + PLACED ( 50000 10000 ) N ;\n"
+          << "  - ff_cap1 DFF_X1 + PLACED ( 50000 30000 ) N ;\n"
+          << "END COMPONENTS\n"
+          << "NETS 12 ;\n"
+          << "  - clk ( PIN clk ) ( ff_fast0 CK ) ( ff_fast1 CK ) ( ff_ctrl CK ) ( ff_cap0 CK ) ( ff_cap1 CK ) ;\n"
+          << "  - in_d0 ( PIN in_d0 ) ( ff_fast0 D ) ;\n"
+          << "  - in_d1 ( PIN in_d1 ) ( ff_fast1 D ) ;\n"
+          << "  - in_c ( PIN in_c ) ( ff_ctrl D ) ;\n"
+          << "  - fast0_n ( ff_fast0 Q ) ( g0 A ) ;\n"
+          << "  - fast1_n ( ff_fast1 Q ) ( g1 A ) ;\n"
+          << "  - ctrl_pre ( ff_ctrl Q ) ( dly_ctrl A ) ;\n"
+          << "  - ctrl_shared ( dly_ctrl Y ) ( g0 B ) ( g1 B ) ;\n"
+          << "  - cap0_d ( g0 Y ) ( ff_cap0 D ) ;\n"
+          << "  - cap1_d ( g1 Y ) ( ff_cap1 D ) ;\n"
+          << "  - out_q0 ( PIN out_q0 ) ( ff_cap0 Q ) ;\n"
+          << "  - out_q1 ( PIN out_q1 ) ( ff_cap1 Q ) ;\n"
+          << "END NETS\n"
+          << "END DESIGN\n";
+    }
+    {
+      std::ofstream out(cfg);
+      out << "{\n"
+          << "  \"INPUT\": {\n"
+          << "    \"tech_lef_path\": \"" << tlef.string() << "\",\n"
+          << "    \"lef_paths\": [\"" << clef.string() << "\"],\n"
+          << "    \"def_path\": \"" << def.string() << "\",\n"
+          << "    \"lib_paths\": [\"" << lib.string() << "\"],\n"
+          << "    \"sdc_path\": \"" << sdc.string() << "\"\n"
+          << "  }\n"
+          << "}\n";
+    }
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg, "", ""}), "shared_up initConfig");
+    check(ecc_placeopt_native::initTechLef(tlef), "shared_up initTechLef");
+    check(ecc_placeopt_native::initLef({clef}), "shared_up initLef");
+    check(ecc_placeopt_native::readDef(def), "shared_up readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "shared_up attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "shared_up test requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib.string()};
+    ocfg.min_lib_paths = {lib.string()};
+    ocfg.sdc_path = sdc.string();
+    ocfg.top_module_name = "shared_up_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "shared_up attach OpenSTA");
+    auto& dv = sess.design();
+    auto& tv = sess.timing();
+
+    ecc_placeopt::analysis::ParasiticEstimator parasitics(dv, tv, nullptr);
+    parasitics.estimateAllPlacementRc();
+    tv.updateIncremental();
+
+    const ieco::NetId ctrl_net = dv.findNet("ctrl_shared");
+    check(ctrl_net != ieco::kInvalidId, "ctrl_shared net must exist");
+    float ctrl_min_h = std::numeric_limits<float>::infinity();
+    for (ieco::PinId p : dv.netPins(ctrl_net)) {
+      if (dv.pinDir(p) == ieco::PinDir::kInput) {
+        ctrl_min_h = std::min(ctrl_min_h, tv.pinWorstSlack(p, ieco::CornerMode::kEarly));
+      }
+    }
+    check(ctrl_min_h >= 0.0f && ctrl_min_h < 2.0e-12f,
+          "test fixture requires shared control net early slack in [0, +2ps)");
+    const auto m_before = tv.globalMetrics();
+    check(m_before.hold_wns < -80.0e-12f,
+          "test fixture requires strong negative hold on data endpoints");
+
+    ecc_placeopt::legalizer::IncrementalAbacus abacus;
+    check(abacus.init(dv), "shared_up IncrementalAbacus init");
+    const auto scale = ecc_placeopt::analysis::TechDesignScale::calibrate(dv, tv);
+
+    ecc_placeopt::opt::RepairHoldOptions hopts;
+    hopts.hold_margin_s = 0.0f;
+    hopts.enable_shared_upstream_cut = true;
+    hopts.max_passes = 2;
+    hopts.max_buffer_percent = 3.0;
+    hopts.zero_area_first = false;
+    const auto rh = ecc_placeopt::opt::runRepairHold(sess, parasitics, scale, &abacus, hopts);
+    const auto m_after = tv.globalMetrics();
+
+    check(rh.inserted_buffers >= 2u,
+          "met shared control net in [0, +2ps) must NOT deadlock Zone-1 hold buffering");
+    check(m_after.hold_wns >= 0.0f,
+          "both data endpoints must close hold cleanly (>= 0ps)");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] shared upstream met-edge no-deadlock: ctrl_h=" << (ctrl_min_h * 1e12f)
+              << "ps bufs=" << rh.inserted_buffers << " hold_wns=" << (m_before.hold_wns * 1e12f)
+              << "->" << (m_after.hold_wns * 1e12f) << "ps\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2512,6 +2937,7 @@ int main() {
     testV13Track4HfnClockAndAreaReserve();
     testMacroHoldEndpointAndWideHaloDisp();
     testHighFanoutSiblingHoldAndPassR2rTol();
+    testSharedUpstreamHoldMetEdgeNoDeadlock();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

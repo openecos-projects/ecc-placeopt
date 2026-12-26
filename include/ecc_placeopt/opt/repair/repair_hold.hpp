@@ -173,6 +173,31 @@ inline HoldBatchTnsGuards computeHoldBatchTnsGuards(float initial_setup_tns_s) {
 float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
                                bool is_cushion_only, float extra_margin_s = 2.0e-12f);
 
+/// Per-pin raw-setup protection floor for hold cushion buffering:
+/// Protects BOTH global positive setup headroom (`initial_raw_setup_wns_s`) AND positive
+/// `reg2reg` Fmax headroom (`initial_raw_r2r_wns_s`) WITHOUT falsely rejecting non-`reg2reg`
+/// (e.g. `in2reg`) pins whose late slack lies strictly below `initial_raw_r2r_wns_s`!
+/// By definition of `initial_raw_r2r_wns_s = min_{r2r} slack`, any pin with
+/// `pin_setup_s < initial_raw_r2r_wns_s` is governed by a non-`reg2reg` path group, so its
+/// relevant floor is `initial_raw_setup_wns_s` (while any `reg2reg` cone sharing the pin
+/// remains strictly guarded by `physHoldReg2RegViolated` at batch commit time).
+inline float holdCushionPinSetupFloor(float base_floor_s, float pin_setup_s,
+                                      float initial_raw_setup_wns_s,
+                                      float initial_raw_r2r_wns_s,
+                                      bool is_cushion_only,
+                                      float extra_margin_s = 2.0e-12f) {
+  if (!is_cushion_only) return base_floor_s;
+  float floor_s =
+      holdCushionRawSetupFloor(base_floor_s, initial_raw_setup_wns_s, true, extra_margin_s);
+  if (std::isfinite(initial_raw_r2r_wns_s) && initial_raw_r2r_wns_s > 0.0f &&
+      (!std::isfinite(pin_setup_s) || pin_setup_s >= initial_raw_r2r_wns_s - 1.0e-12f)) {
+    floor_s = std::max(
+        floor_s,
+        holdCushionRawSetupFloor(base_floor_s, initial_raw_r2r_wns_s, true, extra_margin_s));
+  }
+  return floor_s;
+}
+
 /// Compute the unclamped worst late slack across all constrained non-ICG sequential (`reg2reg`)
 /// endpoints. Prefers authoritative O(1) path-group metrics (`timing.groupMetrics().reg2reg`)
 /// so `in2reg` paths never pollute `reg2reg`, falling back to endpoint scan only on backends
@@ -301,6 +326,14 @@ inline HoldState classifyHoldSlack(float hold_slack_s, bool is_constrained = tru
 
 inline bool isHoldViolating(float hold_slack_s) {
   return classifyHoldSlack(hold_slack_s) == HoldState::kViolating;
+}
+
+/// Strict upstream-edge violation filter shared between upstream cut discovery and execution.
+/// Never admit pins with `pin_hold_s >= eff_hold_target_s` (e.g. a +1.9 ps already-met control
+/// input), because execution skips plans with `load_hold_before >= eff_hold_target_s` and a
+/// looser discovery threshold allows a met upstream net to shadow violating endpoints forever.
+inline bool isHoldUpstreamEdgeViolating(float pin_hold_s, float eff_hold_target_s) {
+  return std::isfinite(pin_hold_s) && (pin_hold_s < eff_hold_target_s);
 }
 
 /// Physical sign boundary (0.0s): any finite slack < 0.0s is HoldState::kViolating.

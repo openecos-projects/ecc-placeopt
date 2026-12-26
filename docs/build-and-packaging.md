@@ -127,3 +127,13 @@ Torch_DIR=/path/to/libtorch/share/cmake/Torch \
 EccToolsPlaceopt_DIR=/path/to/ecc-tools-build/EccToolsPlaceopt \
 ./tools/check.sh
 ```
+
+---
+
+## Automated GitHub Actions CI & Releases
+
+| Workflow | Triggers | Summary |
+| --- | --- | --- |
+| [`.github/workflows/commit-message.yml`](../.github/workflows/commit-message.yml) | `pull_request`, `merge_group` | Enforces Conventional Commits and no trailing subject full stop on every PR commit and the PR title via `.pre-commit-config.yaml`. |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `push` (`main`), `pull_request`, `workflow_dispatch` | Runs fast YAML/version/hygiene checks; builds `EccToolsPlaceopt` with `IECO_ENABLE_OPENSTA=ON` (cached) and `ecc-placeopt` Release CPU in `manylinux_2_34_x86_64` with `sccache`, executes full CTest, packages the portable tarball, and runs the portability (`0` `/nix/store` RPATHs, `0` `libpython`, MIT `LICENSE`, bundled `tcl8.6/init.tcl`) and sterile `env -i` `--version`/`--help`/OpenSTA notice + `Tcl_Init` smoke audit; runs a compile-only CUDA 12.8 (`ECC_PLACEOPT_ENABLE_CUDA=ON`, `IECO_ENABLE_OPENSTA=ON`) verification job on `main`, `workflow_dispatch`, or CUDA/CMake PR changes. |
+| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `push` tags `v*`, `workflow_dispatch` (`tag`) | Validates tag consistency against `CMakeLists.txt`, builds and audits `ecc-placeopt-<tag>-linux-x86_64-cpu.tar.gz` + `.sha256` via the shared composite action, generates changelog notes with `git-cliff` (`.github/cliff.toml`), and publishes or updates the GitHub Release. |

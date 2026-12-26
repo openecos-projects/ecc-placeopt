@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g., v0.1.0)
+        required: true
+        type: string
+      ecc_tools_ref:
+        description: Git ref of openecos-projects/ecc-tools
+        required: false
+        default: main
+
+permissions:
+  contents: write
+
+jobs:
+  check-version:
+    name: Check Tag & Version Consistency
+    runs-on: ubuntu-latest
+    outputs:
+      full_tag: ${{ steps.ver.outputs.full_tag }}
+      cmake_version: ${{ steps.ver.outputs.cmake_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify tag matches CMakeLists.txt version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            full_tag="${{ inputs.tag }}"
+          else
+            full_tag="${GITHUB_REF_NAME}"
+          fi
+          case "$full_tag" in
+            v[0-9]*) ;;
+            *)
+              echo "::error::Release tag must start with 'v<major>' (got '${full_tag}')"
+              exit 1
+              ;;
+          esac
+          cmake_ver="$(sed -n 's/^project(ecc-placeopt VERSION \([0-9A-Za-z._-]*\).*/\1/p' CMakeLists.txt)"
+          tag_core="${full_tag#v}"
+          tag_base="${tag_core%%-*}"
+          if [ "$tag_base" != "$cmake_ver" ]; then
+            echo "::error::Tag '${full_tag}' (base '${tag_base}') does not match CMakeLists.txt VERSION '${cmake_ver}'"
+            exit 1
+          fi
+          echo "full_tag=${full_tag}" >> "$GITHUB_OUTPUT"
+          echo "cmake_version=${cmake_ver}" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag ${full_tag} against CMakeLists.txt VERSION ${cmake_ver}"
+
+  build-cpu:
+    name: Build & Audit Portable CPU Release
+    needs: check-version
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_34_x86_64
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-version.outputs.full_tag }}
+          fetch-depth: 0
+
+      - name: Build, test, package, and audit CPU release
+        id: cpu
+        uses: ./.github/actions/package-cpu-release
+        with:
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'main' }}
+          run_tests: "true"
+          build_tarball: "true"
+          dist_dir: dist
+
+      - name: Align archive filename with release tag
+        run: |
+          set -euo pipefail
+          full_tag="${{ needs.check-version.outputs.full_tag }}"
+          expected_name="ecc-placeopt-${full_tag}-linux-x86_64-cpu"
+          actual_name="${{ steps.cpu.outputs.package_name }}"
+          mkdir -p dist-release
+          if [ "$actual_name" = "$expected_name" ]; then
+            cp "${{ steps.cpu.outputs.archive_path }}" "dist-release/${expected_name}.tar.gz"
+          else
+            repack_dir="$(mktemp -d)"
+            trap 'rm -rf "$repack_dir"' EXIT
+            tar -xzf "${{ steps.cpu.outputs.archive_path }}" -C "$repack_dir"
+            mv "${repack_dir}/${actual_name}" "${repack_dir}/${expected_name}"
+            tar -C "$repack_dir" -czf "dist-release/${expected_name}.tar.gz" "$expected_name"
+          fi
+          (
+            cd dist-release
+            sha256sum "${expected_name}.tar.gz" > "${expected_name}.tar.gz.sha256"
+            cat "${expected_name}.tar.gz.sha256"
+          )
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecc-placeopt-release-cpu
+          path: |
+            dist-release/*.tar.gz
+            dist-release/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - check-version
+      - build-cpu
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-version.outputs.full_tag }}
+          fetch-depth: 0
+
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ecc-placeopt-release-cpu
+          path: dist-release
+
+      - name: Verify artifact checksum
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum -c *.tar.gz.sha256
+
+      - name: Generate changelog with git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: --latest --output release-changelog.md
+          github_token: ${{ github.token }}
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+
+      - name: Compose release notes
+        run: |
+          set -euo pipefail
+          full_tag="${{ needs.check-version.outputs.full_tag }}"
+          archive="ecc-placeopt-${full_tag}-linux-x86_64-cpu.tar.gz"
+          {
+            cat release-changelog.md
+            echo ""
+            echo "## Artifacts"
+            echo ""
+            echo "- \`${archive}\`: Standalone portable Linux \`x86_64\` CPU archive (zero Python runtime dependency, bundled runtime libraries and Tcl 8.6 scripts)."
+            echo "- \`${archive}.sha256\`: SHA-256 checksum."
+            echo ""
+            echo "## Checksums"
+            echo ""
+            echo '```'
+            cat "dist-release/${archive}.sha256"
+            echo '```'
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          full_tag="${{ needs.check-version.outputs.full_tag }}"
+          archive="dist-release/ecc-placeopt-${full_tag}-linux-x86_64-cpu.tar.gz"
+          sha_file="${archive}.sha256"
+
+          prerelease_args=()
+          case "$full_tag" in
+            *-*) prerelease_args+=(--prerelease) ;;
+          esac
+
+          if gh release view "$full_tag" >/dev/null 2>&1; then
+            gh release upload "$full_tag" "$archive" "$sha_file" --clobber
+            gh release edit "$full_tag" \
+              --title "ecc-placeopt ${full_tag}" \
+              --notes-file release-notes.md
+          else
+            gh release create "$full_tag" \
+              --title "ecc-placeopt ${full_tag}" \
+              --notes-file release-notes.md \
+              "${prerelease_args[@]}" \
+              "$archive" "$sha_file"
+          fi

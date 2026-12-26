@@ -1,0 +1,409 @@
+name: Build and Audit ecc-placeopt CPU Release
+description: >-
+  Builds ecc-tools (EccToolsPlaceopt), builds ecc-placeopt Release CPU, runs
+  CTest, packages the standalone portable tarball, and runs the portability
+  and Tcl_Init smoke audit. Expects manylinux_2_34_x86_64 container.
+
+inputs:
+  ecc_tools_ref:
+    description: Git ref of openecos-projects/ecc-tools to build EccToolsPlaceopt from
+    required: false
+    default: main
+  torch_version:
+    description: Official PyTorch C++ LibTorch version (C++11 ABI)
+    required: false
+    default: "2.11.0"
+  run_tests:
+    description: Run CTest suite after building
+    required: false
+    default: "true"
+  build_tarball:
+    description: Package portable release tarball and run portability audit
+    required: false
+    default: "true"
+  dist_dir:
+    description: Output directory for release tarball and .sha256
+    required: false
+    default: dist
+
+outputs:
+  archive_path:
+    description: Path to generated .tar.gz archive
+    value: ${{ steps.package.outputs.archive_path }}
+  sha256_path:
+    description: Path to generated .tar.gz.sha256 file
+    value: ${{ steps.package.outputs.sha256_path }}
+  package_name:
+    description: Package base name (without .tar.gz)
+    value: ${{ steps.package.outputs.package_name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install system build dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        dnf install -y epel-release
+        dnf config-manager --set-enabled crb || true
+        dnf update -y curl libcurl
+        dnf install -y \
+          cmake ninja-build pkgconfig patchelf mold lld curl git gcc-c++ \
+          cairo-devel gflags-devel glog-devel \
+          flex flex-devel bison eigen3-devel \
+          tbb-devel hwloc-devel libcurl-devel libunwind-devel \
+          metis-devel gmp-devel swig tcl tcl-devel zlib-devel \
+          unzip zip bzip2 tar
+
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+
+    - name: Restore Boost 1.91.0 headers cache
+      id: boost-cache
+      uses: actions/cache@v4
+      with:
+        path: .deps/boost-1.91.0
+        key: boost-1.91.0-headers-manylinux_2_34-x86_64
+
+    - name: Install Boost 1.91.0 headers
+      if: steps.boost-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        boost_version="1.91.0"
+        boost_source_dir="boost_${boost_version//./_}"
+        boost_archive="${boost_source_dir}.tar.bz2"
+        boost_prefix="${GITHUB_WORKSPACE}/.deps/boost-${boost_version}"
+        boost_sha256="de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5"
+        boost_build_dir="$(mktemp -d)"
+        trap 'rm -rf "$boost_build_dir"' EXIT
+
+        cd "$boost_build_dir"
+        curl --fail --location --retry 3 --output "$boost_archive" \
+          "https://archives.boost.io/release/${boost_version}/source/${boost_archive}"
+        echo "${boost_sha256}  ${boost_archive}" | sha256sum --check --status
+        tar -xf "$boost_archive"
+        cd "$boost_source_dir"
+        ./bootstrap.sh --prefix="$boost_prefix"
+        ./b2 -j"$(nproc)" --with-headers install
+
+    - name: Restore LibTorch CPU cache
+      id: torch-cache
+      uses: actions/cache@v4
+      with:
+        path: .deps/libtorch-cpu-${{ inputs.torch_version }}
+        key: libtorch-cpu-${{ inputs.torch_version }}-linux-x86_64
+
+    - name: Download LibTorch C++ CPU
+      if: steps.torch-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        torch_ver="${{ inputs.torch_version }}"
+        dest="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${torch_ver}"
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+
+        mkdir -p "$dest"
+        curl --fail --location --retry 3 --output "${tmp_dir}/libtorch.zip" \
+          "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-${torch_ver}%2Bcpu.zip"
+        unzip -q "${tmp_dir}/libtorch.zip" -d "$tmp_dir"
+        mv "${tmp_dir}/libtorch/"* "$dest/"
+        test -f "${dest}/share/cmake/Torch/TorchConfig.cmake"
+
+    - name: Resolve ecc-tools commit
+      id: ecctools-ref
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "${{ inputs.ecc_tools_ref }}" | awk 'NR==1{print $1}')"
+        if [ -z "$sha" ]; then
+          sha="${{ inputs.ecc_tools_ref }}"
+        fi
+        echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+        echo "Resolved openecos-projects/ecc-tools@${{ inputs.ecc_tools_ref }} -> ${sha}"
+
+    - name: Restore built EccToolsPlaceopt cache
+      id: ecctools-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          .deps/ecc-tools-src
+          .deps/ecc-tools-build
+        key: ecctools-placeopt-opensta-on-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
+    - name: Build EccToolsPlaceopt from openecos-projects/ecc-tools
+      if: steps.ecctools-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SCCACHE_GHA_ENABLED: "true"
+      run: |
+        set -euo pipefail
+        src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
+        bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
+        boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+
+        rm -rf "$src_dir" "$bld_dir"
+        git init "$src_dir"
+        git -C "$src_dir" remote add origin https://github.com/openecos-projects/ecc-tools.git
+        git -C "$src_dir" fetch --depth 1 origin "${{ steps.ecctools-ref.outputs.sha }}"
+        git -C "$src_dir" checkout --detach FETCH_HEAD
+        git -C "$src_dir" submodule update --init --recursive --depth 1 src/third_party/OpenSTA \
+          || git -C "$src_dir" submodule update --init --recursive src/third_party/OpenSTA
+
+        cmake -G Ninja -S "$src_dir" -B "$bld_dir" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$boost_root" \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+          -DBUILD_PYTHON=OFF \
+          -DBUILD_TESTING=OFF \
+          -DBUILD_STATIC_LIB=OFF \
+          -DBUILD_EXTRA_UNIT_TESTS=OFF \
+          -DIECO_ENABLE_OPENSTA=ON \
+          -DUSE_TCL_READLINE=OFF
+
+        cmake --build "$bld_dir" --target placedb_dump -j "$(nproc)"
+        test -f "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
+
+    - name: Configure and build ecc-placeopt (Release CPU)
+      shell: bash
+      env:
+        SCCACHE_GHA_ENABLED: "true"
+      run: |
+        set -euo pipefail
+        boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+        torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${{ inputs.torch_version }}/share/cmake/Torch"
+        ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
+        git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+
+        cmake -G Ninja -S . -B build-release-cpu \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$boost_root" \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+          -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+          -DTorch_DIR="$torch_dir" \
+          -DEccToolsPlaceopt_DIR="$ecctools_dir" \
+          -DECC_PLACEOPT_ENABLE_CUDA=OFF \
+          -DECC_PLACEOPT_BUILD_TESTS=ON \
+          -DECC_PLACEOPT_BUILD_DEV_TOOLS=OFF \
+          -DECC_PLACEOPT_BUNDLE_RUNTIME=ON \
+          -DECC_PLACEOPT_BUNDLE_GLIBC=OFF \
+          -DECC_PLACEOPT_STRICT_PORTABLE=ON
+
+        cmake --build build-release-cpu -j "$(nproc)"
+
+    - name: Run CTest suite
+      if: inputs.run_tests == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        ctest --test-dir build-release-cpu --output-on-failure -j "$(nproc)"
+
+    - name: Package portable CPU release tarball
+      id: package
+      if: inputs.build_tarball == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${{ inputs.torch_version }}/share/cmake/Torch"
+        ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
+        dist_dir="${GITHUB_WORKSPACE}/${{ inputs.dist_dir }}"
+
+        Torch_DIR="$torch_dir" \
+        EccToolsPlaceopt_DIR="$ecctools_dir" \
+        ./tools/package_release.sh \
+          --build-dir "${GITHUB_WORKSPACE}/build-release-cpu" \
+          --dist-dir "$dist_dir" \
+          --no-bundle-glibc \
+          --skip-tests
+
+        version="$(sed -n 's/^project(ecc-placeopt VERSION \([0-9A-Za-z._-]*\).*/\1/p' CMakeLists.txt)"
+        arch="$(uname -m)"
+        pkg_name="ecc-placeopt-v${version}-linux-${arch}-cpu"
+        echo "package_name=${pkg_name}" >> "$GITHUB_OUTPUT"
+        echo "archive_path=${dist_dir}/${pkg_name}.tar.gz" >> "$GITHUB_OUTPUT"
+        echo "sha256_path=${dist_dir}/${pkg_name}.tar.gz.sha256" >> "$GITHUB_OUTPUT"
+
+    - name: Audit portable tarball (RPATH, zero-Python, licenses, Tcl_Init smoke)
+      if: inputs.build_tarball == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        audit_dir="$(mktemp -d)"
+        trap 'rm -rf "$audit_dir"' EXIT
+
+        archive="${{ steps.package.outputs.archive_path }}"
+        sha_file="${{ steps.package.outputs.sha256_path }}"
+        pkg_name="${{ steps.package.outputs.package_name }}"
+
+        (
+          cd "$(dirname "$archive")"
+          sha256sum -c "$(basename "$sha_file")"
+        )
+        tar -xzf "$archive" -C "$audit_dir"
+        pkg_root="${audit_dir}/${pkg_name}"
+        bin="${pkg_root}/bin/ecc-placeopt"
+
+        echo "==> 1. Verifying zero /nix/store references in PT_INTERP and RPATH"
+        interp="$(patchelf --print-interpreter "$bin")"
+        echo "    PT_INTERP: ${interp}"
+        if printf '%s\n' "$interp" | grep -F '/nix/store/' >/dev/null; then
+          echo "::error::PT_INTERP references /nix/store/: ${interp}"
+          exit 1
+        fi
+        for elf in "$bin" "${pkg_root}"/lib/ecc-placeopt/*.so*; do
+          [ -f "$elf" ] && [ ! -L "$elf" ] || continue
+          rp="$(patchelf --print-rpath "$elf" || true)"
+          if printf '%s\n' "$rp" | grep -F '/nix/store/' >/dev/null; then
+            echo "::error::RPATH of ${elf} references /nix/store/: ${rp}"
+            exit 1
+          fi
+        done
+
+        echo "==> 2. Verifying zero libpython and zero unresolved libraries under env -i"
+        ldd_out="$(env -i PATH=/usr/bin:/bin ldd "$bin")"
+        if printf '%s\n' "$ldd_out" | grep -E '(libpython|libtorch_python|pybind11|not found|/nix/store/)' >/dev/null; then
+          echo "::error::Forbidden or unresolved dynamic dependency in ${bin}:"
+          printf '%s\n' "$ldd_out"
+          exit 1
+        fi
+
+        echo "==> 3. Verifying required licenses, manifest, FLUTE LUTs, and bundled Tcl 8.6"
+        for rel in \
+          "share/ecc-placeopt/build-manifest.json" \
+          "share/ecc-placeopt/licenses/LICENSE" \
+          "share/ecc-placeopt/licenses/NOTICE" \
+          "share/ecc-placeopt/licenses/LICENSE.flute" \
+          "share/ecc-placeopt/flute/lut.ICCAD2015/POWV9.dat" \
+          "share/ecc-placeopt/flute/lut.ICCAD2015/POST9.dat" \
+          "share/ecc-placeopt/xplace/flute/POWV9.dat" \
+          "share/ecc-placeopt/xplace/flute/POST9.dat" \
+          "share/ecc-placeopt/tcl8.6/init.tcl"; do
+          test -s "${pkg_root}/${rel}" || { echo "::error::Missing required artifact file: ${rel}"; exit 1; }
+        done
+        grep -F 'MIT License' "${pkg_root}/share/ecc-placeopt/licenses/LICENSE" >/dev/null
+
+        echo "==> 4. Verifying clean env -i --version, --help, OpenSTA notice, and Tcl_Init + SDC smoke"
+        env -i PATH=/usr/bin:/bin "$bin" --version
+        env -i PATH=/usr/bin:/bin "$bin" --help >/dev/null
+
+        smoke_dir="${audit_dir}/tcl_smoke"
+        mkdir -p "$smoke_dir"
+        cat > "${smoke_dir}/tech.lef" <<'EOF'
+        VERSION 5.8 ;
+        BUSBITCHARS "[]" ;
+        DIVIDERCHAR "/" ;
+        UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE core CLASS CORE ; SYMMETRY Y ; SIZE 0.200 BY 1.000 ; END core
+        LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.200 ; WIDTH 0.100 ; END M1
+        END LIBRARY
+        EOF
+        cat > "${smoke_dir}/cells.lef" <<'EOF'
+        VERSION 5.8 ;
+        BUSBITCHARS "[]" ;
+        DIVIDERCHAR "/" ;
+        MACRO BUFX1
+          CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+          PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+          PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+        END BUFX1
+        END LIBRARY
+        EOF
+        cat > "${smoke_dir}/cells.lib" <<'EOF'
+        library (smoke_lib) {
+          delay_model : table_lookup;
+          time_unit : "1ns";
+          voltage_unit : "1V";
+          current_unit : "1mA";
+          capacitive_load_unit (1, pf);
+          pulling_resistance_unit : "1kohm";
+          lu_table_template (t2x2) {
+            variable_1 : input_net_transition;
+            variable_2 : total_output_net_capacitance;
+            index_1 ("0.01, 0.20");
+            index_2 ("0.001, 0.10");
+          }
+          cell (BUFX1) {
+            area : 0.4;
+            pin (A) { direction : input; capacitance : 0.005; }
+            pin (Y) {
+              direction : output; function : "A"; max_capacitance : 0.10; max_transition : 0.30;
+              timing () {
+                related_pin : "A"; timing_sense : positive_unate;
+                cell_rise (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                rise_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+                cell_fall (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                fall_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+              }
+            }
+          }
+        }
+        EOF
+        cat > "${smoke_dir}/design.def" <<'EOF'
+        VERSION 5.8 ;
+        DIVIDERCHAR "/" ;
+        BUSBITCHARS "[]" ;
+        DESIGN smoke ;
+        UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+        ROW R0 core 1000 1000 N DO 10 BY 1 STEP 200 0 ;
+        COMPONENTS 1 ;
+          - u0 BUFX1 + PLACED ( 1200 1000 ) N ;
+        END COMPONENTS
+        PINS 2 ;
+          - in + NET n_in + DIRECTION INPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 1000 ) N ;
+          - out + NET n_out + DIRECTION OUTPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 4000 1000 ) N ;
+        END PINS
+        NETS 2 ;
+          - n_in ( PIN in ) ( u0 A ) ;
+          - n_out ( u0 Y ) ( PIN out ) ;
+        END NETS
+        END DESIGN
+        EOF
+        cat > "${smoke_dir}/design.sdc" <<'EOF'
+        create_clock -name clk -period 10.0
+        set_max_transition 0.30 [current_design]
+        EOF
+        cat > "${smoke_dir}/db.json" <<EOF
+        {
+          "INPUT": {
+            "tech_lef_path": "${smoke_dir}/tech.lef",
+            "lef_paths": ["${smoke_dir}/cells.lef"],
+            "def_path": "${smoke_dir}/design.def"
+          }
+        }
+        EOF
+
+        if ! smoke_out="$(env -i PATH=/usr/bin:/bin \
+          "$bin" \
+          --mode place_opt_unified \
+          --sta-backend opensta \
+          --stop-after preplace \
+          --db-config "${smoke_dir}/db.json" \
+          --def "${smoke_dir}/design.def" \
+          --design smoke \
+          --lib "${smoke_dir}/cells.lib" \
+          --sdc "${smoke_dir}/design.sdc" \
+          --output-def "${smoke_dir}/out.def" 2>&1)"; then
+          printf '%s\n' "$smoke_out"
+          echo "::error::Sterile env -i OpenSTA smoke run failed"
+          exit 1
+        fi
+        printf '%s\n' "$smoke_out"
+        if ! printf '%s\n' "$smoke_out" | grep -F 'Notice: linked with OpenSTA (GPLv3).' >/dev/null; then
+          echo "::error::Expected OpenSTA startup notice ('Notice: linked with OpenSTA (GPLv3).') not found"
+          exit 1
+        fi
+        if printf '%s\n' "$smoke_out" | grep -F "Can't find a usable init.tcl" >/dev/null; then
+          echo "::error::Tcl_Init failed to locate bundled init.tcl under sterile env -i"
+          exit 1
+        fi
+        test -s "${smoke_dir}/out.def"
+        echo "==> Portability, OpenSTA notice, and Tcl_Init smoke audit PASSED"
+
+    - name: Print sccache stats
+      if: always()
+      shell: bash
+      run: sccache --show-stats || true

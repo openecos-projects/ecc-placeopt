@@ -1,0 +1,330 @@
+name: CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ecc_tools_ref:
+        description: Git ref of openecos-projects/ecc-tools
+        required: false
+        default: main
+      run_cuda:
+        description: Force CUDA compile check
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Docs, YAML & Hygiene Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate workflow and action YAML syntax
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          files = sorted(
+              list(Path(".github/workflows").glob("*.yml"))
+              + list(Path(".github/actions").glob("**/action.yml"))
+              + [Path(".pre-commit-config.yaml")]
+          )
+          assert files, "No YAML files found to validate"
+          for p in files:
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p}: top-level YAML must be a mapping"
+              print(f"OK: {p}")
+          PY
+
+      - name: Check required repository files and version consistency
+        run: |
+          set -euo pipefail
+          for f in LICENSE NOTICE README.md CHANGELOG.md CMakeLists.txt flake.nix docs/build-and-packaging.md; do
+            test -s "$f" || { echo "::error::Missing required file: $f"; exit 1; }
+          done
+          grep -F 'MIT License' LICENSE >/dev/null
+
+          cmake_ver="$(sed -n 's/^project(ecc-placeopt VERSION \([0-9A-Za-z._-]*\).*/\1/p' CMakeLists.txt)"
+          test -n "$cmake_ver"
+          grep -F "version = \"${cmake_ver}-" flake.nix >/dev/null || {
+            echo "::error::flake.nix version does not match CMakeLists.txt (${cmake_ver})"
+            exit 1
+          }
+          echo "Verified version consistency: ${cmake_ver}"
+
+      - name: Check tracked files for hardcoded local paths
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          pattern = re.compile(r"(?:/home/[A-Za-z0-9_.-]+/|/nfs/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/)")
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for rel in tracked:
+              if rel.startswith("thirdparty/") or rel == ".github/workflows/ci.yml":
+                  continue
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              for idx, line in enumerate(text.splitlines(), 1):
+                  if pattern.search(line):
+                      hits.append(f"{rel}:{idx}: {line.strip()}")
+          if hits:
+              print("::error::Found hardcoded local paths in tracked files:")
+              for h in hits[:40]:
+                  print("  " + h)
+              sys.exit(1)
+          print(f"Hygiene scan passed across {len(tracked)} tracked files (0 leaks).")
+          PY
+
+  detect-cuda-changes:
+    name: Detect CUDA Build Triggers
+    runs-on: ubuntu-latest
+    outputs:
+      run_cuda: ${{ steps.detect.outputs.run_cuda }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether CUDA compile check should run
+        id: detect
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_cuda=${{ inputs.run_cuda }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_cuda=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" || true)"
+          if printf '%s\n' "$changed" | grep -E '(\.cu$|\.cuh$|^CMakeLists\.txt$|^cmake/|^src/CMakeLists\.txt$|^src/ops/|^app/cuda_driver_init\.c$|^tools/docker/Dockerfile\.release$|^\.github/workflows/ci\.yml$)' >/dev/null; then
+            echo "run_cuda=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_cuda=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-cpu:
+    name: CPU Build, CTest & Portable Audit
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_34_x86_64
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build, test, package, and audit CPU release
+        id: cpu
+        uses: ./.github/actions/package-cpu-release
+        with:
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'main' }}
+          run_tests: "true"
+          build_tarball: "true"
+          dist_dir: dist
+
+      - name: Upload portable CPU tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecc-placeopt-linux-x86_64-cpu
+          path: |
+            ${{ steps.cpu.outputs.archive_path }}
+            ${{ steps.cpu.outputs.sha256_path }}
+          retention-days: 7
+          if-no-files-found: error
+
+  build-cuda:
+    name: CUDA Compile Check (CUDA 12.8)
+    needs: detect-cuda-changes
+    if: needs.detect-cuda-changes.outputs.run_cuda == 'true'
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.0-devel-ubuntu22.04
+    timeout-minutes: 120
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CMAKE_VERSION: "3.29.6"
+      TORCH_VERSION: "2.11.0"
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CUDA build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 ninja-build bison flex pkg-config patchelf \
+            ca-certificates curl git unzip bzip2 tar \
+            libcairo2-dev libeigen3-dev libgflags-dev libgoogle-glog-dev \
+            libgmp-dev libtbb-dev libunwind-dev libcurl4-openssl-dev \
+            libmetis-dev swig tcl tcl-dev zlib1g-dev
+          rm -rf /var/lib/apt/lists/*
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C /usr/local --strip-components=1
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Restore Boost 1.91.0 headers cache
+        id: boost-cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/boost-1.91.0
+          key: boost-1.91.0-headers-ubuntu2204-x86_64
+
+      - name: Install Boost 1.91.0 headers
+        if: steps.boost-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          boost_version="1.91.0"
+          boost_source_dir="boost_${boost_version//./_}"
+          boost_archive="${boost_source_dir}.tar.bz2"
+          boost_prefix="${GITHUB_WORKSPACE}/.deps/boost-${boost_version}"
+          boost_sha256="de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5"
+          boost_build_dir="$(mktemp -d)"
+          trap 'rm -rf "$boost_build_dir"' EXIT
+
+          cd "$boost_build_dir"
+          curl --fail --location --retry 3 --output "$boost_archive" \
+            "https://archives.boost.io/release/${boost_version}/source/${boost_archive}"
+          echo "${boost_sha256}  ${boost_archive}" | sha256sum --check --status
+          tar -xf "$boost_archive"
+          cd "$boost_source_dir"
+          ./bootstrap.sh --prefix="$boost_prefix"
+          ./b2 -j"$(nproc)" --with-headers install
+
+      - name: Restore LibTorch CUDA 12.8 cache
+        id: torch-cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/libtorch-cu128-${{ env.TORCH_VERSION }}
+          key: libtorch-cu128-${{ env.TORCH_VERSION }}-linux-x86_64
+
+      - name: Download LibTorch C++ CUDA 12.8
+        if: steps.torch-cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dest="${GITHUB_WORKSPACE}/.deps/libtorch-cu128-${TORCH_VERSION}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          mkdir -p "$dest"
+          curl --fail --location --retry 3 --output "${tmp_dir}/libtorch.zip" \
+            "https://download.pytorch.org/libtorch/cu128/libtorch-shared-with-deps-${TORCH_VERSION}%2Bcu128.zip"
+          unzip -q "${tmp_dir}/libtorch.zip" -d "$tmp_dir"
+          mv "${tmp_dir}/libtorch/"* "$dest/"
+          test -f "${dest}/include/c10/cuda/impl/cuda_cmake_macros.h"
+
+      - name: Resolve ecc-tools commit
+        id: ecctools-ref
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.ecc_tools_ref || 'main' }}"
+          sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ref" | awk 'NR==1{print $1}')"
+          if [ -z "$sha" ]; then
+            sha="$ref"
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore EccToolsPlaceopt cache (Ubuntu 22.04)
+        id: ecctools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/ecc-tools-src
+            .deps/ecc-tools-build
+          key: ecctools-placeopt-opensta-on-ubuntu2204-gcc12-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
+      - name: Build EccToolsPlaceopt (Ubuntu 22.04, GCC 12)
+        if: steps.ecctools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
+          bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
+          boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+
+          rm -rf "$src_dir" "$bld_dir"
+          git init "$src_dir"
+          git -C "$src_dir" remote add origin https://github.com/openecos-projects/ecc-tools.git
+          git -C "$src_dir" fetch --depth 1 origin "${{ steps.ecctools-ref.outputs.sha }}"
+          git -C "$src_dir" checkout --detach FETCH_HEAD
+          git -C "$src_dir" submodule update --init --recursive --depth 1 src/third_party/OpenSTA \
+            || git -C "$src_dir" submodule update --init --recursive src/third_party/OpenSTA
+
+          cmake -G Ninja -S "$src_dir" -B "$bld_dir" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_PREFIX_PATH="$boost_root" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DBUILD_PYTHON=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_STATIC_LIB=OFF \
+            -DBUILD_EXTRA_UNIT_TESTS=OFF \
+            -DIECO_ENABLE_OPENSTA=ON \
+            -DUSE_TCL_READLINE=OFF
+
+          cmake --build "$bld_dir" --target placedb_dump -j "$(nproc)"
+          test -f "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
+
+      - name: Configure and compile CUDA kernels and binaries (compile-only check)
+        run: |
+          set -euo pipefail
+          boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
+          torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cu128-${TORCH_VERSION}/share/cmake/Torch"
+          ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
+          git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+
+          cmake -G Ninja -S . -B build-cuda-check \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12 \
+            -DCMAKE_CUDA_ARCHITECTURES=89 \
+            -DCMAKE_PREFIX_PATH="$boost_root" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+            -DTorch_DIR="$torch_dir" \
+            -DEccToolsPlaceopt_DIR="$ecctools_dir" \
+            -DECC_PLACEOPT_ENABLE_CUDA=ON \
+            -DECC_PLACEOPT_BUILD_TESTS=ON \
+            -DECC_PLACEOPT_BUILD_DEV_TOOLS=OFF
+
+          cmake --build build-cuda-check -j "$(nproc)"
+
+      - name: Verify CUDA binary runs --version on CPU-only host
+        run: |
+          set -euo pipefail
+          ./build-cuda-check/app/ecc-placeopt --version
+
+      - name: Print sccache stats
+        if: always()
+        run: sccache --show-stats || true

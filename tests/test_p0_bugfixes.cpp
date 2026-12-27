@@ -2920,6 +2920,649 @@ END LIBRARY
   }
 }
 
+void testPerTreeGrRtoIncrementalRcAndRollbackParity() {
+  using namespace ecc_placeopt::analysis;
+  using namespace ecc_placeopt::legalizer;
+  using namespace ecc_placeopt::opt;
+  namespace fs = std::filesystem;
+
+  const fs::path tmp =
+      fs::temp_directory_path() / ("ecc_rto_inc_gr_" + std::to_string(static_cast<long>(getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  auto rcTreesExactEqual = [](const ieco::NetRcTree& a, const ieco::NetRcTree& b) -> bool {
+    if (a.net != b.net || a.node_pins != b.node_pins || a.node_cap_f != b.node_cap_f ||
+        a.segments.size() != b.segments.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.segments.size(); ++i) {
+      const auto& sa = a.segments[i];
+      const auto& sb = b.segments[i];
+      if (sa.u != sb.u || sa.v != sb.v || sa.resistance_ohm != sb.resistance_ohm ||
+          sa.capacitance_f != sb.capacitance_f) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  try {
+    const fs::path tlef = tmp / "tech.lef";
+    const fs::path clef = tmp / "cells.lef";
+    const fs::path lib = tmp / "cells.lib";
+    const fs::path captab = tmp / "model.captab";
+    const fs::path sdc_acc = tmp / "accept.sdc";
+    const fs::path def_acc = tmp / "accept.def";
+    const fs::path sdc_rb = tmp / "rollback.sdc";
+    const fs::path def_rb = tmp / "rollback.def";
+    const fs::path cfg_acc = tmp / "accept.json";
+    const fs::path cfg_rb = tmp / "rollback.json";
+
+    {
+      std::ofstream out(tlef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+SITE core
+  CLASS CORE ;
+  SIZE 1.0 BY 10.0 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.0001 ;
+END M1
+LAYER VIA12
+  TYPE CUT ;
+  RESISTANCE 2.0 ;
+END VIA12
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.08 ;
+  CAPACITANCE CPERSQDIST 0.0001 ;
+END M2
+LAYER VIA23
+  TYPE CUT ;
+  RESISTANCE 2.0 ;
+END VIA23
+LAYER M3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.06 ;
+  CAPACITANCE CPERSQDIST 0.0001 ;
+END M3
+VIA VIA12_DEF DEFAULT
+  LAYER M1 ; RECT -0.1 -0.1 0.1 0.1 ;
+  LAYER VIA12 ; RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER M2 ; RECT -0.1 -0.1 0.1 0.1 ;
+END VIA12_DEF
+VIA VIA23_DEF DEFAULT
+  LAYER M2 ; RECT -0.1 -0.1 0.1 0.1 ;
+  LAYER VIA23 ; RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER M3 ; RECT -0.1 -0.1 0.1 0.1 ;
+END VIA23_DEF
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(clef);
+      out << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO DFF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.0 BY 10.0 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.5 1.0 1.5 2.0 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.5 4.0 1.5 5.0 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.5 4.0 3.5 5.0 ; END
+  END Q
+END DFF_X1
+MACRO BUF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 2.0 1.8 3.0 ; END
+  END Y
+END BUF_X1
+MACRO BUF_X4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 3.2 2.0 3.8 3.0 ; END
+  END Y
+END BUF_X4
+MACRO INV_X4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.0 BY 10.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 2.2 2.0 2.8 3.0 ; END
+  END Y
+END INV_X4
+END LIBRARY
+)";
+    }
+    {
+      std::ofstream out(lib);
+      out << R"LIB(library(rto_inc_gr_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  pulling_resistance_unit : "1kohm";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.001, 0.2");
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition;
+    variable_2 : related_pin_transition;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.01, 0.5");
+  }
+  cell(DFF_X1) {
+    area : 40.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.005; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.004;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+        fall_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2x2) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_constraint(c2x2) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.5;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(t2x2) { values("0.08, 0.55", "0.10, 0.65"); }
+        cell_fall(t2x2) { values("0.08, 0.55", "0.10, 0.65"); }
+        rise_transition(t2x2) { values("0.02, 0.25", "0.03, 0.30"); }
+        fall_transition(t2x2) { values("0.02, 0.25", "0.03, 0.30"); }
+      }
+    }
+  }
+  cell(BUF_X1) {
+    area : 20.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.3;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.18, 0.70", "0.22, 0.80"); }
+        cell_fall(t2x2) { values("0.18, 0.70", "0.22, 0.80"); }
+        rise_transition(t2x2) { values("0.04, 0.30", "0.05, 0.35"); }
+        fall_transition(t2x2) { values("0.04, 0.30", "0.05, 0.35"); }
+      }
+    }
+  }
+  cell(BUF_X4) {
+    area : 40.0;
+    pin(A) { direction : input; capacitance : 0.006; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.8;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.04, 0.14", "0.05, 0.18"); }
+        cell_fall(t2x2) { values("0.04, 0.14", "0.05, 0.18"); }
+        rise_transition(t2x2) { values("0.01, 0.06", "0.02, 0.08"); }
+        fall_transition(t2x2) { values("0.01, 0.06", "0.02, 0.08"); }
+      }
+    }
+  }
+  cell(INV_X4) {
+    area : 30.0;
+    pin(A) { direction : input; capacitance : 0.004; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 0.8;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.03, 0.11", "0.04, 0.14"); }
+        cell_fall(t2x2) { values("0.03, 0.11", "0.04, 0.14"); }
+        rise_transition(t2x2) { values("0.01, 0.05", "0.015, 0.07"); }
+        fall_transition(t2x2) { values("0.01, 0.05", "0.015, 0.07"); }
+      }
+    }
+  }
+}
+)LIB";
+    }
+    // Synthetic OPEN_CAPTAB 1.0 model with distinct wire C (~0.24 fF/um vs raw LEF ~0.02 fF/um)
+    // so any stale raw-LEF RC left behind by RoutingView::updateDirtyNets / restoreRoutes
+    // is immediately caught by exact SavedNetRc & timing parity checks.
+    {
+      std::ofstream out(captab);
+      out << R"(FORMAT OPEN_CAPTAB 1.0
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1  0.200  0.200  0.30000  0.30000  0.35000  0.0000e+00  0.0000e+00
+  METAL M2  0.200  0.200  0.30000  0.35000  0.28000  0.0000e+00  0.0000e+00
+  METAL M3  0.200  0.200  0.35000     open  0.22000  0.0000e+00  0.0000e+00
+  VIA VIA12 M1 M2 4.00000 0.02000 0.0000e+00 0.0000e+00
+  VIA VIA23 M2 M3 3.50000 0.02000 0.0000e+00 0.0000e+00
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open   0.200  0.200  0.040000  0.000000  0.000000  0.180000
+    open   0.200  0.800  0.060000  0.000000  0.000000  0.090000
+    open   0.200    inf  0.110000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.080000  0.000000  0.160000
+    below  0.200    inf  0.000000  0.130000  0.000000  0.000000
+    above  0.200  0.200  0.020000  0.000000  0.080000  0.150000
+    above  0.200    inf  0.030000  0.000000  0.110000  0.000000
+    both   0.200  0.200  0.000000  0.070000  0.080000  0.130000
+    both   0.200    inf  0.000000  0.085000  0.095000  0.000000
+  END LAYER
+  LAYER M2
+    open   0.200  0.200  0.035000  0.000000  0.000000  0.175000
+    open   0.200  0.800  0.055000  0.000000  0.000000  0.085000
+    open   0.200    inf  0.105000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.075000  0.000000  0.155000
+    below  0.200    inf  0.000000  0.125000  0.000000  0.000000
+    above  0.200  0.200  0.015000  0.000000  0.080000  0.145000
+    above  0.200    inf  0.025000  0.000000  0.110000  0.000000
+    both   0.200  0.200  0.000000  0.070000  0.075000  0.125000
+    both   0.200    inf  0.000000  0.085000  0.090000  0.000000
+  END LAYER
+  LAYER M3
+    open   0.200  0.200  0.030000  0.000000  0.000000  0.170000
+    open   0.200  0.800  0.050000  0.000000  0.000000  0.080000
+    open   0.200    inf  0.100000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.070000  0.000000  0.150000
+    below  0.200    inf  0.000000  0.120000  0.000000  0.000000
+  END LAYER
+END PREROUTE_CAP_TABLE
+)";
+    }
+
+    auto writeDesignFiles = [&](const fs::path& sdc_p, const fs::path& def_p,
+                                const fs::path& cfg_p, const std::string& design_name,
+                                double period_ns, int num_bg) {
+      {
+        std::ofstream out(sdc_p);
+        out << "create_clock -name clk -period " << period_ns << " [get_ports clk]\n";
+        out << "set_input_delay 0.05 -clock clk [get_ports in_d]\n";
+        out << "set_output_delay 0.05 -clock clk [get_ports out_q]\n";
+      }
+      {
+        std::ofstream out(def_p);
+        out << "VERSION 5.8 ;\n"
+            << "DIVIDERCHAR \"/\" ;\n"
+            << "BUSBITCHARS \"[]\" ;\n"
+            << "DESIGN " << design_name << " ;\n"
+            << "UNITS DISTANCE MICRONS 1000 ;\n"
+            << "DIEAREA ( 0 0 ) ( 200000 120000 ) ;\n";
+        for (int r = 0; r < 12; ++r) {
+          out << "ROW r" << r << " core 0 " << (r * 10000) << " N DO 200 BY 1 STEP 1000 0 ;\n";
+        }
+        out << "PINS 3 ;\n"
+            << "  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 60000 ) N ;\n"
+            << "  - in_d + NET in_d + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 10000 ) N ;\n"
+            << "  - out_q + NET out_q + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 199000 10000 ) N ;\n"
+            << "END PINS\n";
+        const int total_comps = 4 + num_bg * 2;
+        out << "COMPONENTS " << total_comps << " ;\n"
+            << "  - ff_l DFF_X1 + PLACED ( 10000 10000 ) N ;\n"
+            << "  - b1 BUF_X1 + PLACED ( 20000 10000 ) N ;\n"
+            << "  - b2 BUF_X1 + PLACED ( 30000 10000 ) N ;\n"
+            << "  - ff_c DFF_X1 + PLACED ( 180000 10000 ) N ;\n";
+        for (int i = 0; i < num_bg; ++i) {
+          const int row_y = (3 + (i % 8)) * 10000;
+          const int base_x = 10000 + (i / 8) * 60000;
+          out << "  - bg_src_" << i << " DFF_X1 + PLACED ( " << base_x << " " << row_y << " ) N ;\n";
+          out << "  - bg_dst_" << i << " DFF_X1 + PLACED ( " << (base_x + 40000) << " " << row_y << " ) N ;\n";
+        }
+        out << "END COMPONENTS\n";
+        const int total_nets = 6 + num_bg;
+        out << "NETS " << total_nets << " ;\n"
+            << "  - clk ( PIN clk ) ( ff_l CK ) ( ff_c CK )";
+        for (int i = 0; i < num_bg; ++i) {
+          out << " ( bg_src_" << i << " CK ) ( bg_dst_" << i << " CK )";
+        }
+        out << " ;\n"
+            << "  - in_d ( PIN in_d ) ( ff_l D ) ;\n"
+            << "  - n_root ( ff_l Q ) ( b1 A ) ;\n"
+            << "  - n_mid ( b1 Y ) ( b2 A ) ;\n"
+            << "  - n_leaf ( b2 Y ) ( ff_c D ) ;\n"
+            << "  - out_q ( PIN out_q ) ( ff_c Q ) ;\n";
+        for (int i = 0; i < num_bg; ++i) {
+          out << "  - bg_net_" << i << " ( bg_src_" << i << " Q ) ( bg_dst_" << i << " D ) ;\n";
+        }
+        out << "END NETS\n"
+            << "END DESIGN\n";
+      }
+      {
+        std::ofstream out(cfg_p);
+        out << "{\n"
+            << "  \"INPUT\": {\n"
+            << "    \"tech_lef_path\": \"" << tlef.string() << "\",\n"
+            << "    \"lef_paths\": [\"" << clef.string() << "\"],\n"
+            << "    \"def_path\": \"" << def_p.string() << "\",\n"
+            << "    \"lib_paths\": [\"" << lib.string() << "\"],\n"
+            << "    \"sdc_path\": \"" << sdc_p.string() << "\"\n"
+            << "  }\n"
+            << "}\n";
+      }
+    };
+
+    constexpr int kNumBg = 12;
+    // Accept case: tight 0.35ns clock => ff_l -> b1(BUF_X1) -> b2(BUF_X1) -> ff_c fails setup,
+    // and per-tree GR RTO rebuilds/dissolves it cleanly to improve WNS.
+    writeDesignFiles(sdc_acc, def_acc, cfg_acc, "rto_inc_accept", 0.35, kNumBg);
+    // Rollback case: positive-slack 2.0ns clock with slack_cutoff_s=1.0s => 2D Steiner picks a
+    // strong cone-slack winner (dissolve + rebuild creating synthetic nets & Abacus inserts),
+    // enters do_per_tree_gr, mutates GR, then deterministically fails gr_progress (clamped WNS/TNS
+    // both 0.0) and executes full incremental GR + CapTable3D RC rollback.
+    writeDesignFiles(sdc_rb, def_rb, cfg_rb, "rto_inc_rollback", 2.0, kNumBg);
+
+    auto runCase = [&](bool use_exact_egr) {
+      // --- Subtest A: Accepted per-tree GR commit + pre-dirty flush + bit-exact CapTable3D RC ---
+      ecc_placeopt_native::resetData();
+      check(ecc_placeopt_native::initConfig({cfg_acc, "", ""}), "rto_inc accept initConfig");
+      check(ecc_placeopt_native::initTechLef(tlef), "rto_inc accept initTechLef");
+      check(ecc_placeopt_native::initLef({clef}), "rto_inc accept initLef");
+      check(ecc_placeopt_native::readDef(def_acc), "rto_inc accept readDef");
+
+      ieco::EcoSession sess;
+      check(sess.design().attachFromCurrentIdm(), "rto_inc accept attach IDM");
+      check(ieco::TimingView::isOpenStaAvailable(), "rto_inc test requires OpenSTA");
+      ieco::OpenStaAttachConfig ocfg;
+      ocfg.max_lib_paths = {lib.string()};
+      ocfg.min_lib_paths = {lib.string()};
+      ocfg.sdc_path = sdc_acc.string();
+      ocfg.top_module_name = "rto_inc_accept";
+      ocfg.thread_count = 1;
+      check(sess.timing().attachFromOpenSta(ocfg), "rto_inc accept attach OpenSTA");
+
+      auto& dv = sess.design();
+      auto& tv = sess.timing();
+      ParasiticEstimatorOptions pe_opts;
+      pe_opts.captbl_file = captab;
+      ParasiticEstimator pe(dv, tv, nullptr, pe_opts);
+      check(pe.hasCapTableModel(), "rto_inc test requires CapTable3DModel loaded");
+
+      ieco::RoutingConfig rcfg;
+      rcfg.use_exact_egr = use_exact_egr;
+      rcfg.route_clock_nets = false;
+      pe.configureRoutingRc(rcfg);
+      check(sess.routing().attachFromGlobalRoute(rcfg), "rto_inc accept attach GR");
+      auto& rv = sess.routing();
+      pe.setRoutingView(&rv);
+      pe.estimateAllGlobalRouteRc();
+      tv.updateIncremental();
+
+      // Verify CapTable3D RC differs from raw LEF RC so parity checks are meaningful.
+      const ieco::NetId bg0 = dv.findNet("bg_net_0");
+      check(bg0 != ieco::kInvalidId, "bg_net_0 must exist");
+      const auto bg0_captbl_rc = pe.snapshotNetRc(bg0);
+      check(bg0_captbl_rc.had_rc && !bg0_captbl_rc.tree.segments.empty(),
+            "bg_net_0 must have CapTable3D RC");
+
+      // Snapshot untouched background nets (bg_1..bg_11) before RTO.
+      std::vector<SavedNetRc> bg_snaps_before;
+      for (int i = 1; i < kNumBg; ++i) {
+        const ieco::NetId nid = dv.findNet("bg_net_" + std::to_string(i));
+        check(nid != ieco::kInvalidId, "bg net must exist");
+        bg_snaps_before.push_back(pe.snapshotNetRc(nid));
+      }
+
+      // Mark bg_net_0 dirty beforehand to exercise pre-trial incremental dirty-net flush.
+      rv.markDirtyNet(bg0);
+      check(rv.dirtyNetCount() == 1u, "expected 1 pre-dirty net before RTO");
+
+      IncrementalAbacus abacus;
+      check(abacus.init(dv), "rto_inc accept IncrementalAbacus init");
+      LocalConeEvaluator eval(sess, pe, &abacus);
+      const auto scale = TechDesignScale::calibrate(dv, tv);
+      CellCandidates cands;
+      cands.build(dv, tv);
+
+      const float wns_before = tv.globalMetrics().setup_wns;
+      check(wns_before < -50e-12f, "rto_inc accept fixture must start with negative setup WNS");
+
+      RepeaterTreeOptOptions ropts;
+      ropts.use_gr_routes = true;
+      ropts.verify_per_tree_gr = true;
+      ropts.check_hold = false;
+      ropts.hold_margin_s = -1.0f;
+      ropts.enable_dissolve = true;
+      ropts.enable_in_place_polarity_swap = true;
+      ropts.enable_balanced_inv_tree = true;
+      ropts.enable_balanced_buf_tree = true;
+      ropts.enable_parallel_single = true;
+      ropts.enable_super_sink_dp = true;
+      ropts.enable_dual_polarity_vg = true;
+      ropts.enable_critical_branch_bypass = false;
+      ropts.max_trees = 16;
+      ropts.max_commits = 8;
+
+      const auto rres = runRepeaterTreeOpt(eval, scale, cands, ropts);
+      const auto m_inc = tv.globalMetrics();
+      check(rres.trees_committed >= 1u, "rto_inc accept expected >=1 per-tree GR commit");
+      check(rv.dirtyNetCount() == 0u, "rto_inc accept must leave 0 dirty GR nets");
+      check(m_inc.setup_wns > wns_before + 20e-12f,
+            "rto_inc accept expected >=20ps setup WNS improvement");
+
+      // Untouched background nets must retain bit-exact cached RC.
+      for (const auto& pre_s : bg_snaps_before) {
+        const auto cur_s = pe.snapshotNetRc(pre_s.net);
+        check(cur_s.had_rc && rcTreesExactEqual(pre_s.tree, cur_s.tree),
+              "untouched background net RC must remain bit-exact after incremental RTO");
+      }
+
+      // Compare incremental state against re-extracting every alive net with the same Grid3DUtil.
+      std::vector<SavedNetRc> inc_all_rc;
+      const uint32_t nn = dv.numNetSlots();
+      for (ieco::NetId nid = 0; nid < nn; ++nid) {
+        if (!dv.isNetAlive(nid) || dv.isClockNet(nid)) continue;
+        inc_all_rc.push_back(pe.snapshotNetRc(nid));
+      }
+      for (ieco::NetId nid = 0; nid < nn; ++nid) {
+        if (!dv.isNetAlive(nid) || dv.isClockNet(nid)) continue;
+        pe.estimateNetGlobalRouteRc(nid);
+      }
+      tv.updateIncremental();
+      const auto m_ref = tv.globalMetrics();
+      check(approx(m_inc.setup_wns, m_ref.setup_wns, 1e-15) &&
+                approx(m_inc.setup_tns, m_ref.setup_tns, 1e-15) &&
+                approx(m_inc.hold_wns, m_ref.hold_wns, 1e-15),
+            "incremental per-tree GR RC must yield bit-exact timing vs full per-net GR RC");
+      for (const auto& snap : inc_all_rc) {
+        const auto ref_s = pe.snapshotNetRc(snap.net);
+        check(snap.had_rc == ref_s.had_rc && rcTreesExactEqual(snap.tree, ref_s.tree),
+              "incremental per-tree GR RC must match full-chip per-net CapTable3D RC bit-for-bit");
+      }
+      sess.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+
+      // --- Subtest B: Rejected per-tree GR rollback + bit-exact GR demand/WL/RC/timing parity ---
+      check(ecc_placeopt_native::initConfig({cfg_rb, "", ""}), "rto_inc rollback initConfig");
+      check(ecc_placeopt_native::initTechLef(tlef), "rto_inc rollback initTechLef");
+      check(ecc_placeopt_native::initLef({clef}), "rto_inc rollback initLef");
+      check(ecc_placeopt_native::readDef(def_rb), "rto_inc rollback readDef");
+
+      ieco::EcoSession sess_rb;
+      check(sess_rb.design().attachFromCurrentIdm(), "rto_inc rollback attach IDM");
+      ieco::OpenStaAttachConfig ocfg_rb = ocfg;
+      ocfg_rb.sdc_path = sdc_rb.string();
+      ocfg_rb.top_module_name = "rto_inc_rollback";
+      check(sess_rb.timing().attachFromOpenSta(ocfg_rb), "rto_inc rollback attach OpenSTA");
+
+      auto& dv_rb = sess_rb.design();
+      auto& tv_rb = sess_rb.timing();
+      ParasiticEstimator pe_rb(dv_rb, tv_rb, nullptr, pe_opts);
+      pe_rb.configureRoutingRc(rcfg);
+      check(sess_rb.routing().attachFromGlobalRoute(rcfg), "rto_inc rollback attach GR");
+      auto& rv_rb = sess_rb.routing();
+      pe_rb.setRoutingView(&rv_rb);
+      pe_rb.estimateAllGlobalRouteRc();
+      tv_rb.updateIncremental();
+
+      // Positive-slack 2.0ns clock + slack_cutoff_s=1.0s deterministically enters do_per_tree_gr
+      // (cone slack improves by >200ps via rebuild/dissolve) and deterministically rolls back
+      // (clamped global WNS=0, TNS=0 => gr_progress=false), exercising full incremental restore!
+      const uint64_t chk_before = rv_rb.edgeDemandChecksum();
+      const int64_t wl_before = rv_rb.totalWirelengthDbu();
+      const double ovf_before = rv_rb.totalOverflow();
+      const uint32_t insts_before = dv_rb.aliveInstCount();
+      const uint32_t nets_before = dv_rb.aliveNetCount();
+      const auto m_rb_before = tv_rb.globalMetrics();
+      std::vector<SavedNetRc> rb_rc_before;
+      for (ieco::NetId nid = 0; nid < dv_rb.numNetSlots(); ++nid) {
+        if (!dv_rb.isNetAlive(nid) || dv_rb.isClockNet(nid)) continue;
+        rb_rc_before.push_back(pe_rb.snapshotNetRc(nid));
+      }
+
+      IncrementalAbacus abacus_rb;
+      check(abacus_rb.init(dv_rb), "rto_inc rollback IncrementalAbacus init");
+      LocalConeEvaluator eval_rb(sess_rb, pe_rb, &abacus_rb);
+      const auto scale_rb = TechDesignScale::calibrate(dv_rb, tv_rb);
+      CellCandidates cands_rb;
+      cands_rb.build(dv_rb, tv_rb);
+
+      RepeaterTreeOptOptions rb_opts;
+      rb_opts.use_gr_routes = true;
+      rb_opts.verify_per_tree_gr = true;
+      rb_opts.slack_cutoff_s = 1.0f;
+      rb_opts.check_hold = false;
+      rb_opts.hold_margin_s = -1.0f;
+      rb_opts.enable_dissolve = false;
+      rb_opts.enable_in_place_polarity_swap = false;
+      rb_opts.enable_parallel_single = true;
+      rb_opts.enable_balanced_inv_tree = true;
+      rb_opts.enable_balanced_buf_tree = true;
+      rb_opts.enable_super_sink_dp = true;
+      rb_opts.enable_dual_polarity_vg = true;
+      rb_opts.enable_critical_branch_bypass = false;
+      rb_opts.max_trees = 8;
+      rb_opts.max_commits = 8;
+
+      const auto rres_rb = runRepeaterTreeOpt(eval_rb, scale_rb, cands_rb, rb_opts);
+      const auto m_rb_after = tv_rb.globalMetrics();
+      check(rres_rb.trees_attempted >= 1u && rres_rb.trees_committed == 0u,
+            "rto_inc rollback fixture must attempt >=1 per-tree GR rebuild and roll it back");
+      check(rv_rb.dirtyNetCount() == 0u, "rto_inc rollback case must leave 0 dirty GR nets");
+      check(rv_rb.edgeDemandChecksum() == chk_before,
+            "per-tree GR rollback must restore bit-exact edgeDemandChecksum");
+      check(rv_rb.totalWirelengthDbu() == wl_before,
+            "per-tree GR rollback must restore bit-exact totalWirelengthDbu");
+      check(approx(rv_rb.totalOverflow(), ovf_before, 1e-9),
+            "per-tree GR rollback must restore bit-exact totalOverflow");
+      check(dv_rb.aliveInstCount() == insts_before && dv_rb.aliveNetCount() == nets_before,
+            "per-tree GR rollback must restore exact inst/net counts");
+      check(approx(m_rb_after.setup_wns, m_rb_before.setup_wns, 1e-15) &&
+                approx(m_rb_after.setup_tns, m_rb_before.setup_tns, 1e-15) &&
+                approx(m_rb_after.hold_wns, m_rb_before.hold_wns, 1e-15),
+            "per-tree GR rollback must restore bit-exact WNS/TNS/Hold");
+      for (const auto& pre_s : rb_rc_before) {
+        const auto cur_s = pe_rb.snapshotNetRc(pre_s.net);
+        check(pre_s.had_rc == cur_s.had_rc && rcTreesExactEqual(pre_s.tree, cur_s.tree),
+              "per-tree GR rollback must restore bit-exact CapTable3D NetRcTree");
+      }
+      sess_rb.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+      std::cout << "[PASS] per-tree GR RTO incremental RC & rollback parity (exact_egr="
+                << (use_exact_egr ? 1 : 0) << "): committed=" << rres.trees_committed
+                << " wns=" << (wns_before * 1e12f) << "->" << (m_inc.setup_wns * 1e12f)
+                << "ps rb_attempted=" << rres_rb.trees_attempted
+                << " rb_committed=" << rres_rb.trees_committed << "\n";
+    };
+
+    runCase(/*use_exact_egr=*/false);
+    runCase(/*use_exact_egr=*/true);
+    fs::remove_all(tmp, ec);
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2938,6 +3581,7 @@ int main() {
     testMacroHoldEndpointAndWideHaloDisp();
     testHighFanoutSiblingHoldAndPassR2rTol();
     testSharedUpstreamHoldMetEdgeNoDeadlock();
+    testPerTreeGrRtoIncrementalRcAndRollbackParity();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

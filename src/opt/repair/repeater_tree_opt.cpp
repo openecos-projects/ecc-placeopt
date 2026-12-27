@@ -3356,25 +3356,50 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
     if (best.kind != WinKind::kNone && do_per_tree_gr) {
       ++per_tree_gr_checks;
       auto& routing = eval.routing();
-      if (routing.dirtyNetCount() > 0) {
-        routing.updateDirtyNets(4);
+      auto refreshGrNetsRc = [&](const std::vector<ieco::NetId>& nets,
+                                 bool force_prop_clock = false) {
         eval.parasitics().setRoutingView(&routing);
-        eval.parasitics().estimateAllGlobalRouteRc();
-        if (timing.isPropagatedClock()) timing.setPropagatedClock(true);
+        const bool prop_clk = timing.isPropagatedClock();
+        bool any_clk = force_prop_clock && prop_clk;
+        for (ieco::NetId nid : nets) {
+          if (nid == ieco::kInvalidId || !design.isNetAlive(nid)) continue;
+          if (design.isClockNet(nid)) {
+            if (!prop_clk) continue;
+            any_clk = true;
+          }
+          eval.parasitics().estimateNetGlobalRouteRc(nid);
+          timing.markDirtyNet(nid);
+        }
+        if (any_clk) timing.setPropagatedClock(true);
+      };
+
+      if (routing.dirtyNetCount() > 0) {
+        const std::vector<ieco::NetId> pre_dirty = routing.dirtyNets();
+        routing.updateDirtyNets(0);
+        refreshGrNetsRc(pre_dirty);
         timing.updateIncremental();
       }
       const uint32_t pre_slots = design.numNetSlots();
-      std::vector<ieco::NetId> all_nets;
-      all_nets.reserve(pre_slots);
-      for (uint32_t i = 0; i < pre_slots; ++i) all_nets.push_back(i);
-      ieco::RouteSnapshot gr_snap = routing.snapshotRoutes(all_nets);
-      gr_snap.saved_trees.clear();
       const auto gr_before = timing.globalMetrics();
       const double gr_ovf_before = routing.totalOverflow();
+
+      // ExactEgr snapshots must be taken while dirty_nets is empty so rollback
+      // restores an empty dirty set; ExactEgr automatically journals any
+      // collateral pre-existing nets modified during updateDirtyNets(0).
+      // Non-ExactEgr backends (native iRT GR / fallback) have no collateral
+      // journaling and clear restored nets from dirty_nets, so we snapshot the
+      // exact pre-slot union of touched/EventBus-dirty nets right before routing.
+      const bool use_exact_egr = routing.isUsingExactEgr();
+      ieco::RouteSnapshot gr_snap;
+      if (use_exact_egr) {
+        gr_snap = routing.snapshotRoutes(orig_nets);
+        gr_snap.saved_trees.clear();
+      }
 
       ieco::EcoTransaction tree_tx(design);
       if (eval.abacus()) eval.abacus()->beginTx();
       bool ok = true;
+      bool root_clock_cap_changed = false;
       uint32_t removed_cnt = 0;
       uint32_t inserted_cnt = 0;
       std::unordered_set<ieco::NetId> dirty_nets(orig_nets.begin(), orig_nets.end());
@@ -3416,8 +3441,19 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
           const int32_t old_rw = design.masterSize(design.instMaster(tree.root_inst)).w;
           ok = design.replaceMaster(tree.root_inst, best.root_driver_master);
           const int32_t new_rw = design.masterSize(best.root_driver_master).w;
-          if (ok && eval.abacus() && new_rw != old_rw) {
-            eval.abacus()->resizeCell(tree.root_inst, new_rw);
+          if (ok) {
+            for (ieco::PinId rp : design.instPins(tree.root_inst)) {
+              const ieco::NetId rn = design.pinNet(rp);
+              if (rn == ieco::kInvalidId || !design.isNetAlive(rn)) continue;
+              if (design.isClockNet(rn) || timing.isClockNet(rn)) {
+                root_clock_cap_changed = true;
+              } else {
+                dirty_nets.insert(rn);
+              }
+            }
+            if (eval.abacus() && new_rw != old_rw) {
+              eval.abacus()->resizeCell(tree.root_inst, new_rw);
+            }
           }
         }
         if (ok && best.kind != WinKind::kDissolve) {
@@ -3445,15 +3481,31 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
         }
       }
 
+      // Collect the deterministic union of explicitly touched non-clock nets and
+      // EventBus-invalidated nets (including routed clock nets when enabled).
+      std::unordered_set<ieco::NetId> all_trial_dirty = dirty_nets;
+      for (ieco::NetId rn : routing.dirtyNets()) {
+        if (rn != ieco::kInvalidId) all_trial_dirty.insert(rn);
+      }
+      std::vector<ieco::NetId> trial_dirty_nets(all_trial_dirty.begin(), all_trial_dirty.end());
+      std::sort(trial_dirty_nets.begin(), trial_dirty_nets.end());
+      std::vector<ieco::NetId> restore_nets;
+      restore_nets.reserve(trial_dirty_nets.size());
+      for (ieco::NetId dn : trial_dirty_nets) {
+        if (dn < pre_slots) restore_nets.push_back(dn);
+      }
+      if (!use_exact_egr && !restore_nets.empty()) {
+        gr_snap = routing.snapshotRoutes(restore_nets);
+        gr_snap.saved_trees.clear();
+      }
+
       bool gr_accepted = false;
       if (ok) {
         for (ieco::NetId dn : dirty_nets) {
-          if (dn != ieco::kInvalidId && design.isNetAlive(dn)) routing.markDirtyNet(dn);
+          if (dn != ieco::kInvalidId) routing.markDirtyNet(dn);
         }
-        routing.updateDirtyNets(4);
-        eval.parasitics().setRoutingView(&routing);
-        eval.parasitics().estimateAllGlobalRouteRc();
-        if (timing.isPropagatedClock()) timing.setPropagatedClock(true);
+        routing.updateDirtyNets(0);
+        refreshGrNetsRc(trial_dirty_nets, root_clock_cap_changed);
         timing.updateIncremental();
 
         const auto gr_after = timing.globalMetrics();
@@ -3502,17 +3554,24 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
       } else {
         const uint32_t post_slots = design.numNetSlots();
         eval.parasitics().eraseNetsFrom(pre_slots);
+        for (ieco::NetId net = pre_slots; net < post_slots; ++net) {
+          if (design.isNetAlive(net)) timing.clearNetParasitics(net);
+        }
         if (eval.abacus()) eval.abacus()->rollbackTx();
         tree_tx.rollback();
+        std::vector<ieco::NetId> post_rb_refresh = restore_nets;
         if (gr_snap.snapshot_id) {
           routing.restoreRoutes(gr_snap);
           for (ieco::NetId net = pre_slots; net < post_slots; ++net) routing.markDirtyNet(net);
+          const std::vector<ieco::NetId> leftover = routing.dirtyNets();
           routing.updateDirtyNets(0);
           routing.releaseSnapshot(gr_snap);
+          post_rb_refresh.insert(post_rb_refresh.end(), leftover.begin(), leftover.end());
+          std::sort(post_rb_refresh.begin(), post_rb_refresh.end());
+          post_rb_refresh.erase(std::unique(post_rb_refresh.begin(), post_rb_refresh.end()),
+                                post_rb_refresh.end());
         }
-        eval.parasitics().setRoutingView(&routing);
-        eval.parasitics().estimateAllGlobalRouteRc();
-        if (timing.isPropagatedClock()) timing.setPropagatedClock(true);
+        refreshGrNetsRc(post_rb_refresh, root_clock_cap_changed);
         timing.updateIncremental();
       }
     } else if (best.kind == WinKind::kInPlacePolSwap) {

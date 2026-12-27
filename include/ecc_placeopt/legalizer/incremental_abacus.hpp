@@ -68,6 +68,8 @@ class IncrementalAbacus {
   /// transaction (falls back to full `verifyLegal()` when outside a transaction or if the
   /// pre-transaction baseline was not verified legal).
   bool verifyTouchedSubrows() const;
+  bool baseLegal() const { return base_legal_; }
+  uint64_t fullVerifyCount() const { return full_verify_count_; }
   /// O(1) incremental movable standard-cell area matching `computeMovableStdCellAreaDbu2/Um2`
   /// (includes non-fixed core stdcells tracked as protected/dont_touch obstacles at init,
   /// excludes padding sites).
@@ -159,7 +161,10 @@ class IncrementalAbacus {
   void touchInstMap(ieco::InstId inst);
   void noteMutation() {
     ++mutation_seq_;
-    if (tx_stack_.empty()) base_legal_ = false;
+    if (tx_stack_.empty()) {
+      base_legal_ = false;
+      base_illegal_known_ = false;
+    }
   }
   double placeCellInSubrow(int cid, int sr_id, bool is_trial, bool prefer_sparse);
   void detachCellFromSubrow(int cid);
@@ -192,8 +197,11 @@ class IncrementalAbacus {
   int64_t locked_movable_area_dbu2_ = 0;
   int64_t tracked_movable_area_dbu2_ = 0;
   mutable bool base_legal_ = false;
-  uint64_t mutation_seq_ = 0;
+  mutable bool base_illegal_known_ = false;
+  mutable uint64_t base_illegal_seq_ = 0;
+  uint64_t mutation_seq_ = 1;
   mutable uint64_t verified_seq_ = 0;
+  mutable uint64_t full_verify_count_ = 0;
 
   unsigned total_moved_cells_ = 0;
   double max_disp_dbu_ = 0.0;

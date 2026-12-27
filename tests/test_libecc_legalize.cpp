@@ -607,6 +607,90 @@ int main() {
       check(std::abs(bab.movableAreaUm2() -
                      ecc_placeopt::analysis::computeMovableStdCellAreaUm2(bdv)) < 1e-9,
             "bench20k post-rollback movableAreaUm2 mismatch");
+
+      // 6b. Regression test for sticky base_legal_ = false:
+      //     Outside-tx mutation -> rolled-back trials -> unverified commit -> verified commit ->
+      //     nested depth-2 trials must recover base_legal_ = true and stay on the O(|touched|)
+      //     fast path (zero extra full-chip verifyLegal() scans), while an illegal base keeps
+      //     base_legal_ == false and never reports a false positive.
+      {
+        const ieco::InstId m2 = bdv.findInst("u_51_100");
+        const ieco::MasterId bm_buf1 = bdv.findMaster("BUFX1");
+        check(m2 != ieco::kInvalidId && bm_buf1 != ieco::kInvalidId,
+              "bench20k sticky-base lookup failed");
+        check(bab.baseLegal(), "bench20k must start with baseLegal() == true");
+
+        // (a) Outside-tx mutation clears base_legal_.
+        check(bab.resizeCell(mid_inst, 1200), "outside-tx resizeCell failed");
+        check(!bab.baseLegal(), "outside-tx mutation must clear baseLegal()");
+
+        // (b) First trial checks base ONCE on beginTx(), then verifyTouchedSubrows() takes the
+        //     O(|touched|) fast path; subsequent rolled-back trials do 0 full scans!
+        const uint64_t full_before_rb = bab.fullVerifyCount();
+        for (int t = 0; t < 10; ++t) {
+          bab.beginTx();
+          check(bab.resizeCell(m2, 1200), "trial resizeCell failed");
+          check(bab.verifyTouchedSubrows(), "trial verifyTouchedSubrows failed");
+          bab.rollbackTx();
+        }
+        check(bab.baseLegal(), "legal base must remain baseLegal() == true after rollbacks");
+        check(bab.fullVerifyCount() == full_before_rb + 1u,
+              "10 rolled-back trials after outside-tx edit must run at most 1 full verifyLegal()");
+
+        // (c) Unverified commit clears base_legal_, and a verified commit restores base_legal_ = true.
+        bab.beginTx();
+        check(bab.resizeCell(mid_inst, 400), "unverified commit resizeCell failed");
+        bab.commitTx();  // intentionally unverified
+        check(!bab.baseLegal(), "unverified outer commit must clear baseLegal()");
+
+        const uint64_t full_before_commit = bab.fullVerifyCount();
+        bab.beginTx();
+        check(bab.resizeCell(m2, 1200), "verified commit resizeCell failed");
+        check(bab.verifyTouchedSubrows(), "verified commit verifyTouchedSubrows failed");
+        bab.commitTx();
+        check(bab.baseLegal(), "verified outer commit must restore baseLegal() == true");
+        check(bab.fullVerifyCount() == full_before_commit + 1u,
+              "re-verifying base on beginTx + verified commit must take only 1 full scan");
+
+        // (d) Nested outer-wave tx + inner trials (as in Post-GR runGuardedGrWave -> ConeOpt)
+        //     must run 100% on the O(|touched|) fast path with 0 full scans and >50x speedup!
+        const uint64_t full_before_nested = bab.fullVerifyCount();
+        bab.beginTx();  // outer wave tx (depth 1)
+        bab.beginTx();  // inner trial tx (depth 2)
+        check(bab.resizeCell(mid_inst, 1200), "nested resizeCell failed");
+        check(bab.verifyTouchedSubrows(), "nested verifyTouchedSubrows failed");
+        const auto tn0 = std::chrono::steady_clock::now();
+        int nested_ok = 0;
+        for (int i = 0; i < kBenchIters; ++i) {
+          nested_ok += bab.verifyTouchedSubrows() ? 1 : 0;
+        }
+        const auto tn1 = std::chrono::steady_clock::now();
+        check(nested_ok == kBenchIters, "nested verifyTouchedSubrows results unexpected");
+        check(bab.fullVerifyCount() == full_before_nested,
+              "nested verifyTouchedSubrows after recovery must execute 0 full verifyLegal() scans");
+        const double nested_fast_us =
+            std::chrono::duration<double, std::micro>(tn1 - tn0).count() / kBenchIters;
+        const double nested_speedup = full_us / std::max(nested_fast_us, 1e-6);
+        std::cout << "  bench20k post-recovery nested: verifyTouchedSubrows=" << nested_fast_us
+                  << " us (speedup=" << nested_speedup << "x, full_scans=0)\n";
+        check(nested_speedup > 50.0,
+              "post-recovery nested verifyTouchedSubrows must remain >50x faster than verifyLegal");
+        bab.rollbackTx();  // pop depth 2
+        bab.rollbackTx();  // pop depth 1
+        check(bab.baseLegal(), "baseLegal() must stay true after nested rollback");
+
+        // (e) Illegal base (overflow_failed_ outside tx) must stay baseLegal() == false and
+        //     never report true from verifyTouchedSubrows().
+        check(!bab.resizeCell(mid_inst, (kSitesPerRow + 10) * 200),
+              "oversized outside-tx resize must trigger overflow failure");
+        check(!bab.baseLegal(), "illegal overflow base must have baseLegal() == false");
+        bab.beginTx();
+        check(!bab.verifyTouchedSubrows() && !bab.verifyLegal(),
+              "illegal base must fail both verifyTouchedSubrows and verifyLegal");
+        bab.rollbackTx();
+        check(!bab.baseLegal(), "illegal base must stay baseLegal() == false after rollback");
+      }
+
       bsess.flushAllAndDetach();
     }
 

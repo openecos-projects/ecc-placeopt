@@ -41,8 +41,11 @@ bool IncrementalAbacus::init(ieco::DesignView& design,
   locked_movable_area_dbu2_ = 0;
   tracked_movable_area_dbu2_ = 0;
   base_legal_ = false;
-  mutation_seq_ = 0;
+  base_illegal_known_ = false;
+  base_illegal_seq_ = 0;
+  mutation_seq_ = 1;
   verified_seq_ = 0;
+  full_verify_count_ = 0;
   total_moved_cells_ = 0;
   max_disp_dbu_ = 0.0;
 
@@ -274,7 +277,9 @@ bool IncrementalAbacus::init(ieco::DesignView& design,
     overflow_failed_ = false;
     tracked_movable_area_dbu2_ = 0;
     base_legal_ = false;
-    mutation_seq_ = 0;
+    base_illegal_known_ = false;
+    base_illegal_seq_ = 0;
+    mutation_seq_ = 1;
     verified_seq_ = 0;
     total_moved_cells_ = 0;
     max_disp_dbu_ = 0.0;
@@ -426,6 +431,10 @@ void IncrementalAbacus::touchInstMap(ieco::InstId inst) {
 }
 
 void IncrementalAbacus::beginTx() {
+  if (tx_stack_.empty() && active_ && !overflow_failed_ && !base_legal_ &&
+      !(base_illegal_known_ && base_illegal_seq_ == mutation_seq_)) {
+    (void)verifyLegal();
+  }
   TxFrame frame;
   frame.orig_num_cells = cells_.size();
   frame.saved_overflow_failed = overflow_failed_;
@@ -440,9 +449,11 @@ void IncrementalAbacus::beginTx() {
 void IncrementalAbacus::commitTx() {
   if (tx_stack_.empty()) return;
   if (tx_stack_.size() == 1u) {
+    const uint64_t saved_mutation_seq = tx_stack_.back().saved_mutation_seq;
     tx_stack_.pop_back();
-    if (mutation_seq_ != verified_seq_) {
-      base_legal_ = false;
+    base_legal_ = (active_ && !overflow_failed_ && mutation_seq_ == verified_seq_);
+    if (base_legal_ || mutation_seq_ != saved_mutation_seq) {
+      base_illegal_known_ = false;
     }
     return;
   }
@@ -488,6 +499,9 @@ void IncrementalAbacus::rollbackTx() {
   base_legal_ = frame.saved_base_legal;
   mutation_seq_ = frame.saved_mutation_seq;
   verified_seq_ = frame.saved_verified_seq;
+  if (tx_stack_.empty() && base_legal_) {
+    base_illegal_known_ = false;
+  }
 }
 
 void IncrementalAbacus::collapseSubrowCells(int sr_id, bool record_pending) {
@@ -1088,20 +1102,32 @@ bool IncrementalAbacus::verifySubrow(int sr_id) const {
 
 bool IncrementalAbacus::verifyLegal() const {
   if (!active_ || overflow_failed_) return false;
+  ++full_verify_count_;
+  auto markIllegalIfBase = [&]() -> bool {
+    if (tx_stack_.empty()) {
+      base_legal_ = false;
+      base_illegal_known_ = true;
+      base_illegal_seq_ = mutation_seq_;
+    }
+    return false;
+  };
   size_t placed_count = 0;
   for (int sr_id = 0; sr_id < static_cast<int>(subrows_.size()); ++sr_id) {
-    if (!verifySubrow(sr_id)) return false;
+    if (!verifySubrow(sr_id)) return markIllegalIfBase();
     placed_count += subrows_[sr_id].cells.size();
   }
   size_t alive_count = 0;
   for (const auto& c : cells_) {
     if (!c.alive) continue;
-    if (c.cur_subrow < 0 || c.inst == ieco::kInvalidId) return false;
+    if (c.cur_subrow < 0 || c.inst == ieco::kInvalidId) return markIllegalIfBase();
     ++alive_count;
   }
-  if (alive_count != placed_count) return false;
+  if (alive_count != placed_count) return markIllegalIfBase();
   verified_seq_ = mutation_seq_;
-  if (tx_stack_.empty()) base_legal_ = true;
+  if (tx_stack_.empty()) {
+    base_legal_ = true;
+    base_illegal_known_ = false;
+  }
   return true;
 }
 

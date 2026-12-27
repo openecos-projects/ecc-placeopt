@@ -55,6 +55,22 @@ void write_stage_json(const std::filesystem::path& path, const Json& j) {
 
 }  // namespace
 
+void apply_size_only_rawdb_updates(python_interface::PlaceDB& rawdb,
+                                   const std::vector<SizeOnlyRawdbUpdate>& updates,
+                                   bool sync_from_idb) {
+  if (updates.empty()) return;
+  for (const auto& u : updates) {
+    if (u.node_id < 0) continue;
+    const size_t idx = static_cast<size_t>(u.node_id);
+    if (idx < rawdb.node_master_names.size()) rawdb.node_master_names[idx] = u.master_name;
+    if (idx < rawdb.node_size_x.size() && u.width_dbu > 0) rawdb.node_size_x[idx] = u.width_dbu;
+    if (idx < rawdb.node_size_y.size() && u.height_dbu > 0) rawdb.node_size_y[idx] = u.height_dbu;
+  }
+  if (sync_from_idb) {
+    ecc_placeopt_native::syncPlacementFromIdb(rawdb);
+  }
+}
+
 RepairBufferingStageResult run_repair_buffering_stage(
     PlaceOptConfig& cfg,
     MacroPlaceDB& placedb,
@@ -101,6 +117,7 @@ RepairBufferingStageResult run_repair_buffering_stage(
     node_name_to_id[rawdb.node_names[i]] = static_cast<int64_t>(i);
   }
 
+  std::vector<SizeOnlyRawdbUpdate> resized_rawdb_updates;
   std::unordered_map<std::string, ieco::MasterId> initial_masters_by_name;
   uint32_t alive_before = 0;
   uint32_t alive_after = 0;
@@ -528,10 +545,16 @@ RepairBufferingStageResult run_repair_buffering_stage(
           ++res.resized_count;
           const std::string mname(design.masterName(new_m));
           auto nit = node_name_to_id.find(iname);
-          auto mit = libcell_name_to_id.find(mname);
-          if (nit != node_name_to_id.end() && mit != libcell_name_to_id.end()) {
-            res.resized_node_ids.push_back(nit->second);
-            res.resized_target_cell_ids.push_back(mit->second);
+          if (nit != node_name_to_id.end()) {
+            const auto msize = design.masterSize(new_m);
+            const bool rot90 = ieco::isRightAngleOrient(design.instOrient(id));
+            resized_rawdb_updates.push_back(
+                {nit->second, mname, rot90 ? msize.h : msize.w, rot90 ? msize.w : msize.h});
+            auto mit = libcell_name_to_id.find(mname);
+            if (mit != libcell_name_to_id.end()) {
+              res.resized_node_ids.push_back(nit->second);
+              res.resized_target_cell_ids.push_back(mit->second);
+            }
           }
         }
       }
@@ -664,6 +687,12 @@ RepairBufferingStageResult run_repair_buffering_stage(
         }
       }
     }
+  }
+
+  if (res.size_only_inplace && !resized_rawdb_updates.empty()) {
+    // Keep rawdb masters, physical dimensions, and pin offsets in sync with iDB
+    // so downstream master-only incremental refreshes observe the resized cell geometry.
+    apply_size_only_rawdb_updates(rawdb, resized_rawdb_updates, /*sync_from_idb=*/true);
   }
 
   if (any_mutation && (used_opensta || res.deleted_count > 0) &&

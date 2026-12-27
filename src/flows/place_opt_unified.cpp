@@ -1215,31 +1215,36 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
   early_gr.sync(/*max_ovf_iters=*/1);
 
   if (shared_phase2) {
-    if (!lens.valid) throw std::runtime_error("Phase 2 has no physical selection");
-    opt::Phase2Options eff_phase2 = phase2;
-    const auto phase2_cts_res =
-        computePreCtsUtilizationReserve(design, timing, cfg.max_utilization);
-    const double phase2_max_util =
-        std::clamp(phase2_cts_res.growth_ceiling, 0.01, cfg.max_utilization);
-    const double cur_phase2_util = analysis::computePlaceableUtilization(design);
-    // Drive Phase-2 cone scope continuously from the active failing-cone frontier
-    // and live CTS-reserved pre-CTS utilization headroom (preserving explicit user
-    // overrides such as --phase2-max-cones 5 or shadow diagnostics).
-    if (eff_phase2.engine == opt::Phase2Engine::kPhySyn && !eff_phase2.shadow &&
-        (eff_phase2.max_cones == 0u || eff_phase2.max_cones == 10u)) {
-      eff_phase2.max_cones = computePhase2FrontierConeScope(
-          lens.selected_insts.size(), cur_phase2_util, phase2_max_util);
+    if (!lens.valid) {
+      std::clog << "[PHASE2-PREP] rd_resizes_replayed=" << resized.size()
+                << " selected=0 (no eligible combinational selection; skipping Phase 2 resynthesis)\n";
+      tracePhase2Sta(session, "post_commit");
+    } else {
+      opt::Phase2Options eff_phase2 = phase2;
+      const auto phase2_cts_res =
+          computePreCtsUtilizationReserve(design, timing, cfg.max_utilization);
+      const double phase2_max_util =
+          std::clamp(phase2_cts_res.growth_ceiling, 0.01, cfg.max_utilization);
+      const double cur_phase2_util = analysis::computePlaceableUtilization(design);
+      // Drive Phase-2 cone scope continuously from the active failing-cone frontier
+      // and live CTS-reserved pre-CTS utilization headroom (preserving explicit user
+      // overrides such as --phase2-max-cones 5 or shadow diagnostics).
+      if (eff_phase2.engine == opt::Phase2Engine::kPhySyn && !eff_phase2.shadow &&
+          (eff_phase2.max_cones == 0u || eff_phase2.max_cones == 10u)) {
+        eff_phase2.max_cones = computePhase2FrontierConeScope(
+            lens.selected_insts.size(), cur_phase2_util, phase2_max_util);
+      }
+      std::clog << "[PHASE2-PREP] rd_resizes_replayed=" << resized.size()
+                << " selected=" << lens.selected_insts.size()
+                << " signal_nets_in_snapshot=" << orig_nets.size()
+                << " max_cones=" << eff_phase2.max_cones
+                << " cur_util=" << (cur_phase2_util * 100.0) << "%"
+                << " cts_reserve=" << (phase2_cts_res.cts_reserve_du * 100.0) << "%"
+                << " phase2_max_util=" << (phase2_max_util * 100.0) << "%\n";
+      opt::runPhase2Resyn(session, parasitics, lens, eff_phase2, phase2_max_util,
+                          cfg.respect_dont_use);
+      tracePhase2Sta(session, "post_commit");
     }
-    std::clog << "[PHASE2-PREP] rd_resizes_replayed=" << resized.size()
-              << " selected=" << lens.selected_insts.size()
-              << " signal_nets_in_snapshot=" << orig_nets.size()
-              << " max_cones=" << eff_phase2.max_cones
-              << " cur_util=" << (cur_phase2_util * 100.0) << "%"
-              << " cts_reserve=" << (phase2_cts_res.cts_reserve_du * 100.0) << "%"
-              << " phase2_max_util=" << (phase2_max_util * 100.0) << "%\n";
-    opt::runPhase2Resyn(session, parasitics, lens, eff_phase2, phase2_max_util,
-                        cfg.respect_dont_use);
-    tracePhase2Sta(session, "post_commit");
   } else {
     // Step 2: Run PR #600 Pareto Low-Stack Top-30% Resyn with HFN trees protected and
     //         exact physical post-HFN lens (100% live SAT CEC + Delay-Area-Util Pareto!).

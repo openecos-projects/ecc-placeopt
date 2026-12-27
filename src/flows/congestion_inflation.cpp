@@ -935,7 +935,7 @@ Json finalize_inflation_s5b1(PlacementEngine& engine) {
         for (size_t idx = 0; idx < applied_actions.size(); ++idx) {
           if (!bad_idx.count(idx)) filtered.push_back(applied_actions[idx]);
         }
-        std::clog << "WARNING: S5B1 filtered " << bad_idx.size() << "/" << applied_actions.size()
+        std::clog << "WARNING: joint placement filtered " << bad_idx.size() << "/" << applied_actions.size()
                   << " preflight-rejected buffer actions and retrying " << filtered.size() << "\n";
         applied_actions = std::move(filtered);
         result = ecc_placeopt_native::applyBufferActions(applied_actions);
@@ -953,7 +953,7 @@ Json finalize_inflation_s5b1(PlacementEngine& engine) {
                             {"rejected_actions", rejected}, {"requires_refresh", result.requires_refresh},
                             {"message", result.message}};
       if (!result.ok || result.accepted_count != applied_actions.size()) {
-        throw std::runtime_error("S5B1 native buffer transaction failed: " + summary["commit"].dump());
+        throw std::runtime_error("joint placement native buffer transaction failed: " + summary["commit"].dump());
       }
       buffer_mutated = result.accepted_count != 0;
     }
@@ -979,7 +979,7 @@ Json finalize_inflation_s5b1(PlacementEngine& engine) {
       summary["refresh"] = refresh_from_ecc_backend(engine,
           summary["native_sizing"].value("accepted_count", 0) > 0, buffer_mutated);
     }
-    if (summary["refresh"].value("status", std::string()) != "ok") throw std::runtime_error("S5B1 terminal refresh failed");
+    if (summary["refresh"].value("status", std::string()) != "ok") throw std::runtime_error("joint placement terminal refresh failed");
     const double physical_area = placedb.total_movable_node_area;
     const double expected_area = summary["gp_area"]["movable"].get<double>();
     summary["materialized_movable_area"] = physical_area;
@@ -991,17 +991,17 @@ Json finalize_inflation_s5b1(PlacementEngine& engine) {
         std::abs(physical_area - expected_area) /
         std::max({1.0, std::abs(physical_area), std::abs(expected_area)});
     if (!padding_changed && !preflight_filtered && area_rel_delta > 0.02) {
-      throw std::runtime_error("S5B1 materialized movable area differs from the GP area");
+      throw std::runtime_error("joint placement materialized movable area differs from the GP area");
     }
     if (padding_changed) {
-      std::clog << "WARNING: S5B1 terminal refresh degraded cell_padding_x (" << pre_refresh_pad
+      std::clog << "WARNING: joint placement terminal refresh degraded cell_padding_x (" << pre_refresh_pad
                 << " -> " << placedb.cell_padding_x << "); physical_area=" << physical_area
                 << " expected_area=" << expected_area << "\n";
       summary["materialized_area_consistency"] = "padding_degraded";
     } else if (preflight_filtered) {
       summary["materialized_area_consistency"] = "preflight_filtered";
     } else if (area_rel_delta > 1e-6) {
-      std::clog << "WARNING: S5B1 terminal movable area delta=" << (physical_area - expected_area)
+      std::clog << "WARNING: joint placement terminal movable area delta=" << (physical_area - expected_area)
                 << " (" << (area_rel_delta * 100.0) << "%)\n";
       summary["materialized_area_consistency"] = "minor_delta";
     } else {
@@ -1033,11 +1033,11 @@ Json finalize_inflation_s5b1(PlacementEngine& engine) {
                                       d_metric_opts ? &*d_metric_opts : nullptr);
     engine.rsmt = result.rsmt_wl;
     engine.hpwl = result.hpwl;
-    if (!result.legal) throw std::runtime_error("S5B1 terminal placement is not legal");
+    if (!result.legal) throw std::runtime_error("joint placement terminal placement is not legal");
     summary["final_timing"] = evaluate_sta_only_state(
         terminal, placedb, *legalizer.data_collections, legalizer.op_collections, legalizer.pos);
     for (const char* key : {"wns", "tns"}) {
-      if (!std::isfinite(summary["final_timing"][key].get<double>())) throw std::runtime_error("S5B1 terminal STA produced non-finite WNS/TNS");
+      if (!std::isfinite(summary["final_timing"][key].get<double>())) throw std::runtime_error("joint placement terminal STA produced non-finite WNS/TNS");
     }
     const char* save_s5b1_env = std::getenv("ECC_PLACEOPT_SAVE_S5B1_DEF");
     const bool write_s5b1_artifacts =

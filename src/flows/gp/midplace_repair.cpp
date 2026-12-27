@@ -727,6 +727,13 @@ Json MidplaceRepairSession::sync_size_only_runtime(NonLinearPlace& placer, Place
     }
   }
   const auto after = capture_area(dc, placedb_, 0.0, cap);
+  for (const int64_t nid : inst_ids) {
+    if (nid >= 0 && static_cast<size_t>(nid) < rawdb_.node_master_names.size() &&
+        static_cast<size_t>(nid) < placedb_.node_master_names.size()) {
+      placedb_.node_master_names[static_cast<size_t>(nid)] =
+          rawdb_.node_master_names[static_cast<size_t>(nid)];
+    }
+  }
   placedb_.total_movable_node_area = after.movable;
   placedb_.total_filler_node_area = after.filler;
   if (placer.inflation_state && placer.inflation_state->target_area) {

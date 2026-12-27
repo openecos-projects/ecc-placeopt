@@ -9,7 +9,9 @@
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/flows/diff_sizing.h>
 #include <ecc_placeopt/flows/flow_config.h>
+#include <ecc_placeopt/flows/repair_buffering.h>
 #include <ecc_placeopt/macro_place_db.h>
+#include <ieco/eco_session.hpp>
 #include <ecc_placeopt/ops/discrete_gradient_topk/runtime_cells.h>
 #include <ecc_placeopt/ops/gpugr/xplace_router.h>
 #include <ecc_placeopt/params.h>
@@ -997,6 +999,57 @@ END DESIGN
       for (const char* k : {"wns", "tns", "slew_violation", "cap_violation", "leakage"}) {
         check(std::abs(inc_sta.at(k).get<double>() - ref_sta.at(k).get<double>()) <= 1e-6,
               std::string("parity: STA metric ") + k);
+      }
+
+      // Regression: size-only in-place iECO resize (mutating iDB directly without applySizing)
+      // must keep rawdb masters, DBU sizes, and pin offsets in sync so downstream
+      // refresh_sizing_masters_in_place preserves exact movable area and cell widths.
+      {
+        ecc_placeopt::flows::SizeOnlyRawdbUpdate upd;
+        {
+          ieco::EcoSession eco_sess;
+          check(eco_sess.design().attachFromCurrentIdm(), "size_only_inplace attachFromCurrentIdm");
+          auto& dv = eco_sess.design();
+          const ieco::InstId buf_inst = dv.findInst("u_buf");
+          const ieco::MasterId m_x1 = dv.findMaster("BUFX1_LVT");
+          check(buf_inst != ieco::kInvalidId && m_x1 != ieco::kInvalidId,
+                "size_only_inplace missing u_buf or BUFX1_LVT");
+          check(dv.replaceMaster(buf_inst, m_x1), "size_only_inplace replaceMaster BUFX1_LVT");
+          const auto msize = dv.masterSize(m_x1);
+          const bool rot90 = ieco::isRightAngleOrient(dv.instOrient(buf_inst));
+          upd = {u_buf_id, "BUFX1_LVT", rot90 ? msize.h : msize.w, rot90 ? msize.w : msize.h};
+          eco_sess.flushAllAndDetach();
+        }
+        ecc_placeopt::flows::apply_size_only_rawdb_updates(sz_raw, {upd}, /*sync_from_idb=*/true);
+        check(sz_raw.node_master_names[static_cast<std::size_t>(u_buf_id)] == "BUFX1_LVT",
+              "size_only_inplace rawdb master name synced");
+        check(sz_raw.node_size_x[static_cast<std::size_t>(u_buf_id)] == upd.width_dbu &&
+                  sz_raw.node_size_y[static_cast<std::size_t>(u_buf_id)] == upd.height_dbu,
+              "size_only_inplace rawdb DBU size synced");
+
+        const auto inc_rep2 = inc_db.refresh_sizing_masters_in_place(sz_cfg, sz_raw);
+        check(inc_rep2.value("changed_instance_count", int64_t{0}) == 1,
+              "size_only_inplace refresh must detect changed_instance_count == 1");
+
+        ecc_placeopt::PlaceOptConfig ref2_cfg = sz_cfg_orig;
+        const auto ref2_raw = ecc_placeopt_native::buildPlaceDB({.with_sta = true});
+        const bool ref2_model_only = ecc_placeopt::prepare_place_timing(ref2_cfg);
+        const auto ref2_t = ecc_placeopt_native::buildPlaceDBTiming(ref2_raw, ref2_model_only);
+        ecc_placeopt::MacroPlaceDB ref2_db;
+        ref2_db.init_db(ref2_cfg, ref2_raw, &ref2_t);
+
+        check(inc_db.node_master_names == ref2_db.node_master_names,
+              "size_only_inplace parity: node_master_names");
+        check(inc_db.node_size_x == ref2_db.node_size_x, "size_only_inplace parity: node_size_x");
+        check(inc_db.node_size_y == ref2_db.node_size_y, "size_only_inplace parity: node_size_y");
+        check(std::abs(inc_db.total_movable_node_area - ref2_db.total_movable_node_area) <= 1e-6,
+              "size_only_inplace parity: total_movable_node_area must match exact GP area");
+
+        // Restore u_buf back to BUFX2_RVT so subsequent sub-tests see the expected baseline.
+        const auto restore_res = ecc_placeopt_native::applySizing(sz_raw, {u_buf_id}, {"BUFX2_RVT"});
+        check(restore_res.ok && restore_res.accepted_count == 1, "restore BUFX2_RVT failed");
+        ecc_placeopt_native::syncPlacementFromIdb(sz_raw);
+        (void)inc_db.refresh_sizing_masters_in_place(sz_cfg, sz_raw);
       }
 
       // End-to-end carrier_incremental refresh parity (simultaneous sizing + buffer commit)

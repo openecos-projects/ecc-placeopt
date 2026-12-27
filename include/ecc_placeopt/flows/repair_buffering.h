@@ -48,6 +48,20 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
     double target_util = 0.95,
     bool respect_dont_touch = true);
 
+struct SizeOnlyRawdbUpdate {
+  int64_t node_id = -1;
+  std::string master_name;
+  int32_t width_dbu = 0;
+  int32_t height_dbu = 0;
+};
+
+/// Apply in-place resized master names and unscaled DBU dimensions to rawdb
+/// (and sync placement/pin offsets from iDB when sync_from_idb is true) so
+/// subsequent master-only incremental refreshes observe the updated geometry.
+void apply_size_only_rawdb_updates(python_interface::PlaceDB& rawdb,
+                                   const std::vector<SizeOnlyRawdbUpdate>& updates,
+                                   bool sync_from_idb = true);
+
 struct RepairBufferingStageResult {
   std::string status = "ok";
   std::string mode = "repair_design_then_timing";

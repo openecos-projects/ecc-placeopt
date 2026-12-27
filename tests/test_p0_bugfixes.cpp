@@ -19,8 +19,10 @@
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/clock/useful_skew.hpp"
+#include "ecc_placeopt/flows/place_opt_unified.hpp"
 #include "ecc_placeopt/flows/route_opt_unified.hpp"
 #include "ecc_placeopt/flows/unified_flow_types.hpp"
+#include "ecc_placeopt/opt/resyn/phase2_resyn.hpp"
 #include "ecc_placeopt/opt/buffering/spatial_hfn.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
 #include "ieco/eco_session.hpp"
@@ -3563,6 +3565,281 @@ END PREROUTE_CAP_TABLE
   }
 }
 
+void testPhase2EmptyCombinationalSelectionNoOp() {
+  namespace fs = std::filesystem;
+  const fs::path tmp =
+      fs::temp_directory_path() / ("test_p0_phase2_empty_comb_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  auto writeText = [](const fs::path& p, const std::string& text) {
+    std::ofstream out(p);
+    check(static_cast<bool>(out), "cannot write " + p.string());
+    out << text;
+  };
+  try {
+    const fs::path tech_lef = tmp / "tech.lef";
+    const fs::path cell_lef = tmp / "cells.lef";
+    const fs::path lib_path = tmp / "cells.lib";
+    const fs::path def_path = tmp / "reg_only.def";
+    const fs::path sdc_path = tmp / "reg_only.sdc";
+    const fs::path cfg_path = tmp / "db.json";
+
+    writeText(tech_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M1
+LAYER VIA1
+  TYPE CUT ;
+  SPACING 0.1 ;
+END VIA1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M2
+VIA V12 DEFAULT
+  LAYER M1 ; RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER VIA1 ; RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER M2 ; RECT -0.05 -0.05 0.05 0.05 ;
+END V12
+SITE core
+  CLASS CORE ;
+  SIZE 0.2 BY 1.8 ;
+END core
+END LIBRARY
+)LEF");
+
+    writeText(cell_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.6 BY 1.8 ;
+  SYMMETRY X Y ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.1 0.4 0.2 0.6 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.4 0.4 0.5 0.6 ; END
+  END Y
+END BUFX1
+MACRO DFFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 1.8 ;
+  SYMMETRY X Y ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.2 0.2 0.4 0.4 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 0.8 0.4 1.0 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.6 0.8 1.8 1.0 ; END
+  END Q
+END DFFX1
+END LIBRARY
+)LEF");
+
+    writeText(lib_path, R"LIB(
+library(reg_only_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit(1, pf);
+  pulling_resistance_unit : "1kohm";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  default_max_transition : 1.0;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.001, 0.050");
+  }
+  lu_table_template(c2x2) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.01, 0.50");
+  }
+  cell(BUFX1) {
+    area : 1.08;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.080;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        cell_rise(t2x2) { values("0.04, 0.12", "0.08, 0.18"); }
+        rise_transition(t2x2) { values("0.02, 0.08", "0.04, 0.12"); }
+        cell_fall(t2x2) { values("0.04, 0.12", "0.08, 0.18"); }
+        fall_transition(t2x2) { values("0.02, 0.08", "0.04, 0.12"); }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 3.6;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.003; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.002;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2x2) { values("0.05, 0.08", "0.08, 0.12"); }
+        fall_constraint(c2x2) { values("0.05, 0.08", "0.08, 0.12"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2x2) { values("0.01, 0.02", "0.02, 0.03"); }
+        fall_constraint(c2x2) { values("0.01, 0.02", "0.02, 0.03"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.080;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(t2x2) { values("0.08, 0.16", "0.10, 0.20"); }
+        rise_transition(t2x2) { values("0.03, 0.09", "0.05, 0.13"); }
+        cell_fall(t2x2) { values("0.08, 0.16", "0.10, 0.20"); }
+        fall_transition(t2x2) { values("0.03, 0.09", "0.05, 0.13"); }
+      }
+    }
+  }
+}
+)LIB");
+
+    std::string def_text = R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN reg_only_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 18000 ) ;
+)DEF";
+    for (int r = 0; r < 10; ++r) {
+      def_text += "ROW ROW_" + std::to_string(r) + " core 0 " + std::to_string(r * 1800) +
+                  " N DO 100 BY 1 STEP 200 0 ;\n";
+    }
+    def_text += R"DEF(PINS 3 ;
+- clk + NET clk + DIRECTION INPUT + USE CLOCK + FIXED ( 0 0 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- d_in + NET d_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 1800 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- d_out + NET d_out + DIRECTION OUTPUT + USE SIGNAL + FIXED ( 19800 1800 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+END PINS
+COMPONENTS 2 ;
+- u_ff0 DFFX1 + PLACED ( 2000 1800 ) N ;
+- u_ff1 DFFX1 + PLACED ( 10000 1800 ) N ;
+END COMPONENTS
+NETS 4 ;
+- clk ( PIN clk ) ( u_ff0 CK ) ( u_ff1 CK ) + USE CLOCK ;
+- d_in ( PIN d_in ) ( u_ff0 D ) ;
+- n_q0 ( u_ff0 Q ) ( u_ff1 D ) ;
+- d_out ( u_ff1 Q ) ( PIN d_out ) ;
+END NETS
+END DESIGN
+)DEF";
+    writeText(def_path, def_text);
+    writeText(sdc_path, R"SDC(
+create_clock -name clk -period 5.000 [get_ports clk]
+set_input_delay 0.200 -clock clk [get_ports d_in]
+set_output_delay 0.200 -clock clk [get_ports d_out]
+)SDC");
+    writeText(cfg_path, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
+                            "\",\"lef_paths\":[\"" + cell_lef.string() + "\"]}}");
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg_path, "", ""}), "phase2_empty_comb initConfig");
+    check(ecc_placeopt_native::initTechLef(tech_lef), "phase2_empty_comb initTechLef");
+    check(ecc_placeopt_native::initLef({cell_lef}), "phase2_empty_comb initLef");
+    check(ecc_placeopt_native::readDef(def_path), "phase2_empty_comb readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "phase2_empty_comb attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "phase2_empty_comb requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib_path.string()};
+    ocfg.sdc_path = sdc_path.string();
+    ocfg.top_module_name = "reg_only_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "phase2_empty_comb attach OpenSTA");
+
+    ecc_placeopt::flows::UnifiedFlowConfig ucfg;
+    ucfg.deferred_midplace_opt = true;
+    ucfg.max_utilization = 0.90;
+    ecc_placeopt::opt::Phase2Options p2_opts;
+    p2_opts.engine = ecc_placeopt::opt::Phase2Engine::kPhySyn;
+    p2_opts.max_cones = 10u;
+
+    // Must treat 0 eligible combinational gates as a clean no-op instead of throwing.
+    const bool ok = ecc_placeopt::flows::runPhysicalLensLowStackResyn(sess, ucfg, p2_opts);
+    check(ok, "runPhysicalLensLowStackResyn must succeed as a clean no-op when 0 combinational gates exist");
+    auto& dv = sess.design();
+    check(dv.findInst("u_ff0") != ieco::kInvalidId && dv.findInst("u_ff1") != ieco::kInvalidId,
+          "register-only instances must remain intact");
+    const auto gm = sess.timing().globalMetrics();
+    check(std::isfinite(gm.setup_wns), "timing must remain valid after empty-lens Phase 2 no-op");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] Phase 2 empty combinational selection clean no-op (wns="
+              << (gm.setup_wns * 1e12f) << "ps)\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3582,6 +3859,7 @@ int main() {
     testHighFanoutSiblingHoldAndPassR2rTol();
     testSharedUpstreamHoldMetEdgeNoDeadlock();
     testPerTreeGrRtoIncrementalRcAndRollbackParity();
+    testPhase2EmptyCombinationalSelectionNoOp();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

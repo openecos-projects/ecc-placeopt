@@ -233,6 +233,35 @@ struct BatchedLowStackResult {
   double elapsed_ms = 0.0;
 };
 
+struct BatchedLowStackScalePolicy {
+  bool large_soc = false;
+  uint32_t max_waves = 0;
+  uint32_t max_gates_per_wave = 0;
+  int max_split_depth = 6;
+  uint32_t max_splits_per_wave = 48;
+  uint32_t multigate_max_waves = 0;
+  uint32_t multigate_max_cones_per_wave = 0;
+};
+
+/// Complexity-gated deterministic wave/bisection schedule for batched low-stack
+/// restructuring (zero change for designs below 100k instances; bounded waves,
+/// batch size, bisection depth/budget, and follow-up multi-gate PhySyn for >=100k SoCs).
+BatchedLowStackScalePolicy computeBatchedLowStackScalePolicy(
+    uint32_t alive_insts, const BatchedLowStackOptions& opts);
+
+/// Fast kLocalProjection screen predicate for batched low-stack trials.
+/// Rejects zero-gain / negative no-ops while passing both global-projected gains
+/// and watched-cone local slack gains (needed when capture endpoints lie >4 hops
+/// beyond the local projection horizon, where kLocalProjection leaves global WNS/TNS
+/// unchanged).
+bool batchedLowStackFastScreenWin(size_t batch_size, float fd_wns_s, float fd_tns_s,
+                                  float fd_cone_wns_s = 0.0f, float fd_cone_tns_s = 0.0f);
+
+/// Wave-level marginal-gain convergence predicate (absolute FO4 floor below 100k
+/// instances; scale-invariant relative WNS/TNS floor for >=100k SoCs).
+bool batchedLowStackWaveIsLowGain(double wave_dwns_s, double wave_dtns_s, double pre_wave_wns_s,
+                                  double pre_wave_tns_s, double d_fo4_s, bool large_soc);
+
 BatchedLowStackResult runBatchedLowStackDecomposer(
     analysis::LocalConeEvaluator& eval, const analysis::TechDesignScale& scale,
     const CellCandidates& candidates, const BatchedLowStackOptions& opts = {});

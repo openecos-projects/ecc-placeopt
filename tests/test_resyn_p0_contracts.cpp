@@ -34,6 +34,7 @@
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
 #include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
+#include "ecc_placeopt/opt/resyn/and_or_path_restructurer.hpp"
 #include "ecc_placeopt/opt/resyn/lowstack_cone_resyn.hpp"
 #include "ecc_placeopt/opt/resyn/phase2_resyn.hpp"
 #include "ecc_placeopt/opt/repair/remove_buffers.hpp"
@@ -1463,6 +1464,76 @@ int main() {
         tv.reconcileReclaimedSlots();
         tv.updateIncremental();
         std::cout << "[PASS] RTO odd-polarity dissolve protection\n";
+      }
+
+      // Test F: BatchedLowStack fast-screen no-op rejection & large-SoC deterministic schedule
+      {
+        // 1. Fast screen MUST reject zero-gain and negative trials (no false full-chip escalation)
+        check(!ecc_placeopt::opt::batchedLowStackFastScreenWin(1u, 0.0f, 0.0f),
+              "singleton zero-gain must not escalate to full incremental");
+        check(!ecc_placeopt::opt::batchedLowStackFastScreenWin(16u, 0.0f, 0.0f),
+              "batch zero-gain must not escalate to full incremental");
+        check(!ecc_placeopt::opt::batchedLowStackFastScreenWin(1u, -0.5e-12f, -10e-12f),
+              "singleton negative-gain must not escalate");
+        check(!ecc_placeopt::opt::batchedLowStackFastScreenWin(8u, -0.5e-12f, -10e-12f),
+              "batch negative-gain must not escalate");
+        // Genuine WNS or TNS wins MUST still escalate with wide margin below 2ps/15ps commit gate
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(1u, 0.5e-12f, 0.0f),
+              "singleton +0.5ps WNS win must pass fast screen");
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(16u, 0.5e-12f, -10e-12f),
+              "batch +0.5ps WNS win must pass fast screen");
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(1u, 0.0f, 5e-12f),
+              "singleton +5ps TNS win must pass fast screen");
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(16u, -3e-12f, 5e-12f),
+              "batch +5ps TNS win must pass fast screen");
+        // Local watched-cone slack win (>4 hops upstream of capture FF where kLocalProjection
+        // reports fd_wns == 0 && fd_tns == 0) MUST still escalate!
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(1u, 0.0f, 0.0f, 1.0e-12f, 0.0f),
+              "singleton local watched-cone WNS win must pass fast screen");
+        check(ecc_placeopt::opt::batchedLowStackFastScreenWin(8u, 0.0f, 0.0f, 0.0f, 5.0e-12f),
+              "batch local watched-cone TNS win must pass fast screen");
+        check(!ecc_placeopt::opt::batchedLowStackFastScreenWin(8u, 0.0f, 0.0f, -1.0e-12f, -2.0e-12f),
+              "negative watched-cone slack must not escalate");
+
+        // 2. Complexity-gated schedule: bit-for-bit unchanged below 100k, bounded at >=100k
+        ecc_placeopt::opt::BatchedLowStackOptions post_cts_opts;
+        post_cts_opts.max_waves = 0u;
+        post_cts_opts.max_gates_per_wave = 32u;
+        post_cts_opts.convergence_driven = true;
+        post_cts_opts.max_wall_seconds = 0.0;
+
+        const auto normal_pol =
+            ecc_placeopt::opt::computeBatchedLowStackScalePolicy(50000u, post_cts_opts);
+        check(!normal_pol.large_soc && normal_pol.max_gates_per_wave == 32u &&
+                  normal_pol.max_split_depth == 6 && normal_pol.max_splits_per_wave == 48u &&
+                  normal_pol.max_waves == std::numeric_limits<uint32_t>::max() &&
+                  normal_pol.multigate_max_waves == 0u &&
+                  normal_pol.multigate_max_cones_per_wave == 0u,
+              "<100k scale policy must remain unchanged");
+
+        const auto large_pol =
+            ecc_placeopt::opt::computeBatchedLowStackScalePolicy(301595u, post_cts_opts);
+        check(large_pol.large_soc && large_pol.max_gates_per_wave == 16u &&
+                  large_pol.max_split_depth == 3 && large_pol.max_splits_per_wave == 8u &&
+                  large_pol.max_waves == 8u && large_pol.multigate_max_waves == 2u &&
+                  large_pol.multigate_max_cones_per_wave == 12u,
+              ">=100k scale policy must deterministically bound waves, bisection, and multigate");
+
+        // 3. Relative marginal-gain convergence floor on large SoCs
+        const double d_fo4 = 30e-12;
+        const double wns = -3.3e-9;
+        const double tns = -23.8e-6;
+        // +20ps TNS out of -23,800ns is negligible (0.00008%): low-gain on large SoC, not on <100k
+        check(!ecc_placeopt::opt::batchedLowStackWaveIsLowGain(0.0, 20e-12, wns, tns, d_fo4, false),
+              "<100k absolute FO4 floor must stay unchanged");
+        check(ecc_placeopt::opt::batchedLowStackWaveIsLowGain(0.0, 20e-12, wns, tns, d_fo4, true),
+              ">=100k relative floor must treat tiny 20ps/23.8us TNS delta as low-gain");
+        // Meaningful >=0.3% WNS (+10ps) or >=0.6% TNS (+150ns) MUST continue on large SoC
+        check(!ecc_placeopt::opt::batchedLowStackWaveIsLowGain(10e-12, 0.0, wns, tns, d_fo4, true),
+              ">=100k relative floor must continue on >=0.3% WNS gain");
+        check(!ecc_placeopt::opt::batchedLowStackWaveIsLowGain(0.0, 150e-9, wns, tns, d_fo4, true),
+              ">=100k relative floor must continue on >=0.6% TNS gain");
+        std::cout << "[PASS] BatchedLowStack fast-screen and large-SoC complexity schedule\n";
       }
     }
 

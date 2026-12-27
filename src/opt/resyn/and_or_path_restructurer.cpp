@@ -4158,10 +4158,12 @@ AndOrRestructureResult runAndOrPathRestructurer(analysis::LocalConeEvaluator& ev
                 const bool fast_side_ok =
                     (fast.cone_worst_slack >= std::min(base.cone_worst_slack, 0.0f) - 5e-12f);
                 const bool fast_global_wns =
-                    fd_wns >= wns_thresh - 3e-12f && fd_tns >= -10e-12f && fast_side_ok;
+                    fd_wns >= std::max(0.5e-12f, wns_thresh - 3e-12f) && fd_tns >= -10e-12f &&
+                    fast_side_ok;
                 const bool fast_tns_or_tgt =
                     fd_wns >= -3e-12f && fd_tns >= -10e-12f && fast_side_ok &&
-                    (fd_tns >= tns_thresh - 10e-12f || fd_tgt >= tgt_thresh - 3e-12f);
+                    (fd_tns >= std::max(2e-12f, tns_thresh - 10e-12f) ||
+                     fd_tgt >= std::max(1e-12f, tgt_thresh - 3e-12f));
                 if (!fast_global_wns && !fast_tns_or_tgt) {
                   ++res.rejected_timing;
                   trial_ok = false;
@@ -5682,6 +5684,66 @@ bool buildBestAsymmetricXor2Decomp(const ieco::DesignView& design, const ieco::T
 
 }  // namespace
 
+BatchedLowStackScalePolicy computeBatchedLowStackScalePolicy(
+    uint32_t alive_insts, const BatchedLowStackOptions& opts) {
+  constexpr uint32_t kLargeSocInstThreshold = 100000u;
+  constexpr uint32_t kLargeSocMaxWaves = 8u;
+  constexpr uint32_t kLargeSocMaxGatesPerWave = 16u;
+  constexpr int kLargeSocMaxSplitDepth = 3;
+  constexpr uint32_t kLargeSocMaxSplitsPerWave = 8u;
+  constexpr uint32_t kLargeSocMultigateMaxWaves = 2u;
+  constexpr uint32_t kLargeSocMultigateMaxCones = 12u;
+
+  BatchedLowStackScalePolicy pol;
+  pol.large_soc = (alive_insts >= kLargeSocInstThreshold);
+  const bool unbounded_waves = (opts.convergence_driven || opts.max_waves == 0u);
+  if (pol.large_soc) {
+    pol.max_waves =
+        unbounded_waves ? kLargeSocMaxWaves : std::min<uint32_t>(opts.max_waves, kLargeSocMaxWaves);
+    pol.max_gates_per_wave =
+        std::max<uint32_t>(1u, std::min<uint32_t>(opts.max_gates_per_wave, kLargeSocMaxGatesPerWave));
+    pol.max_split_depth = kLargeSocMaxSplitDepth;
+    pol.max_splits_per_wave = kLargeSocMaxSplitsPerWave;
+    pol.multigate_max_waves = kLargeSocMultigateMaxWaves;
+    pol.multigate_max_cones_per_wave = kLargeSocMultigateMaxCones;
+  } else {
+    pol.max_waves =
+        unbounded_waves ? std::numeric_limits<uint32_t>::max() : opts.max_waves;
+    pol.max_gates_per_wave = opts.max_gates_per_wave;
+    pol.max_split_depth = 6;
+    pol.max_splits_per_wave = 48u;
+    pol.multigate_max_waves = 0u;
+    pol.multigate_max_cones_per_wave = 0u;
+  }
+  return pol;
+}
+
+bool batchedLowStackFastScreenWin(size_t batch_size, float fd_wns_s, float fd_tns_s,
+                                  float fd_cone_wns_s, float fd_cone_tns_s) {
+  const bool local_gain =
+      (std::isfinite(fd_cone_wns_s) && fd_cone_wns_s >= 0.5e-12f) ||
+      (std::isfinite(fd_cone_tns_s) && fd_cone_tns_s >= 2e-12f);
+  if (batch_size > 1u) {
+    return (fd_wns_s >= -5e-12f && fd_tns_s >= 5e-12f) ||
+           (fd_wns_s >= 0.5e-12f && fd_tns_s >= -15e-12f) ||
+           (local_gain && fd_wns_s >= -1e-12f && fd_tns_s >= -15e-12f);
+  }
+  return fd_wns_s >= -4e-12f && fd_tns_s >= -12e-12f &&
+         (fd_wns_s >= 0.5e-12f || fd_tns_s >= 5e-12f ||
+          (local_gain && fd_wns_s >= -1e-12f));
+}
+
+bool batchedLowStackWaveIsLowGain(double wave_dwns_s, double wave_dtns_s, double pre_wave_wns_s,
+                                  double pre_wave_tns_s, double d_fo4_s, bool large_soc) {
+  const double abs_wns = std::isfinite(pre_wave_wns_s) ? std::abs(pre_wave_wns_s) : 0.0;
+  const double abs_tns = std::isfinite(pre_wave_tns_s) ? std::abs(pre_wave_tns_s) : 0.0;
+  const double wns_floor =
+      large_soc ? std::max(0.05 * d_fo4_s, 0.002 * abs_wns) : (0.05 * d_fo4_s);
+  const double tns_floor =
+      large_soc ? std::max(0.5 * d_fo4_s, 0.005 * abs_tns) : (0.5 * d_fo4_s);
+  return wave_dwns_s < wns_floor && wave_dtns_s < tns_floor;
+}
+
 BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator& eval,
                                                    const analysis::TechDesignScale& scale,
                                                    const CellCandidates& candidates,
@@ -5875,12 +5937,12 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     return !opts.convergence_driven && opts.max_wall_seconds > 0.0 &&
            std::chrono::duration<double>(Clock::now() - t0).count() >= opts.max_wall_seconds;
   };
+  const BatchedLowStackScalePolicy scale_pol =
+      computeBatchedLowStackScalePolicy(design.aliveInstCount(), opts);
   const uint32_t eff_max_commits =
       (opts.convergence_driven || opts.max_commits == 0u) ? 1000000u : opts.max_commits;
-  const uint32_t eff_max_waves =
-      (opts.convergence_driven || opts.max_waves == 0u)
-          ? std::numeric_limits<uint32_t>::max()
-          : opts.max_waves;
+  const uint32_t eff_max_waves = scale_pol.max_waves;
+  const uint32_t eff_max_gates_per_wave = scale_pol.max_gates_per_wave;
 
   enum class BatchOpKind : uint8_t {
     kHighStack = 0,
@@ -5942,12 +6004,12 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
 
   uint32_t cand_seq = 0;
 
-  // Recursive wave committer with full binary-split singleton isolation (depth <= 6):
-  // bisects all the way down to batch.size() == 1 on legality, DRV, hold, OR timing rejections so
-  // 1 bad candidate never discards 3-15 winning transforms in the same wave!
-  constexpr int kMaxSplitDepth = 6;
+  // Recursive wave committer with complexity-bounded binary-split isolation:
+  // bisects on legality, DRV, hold, OR timing rejections so 1 bad candidate never discards
+  // winning transforms in the same wave, while bounding split fanout on >=100k SoCs.
+  const int kMaxSplitDepth = scale_pol.max_split_depth;
   uint32_t cur_wave_splits = 0u;
-  constexpr uint32_t kMaxSplitsPerWave = 48u;
+  const uint32_t kMaxSplitsPerWave = scale_pol.max_splits_per_wave;
   std::function<uint32_t(const std::vector<BatchCand>&, int)> commitBatchWithSplit =
       [&](const std::vector<BatchCand>& batch, int depth) -> uint32_t {
     if (batch.empty() || wallExceeded() || res.commits >= eff_max_commits) return 0u;
@@ -6402,12 +6464,16 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
              fast.global_hold_tns >= base.global_hold_tns - 10e-12f);
         const float fd_wns = fast.global_wns - base.global_wns;
         const float fd_tns = fast.global_tns - base.global_tns;
-        const bool fast_win =
-            (batch.size() > 1u)
-                ? ((fd_wns >= -5e-12f && fd_tns >= 5e-12f) ||
-                   (fd_wns >= -1e-12f && fd_tns >= -15e-12f))
-                : (fd_wns >= -4e-12f && fd_tns >= -12e-12f &&
-                   (fd_wns >= -1e-12f || fd_tns >= 5e-12f));
+        const float fd_cone_wns =
+            (std::isfinite(fast.cone_worst_slack) && std::isfinite(base.cone_worst_slack))
+                ? (fast.cone_worst_slack - base.cone_worst_slack)
+                : 0.0f;
+        const float fd_cone_tns =
+            (std::isfinite(fast.cone_tns) && std::isfinite(base.cone_tns))
+                ? (fast.cone_tns - base.cone_tns)
+                : 0.0f;
+        const bool fast_win = batchedLowStackFastScreenWin(batch.size(), fd_wns, fd_tns,
+                                                           fd_cone_wns, fd_cone_tns);
 
         if (!fast_drv_ok) {
           ++res.rejected_drv;
@@ -7094,9 +7160,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     });
 
     std::vector<BatchCand> mapped_cands;
-    mapped_cands.reserve(opts.max_gates_per_wave * 3u);
+    mapped_cands.reserve(eff_max_gates_per_wave * 3u);
     const size_t mapped_pool_cap =
-        std::max<size_t>(opts.max_gates_per_wave * 3u, 6u);
+        std::max<size_t>(eff_max_gates_per_wave * 3u, 6u);
 
     for (size_t ti = 0; ti < targets.size(); ++ti) {
       if (wallExceeded()) break;
@@ -8831,7 +8897,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     // immediately self-fund via non-critical overdrive reclaim BEFORE packing!
     if (opts.enable_self_funding_reclaim) {
       double top_need_um2 = 0.0;
-      const size_t check_n = std::min<size_t>(mapped_cands.size(), opts.max_gates_per_wave);
+      const size_t check_n = std::min<size_t>(mapped_cands.size(), eff_max_gates_per_wave);
       for (size_t k = 0; k < check_n; ++k) {
         top_need_um2 += std::max(0.0, mapped_cands[k].est_da_um2);
       }
@@ -8853,12 +8919,12 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     }
 
     std::vector<BatchCand> wave_batch;
-    wave_batch.reserve(opts.max_gates_per_wave);
+    wave_batch.reserve(eff_max_gates_per_wave);
     std::unordered_set<ieco::NetId> used_nets;
     double wave_est_da_um2 = 0.0;
     const uint32_t rem_commits =
         (res.commits < eff_max_commits) ? (eff_max_commits - res.commits) : 0u;
-    const size_t wave_cap = std::min<size_t>(opts.max_gates_per_wave, rem_commits);
+    const size_t wave_cap = std::min<size_t>(eff_max_gates_per_wave, rem_commits);
 
     for (auto& bc : mapped_cands) {
       if (wave_batch.size() >= wave_cap) break;
@@ -8902,7 +8968,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     const auto post_gm = timing.globalMetrics();
     const double wave_dwns = static_cast<double>(post_gm.setup_wns - pre_wave_wns);
     const double wave_dtns = static_cast<double>(post_gm.setup_tns - pre_wave_tns);
-    if (wave_dwns < 0.05 * d_fo4 && wave_dtns < 0.5 * d_fo4) {
+    if (batchedLowStackWaveIsLowGain(wave_dwns, wave_dtns, static_cast<double>(pre_wave_wns),
+                                     static_cast<double>(pre_wave_tns), d_fo4,
+                                     scale_pol.large_soc)) {
       if (++consecutive_low_gain_waves >= 2u) break;
     } else {
       consecutive_low_gain_waves = 0u;
@@ -8933,11 +9001,10 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     dyn_opts.respect_dont_use = true;
     dyn_opts.enable_abc_choices = true;
     dyn_opts.enable_self_funding_reclaim = opts.enable_self_funding_reclaim;
-    // Uncapped waves driven by dimensionless relative-WNS/TNS
-    // convergence over the active WNS-critical slack envelope (no fixed cone-count cap), with
-    // legalizable compact cone bounds (hop=4, insts=28, pi=20).
-    dyn_opts.max_waves = 0u;
-    dyn_opts.max_cones_per_wave = 0u;
+    // Uncapped waves on <100k designs driven by dimensionless relative-WNS/TNS convergence;
+    // deterministic bounded wave/cone schedule on >=100k SoCs (zero wall-clock cutoff).
+    dyn_opts.max_waves = scale_pol.multigate_max_waves;
+    dyn_opts.max_cones_per_wave = scale_pol.multigate_max_cones_per_wave;
     dyn_opts.max_fanin_hops = 4u;
     dyn_opts.max_cone_insts = 28u;
     dyn_opts.max_pi_count = 20u;

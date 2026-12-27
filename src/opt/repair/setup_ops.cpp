@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
+#include "ecc_placeopt/analysis/utilization_util.hpp"
+#include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
+#include "ieco/eco_transaction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3534,8 +3537,30 @@ std::optional<StructuralProposal> probeLoadIsolation(ieco::NetId net,
     }
     if (eval.abacus() && !trial.flushAbacusMoves()) continue;
 
-    const auto after = full_trial ? trial.evaluateFullIncremental(watched, created_nets)
-                                  : trial.evaluateTrial(watched, created_nets);
+    // Two-stage screen when full_trial is requested: prune obvious DRV/hold/timing losers
+    // with fast local projection before escalating to authoritative full incremental STA.
+    analysis::LocalConeMetrics after;
+    if (full_trial) {
+      const auto fast = trial.evaluateTrial(watched, created_nets);
+      const bool fast_drv_ok =
+          !opts.use_gr_routes ||
+          (fast.worst_slew_ratio <= std::max(eval_base.worst_slew_ratio + 0.05f, 0.98f) &&
+           fast.worst_cap_ratio <= std::max(eval_base.worst_cap_ratio + 0.05f, 0.99f));
+      if (!fast_drv_ok || !passesHoldAndDrvGuard(eval_base, fast, opts)) continue;
+      const float fw = fast.global_wns - eval_base.global_wns;
+      const float fc = (std::isfinite(fast.cone_worst_slack) &&
+                        std::isfinite(eval_base.cone_worst_slack))
+                           ? (fast.cone_worst_slack - eval_base.cone_worst_slack)
+                           : 0.0f;
+      const float ft = fast.global_tns - eval_base.global_tns;
+      const bool fast_drv_win = (fast.totalLocalDrv() < eval_base.totalLocalDrv()) ||
+                                (base.totalLocalDrv() > 0 && fast.totalLocalDrv() < base.totalLocalDrv());
+      if (fw < -opts.wns_tolerance_s - 3e-12f) continue;
+      if (!(fc > 0.5e-12f || fw > 0.5e-12f || ft > 2e-12f || fast_drv_win)) continue;
+      after = trial.evaluateFullIncremental(watched, created_nets);
+    } else {
+      after = trial.evaluateTrial(watched, created_nets);
+    }
     if (full_trial && !validBufferTrial(after, opts)) continue;
     if (!std::isfinite(after.cone_worst_slack) && std::isfinite(eval_base.cone_worst_slack)) {
       continue;
@@ -3840,8 +3865,30 @@ std::optional<StructuralProposal> probeInverterPair(ieco::NetId net,
     }
     if (eval.abacus() && !trial.flushAbacusMoves()) continue;
 
-    const auto after = full_trial ? trial.evaluateFullIncremental(watched, created_nets)
-                                  : trial.evaluateTrial(watched, created_nets);
+    // Two-stage screen when full_trial is requested: prune obvious DRV/hold/timing losers
+    // with fast local projection before escalating to authoritative full incremental STA.
+    analysis::LocalConeMetrics after;
+    if (full_trial) {
+      const auto fast = trial.evaluateTrial(watched, created_nets);
+      const bool fast_drv_ok =
+          !opts.use_gr_routes ||
+          (fast.worst_slew_ratio <= std::max(eval_base.worst_slew_ratio + 0.05f, 0.98f) &&
+           fast.worst_cap_ratio <= std::max(eval_base.worst_cap_ratio + 0.05f, 0.99f));
+      if (!fast_drv_ok || !passesHoldAndDrvGuard(eval_base, fast, opts)) continue;
+      const float fw = fast.global_wns - eval_base.global_wns;
+      const float fc = (std::isfinite(fast.cone_worst_slack) &&
+                        std::isfinite(eval_base.cone_worst_slack))
+                           ? (fast.cone_worst_slack - eval_base.cone_worst_slack)
+                           : 0.0f;
+      const float ft = fast.global_tns - eval_base.global_tns;
+      const bool fast_drv_win = (fast.totalLocalDrv() < eval_base.totalLocalDrv()) ||
+                                (base.totalLocalDrv() > 0 && fast.totalLocalDrv() < base.totalLocalDrv());
+      if (fw < -opts.wns_tolerance_s - 3e-12f) continue;
+      if (!(fc > 0.5e-12f || fw > 0.5e-12f || ft > 2e-12f || fast_drv_win)) continue;
+      after = trial.evaluateFullIncremental(watched, created_nets);
+    } else {
+      after = trial.evaluateTrial(watched, created_nets);
+    }
     if (full_trial && !validBufferTrial(after, opts)) continue;
     if (!std::isfinite(after.cone_worst_slack) && std::isfinite(eval_base.cone_worst_slack)) {
       continue;
@@ -5464,6 +5511,10 @@ SetupOpOutcome tryUnbufferInst(ieco::InstId buf_inst, analysis::LocalConeEvaluat
     }
   }
   if (found) {
+    if (opts.dry_run) {
+      best_out.committed = false;
+      return best_out;
+    }
     analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, pair_nets);
     if (design.removeBuffer(buf_inst)) {
       if (eval.abacus()) eval.abacus()->removeCell(buf_inst);
@@ -5935,6 +5986,1021 @@ SetupOpOutcome applyStructuralProposal(const StructuralProposal& prop,
     }
   }
   return out;
+}
+
+namespace {
+
+int64_t batchNetHpwlDbu(const ieco::DesignView& dv, ieco::NetId nid) {
+  if (!dv.isNetAlive(nid)) return 0;
+  const auto pins = dv.netPins(nid);
+  if (pins.size() < 2) return 0;
+  int32_t min_x = std::numeric_limits<int32_t>::max();
+  int32_t max_x = std::numeric_limits<int32_t>::min();
+  int32_t min_y = std::numeric_limits<int32_t>::max();
+  int32_t max_y = std::numeric_limits<int32_t>::min();
+  for (ieco::PinId p : pins) {
+    if (!dv.isPinAlive(p)) continue;
+    const auto loc = dv.pinLocation(p);
+    min_x = std::min(min_x, loc.x);
+    max_x = std::max(max_x, loc.x);
+    min_y = std::min(min_y, loc.y);
+    max_y = std::max(max_y, loc.y);
+  }
+  if (min_x > max_x) return 0;
+  return (static_cast<int64_t>(max_x) - static_cast<int64_t>(min_x)) +
+         (static_cast<int64_t>(max_y) - static_cast<int64_t>(min_y));
+}
+
+}  // namespace
+
+uint32_t applyUnbufferBatch(std::span<const PendingUnbufferEdit> batch,
+                            analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
+                            const CellCandidates* candidates,
+                            std::vector<bool>* committed_flags_out) {
+  if (committed_flags_out) committed_flags_out->assign(batch.size(), false);
+  if (batch.empty()) return 0u;
+
+  auto& design = eval.design();
+  auto& timing = eval.timing();
+  auto& rv = eval.routing();
+  auto* abacus =
+      (!opts.zero_displacement_only && eval.abacus() && eval.abacus()->active()) ? eval.abacus()
+                                                                                : nullptr;
+
+  std::function<uint32_t(size_t, size_t)> applyRange = [&](size_t start, size_t len) -> uint32_t {
+    if (len == 0u) return 0u;
+    if (len == 1u) {
+      SetupOpOptions single_opts = opts;
+      single_opts.dry_run = false;
+      const auto ub = tryUnbufferInst(batch[start].buf_inst, eval, single_opts, candidates);
+      if (ub.committed) {
+        if (committed_flags_out) (*committed_flags_out)[start] = true;
+        return 1u;
+      }
+      return 0u;
+    }
+
+    const auto before_m = timing.globalMetrics();
+    const float eff_wns_floor =
+        before_m.setup_wns - std::min(std::max(opts.wns_tolerance_s, 0.5e-12f), 0.5e-12f);
+    const float hold_floor = std::min(before_m.hold_wns, opts.hold_margin_s) - 1.5e-12f;
+    const int64_t row_h = std::max<int64_t>(1, design.rowHeightDbu());
+    const int64_t max_nb_disp_dbu = row_h * (rv.isAttached() ? 10 : 16);
+    const int64_t small_disp_thresh = static_cast<int64_t>(std::max(1, design.siteWidthDbu())) * 2;
+    const bool post_gr = opts.use_gr_routes && rv.isAttached();
+
+    std::unordered_map<ieco::NetId, analysis::SavedNetRc> orig_rcs;
+    std::unordered_map<ieco::NetId, int64_t> orig_hpwls;
+    std::unordered_map<ieco::PinId, ieco::PointDbu> orig_pin_locs;
+    auto snapshotNetOnce = [&](ieco::NetId nid) {
+      if (nid == ieco::kInvalidId || !design.isNetAlive(nid) || design.isClockNet(nid) ||
+          timing.isClockNet(nid)) {
+        return;
+      }
+      if (orig_rcs.find(nid) != orig_rcs.end()) return;
+      orig_rcs.emplace(nid, eval.parasitics().snapshotNetRc(nid));
+      orig_hpwls.emplace(nid, batchNetHpwlDbu(design, nid));
+      for (ieco::PinId p : design.netPins(nid)) {
+        if (design.isPinAlive(p)) orig_pin_locs.try_emplace(p, design.pinLocation(p));
+      }
+    };
+    auto snapshotInstNets = [&](ieco::InstId iid) {
+      if (iid == ieco::kInvalidId || !design.isInstAlive(iid)) return;
+      for (ieco::PinId p : design.instPins(iid)) {
+        if (!design.isPinAlive(p)) continue;
+        const ieco::NetId nid = design.pinNet(p);
+        if (nid == ieco::kInvalidId || !design.isNetAlive(nid) || design.isClockNet(nid) ||
+            timing.isClockNet(nid)) {
+          continue;
+        }
+        if (design.pinDir(p) != ieco::PinDir::kOutput && design.netPins(nid).size() > 128) continue;
+        snapshotNetOnce(nid);
+      }
+    };
+
+    WaveDrvTracker drv_tracker;
+    for (size_t k = 0; k < len; ++k) {
+      const auto& e = batch[start + k];
+      if (e.buf_inst != ieco::kInvalidId && design.isInstAlive(e.buf_inst)) {
+        drv_tracker.captureInstConeBaseline(design, timing, e.buf_inst, true);
+        snapshotInstNets(e.buf_inst);
+      }
+      if (e.up_drv_inst != ieco::kInvalidId && design.isInstAlive(e.up_drv_inst)) {
+        drv_tracker.captureInstConeBaseline(design, timing, e.up_drv_inst, true);
+        snapshotInstNets(e.up_drv_inst);
+      }
+    }
+
+    std::unordered_set<ieco::NetId> struct_nets;
+    std::unordered_set<ieco::NetId> candidate_moved_nets;
+    std::vector<size_t> applied_indices;
+    applied_indices.reserve(len);
+
+    bool batch_ok = false;
+    std::unordered_set<size_t> pinpoint_drop;
+    bool try_pinpoint = false;
+    {
+      ieco::EcoTransaction batch_tx(design);
+      if (abacus) abacus->beginTx();
+
+      for (size_t k = 0; k < len; ++k) {
+        const size_t idx = start + k;
+        const auto& e = batch[idx];
+        if (e.buf_inst == ieco::kInvalidId || !design.isInstAlive(e.buf_inst) ||
+            design.isInstProtected(e.buf_inst)) {
+          continue;
+        }
+        std::vector<ieco::NetId> item_buf_nets;
+        for (ieco::PinId p : design.instPins(e.buf_inst)) {
+          if (!design.isPinAlive(p)) continue;
+          const ieco::NetId n = design.pinNet(p);
+          if (n != ieco::kInvalidId && design.isNetAlive(n)) {
+            snapshotNetOnce(n);
+            item_buf_nets.push_back(n);
+          }
+        }
+
+        ieco::EcoTransaction item_tx(design);
+        if (abacus) abacus->beginTx();
+        bool ok = design.removeBuffer(e.buf_inst);
+        if (ok && abacus) abacus->removeCell(e.buf_inst);
+        std::vector<ieco::InstId> moved;
+        if (ok && e.up_master != ieco::kInvalidId && e.up_drv_inst != ieco::kInvalidId &&
+            design.isInstAlive(e.up_drv_inst)) {
+          ok = design.replaceMaster(e.up_drv_inst, e.up_master);
+          if (ok && abacus) {
+            abacus->resizeCell(e.up_drv_inst, design.masterSize(e.up_master).w);
+            const auto pend = abacus->pendingInsts();
+            std::unordered_map<ieco::InstId, ieco::PointDbu> pre_locs;
+            for (ieco::InstId pi : pend) {
+              if (design.isInstAlive(pi)) {
+                pre_locs.emplace(pi, design.instLocation(pi));
+                snapshotInstNets(pi);
+              }
+            }
+            abacus->applyPendingToDb(&moved);
+            int64_t max_disp = 0;
+            for (ieco::InstId mi : moved) {
+              snapshotInstNets(mi);
+              auto pit = pre_locs.find(mi);
+              if (pit != pre_locs.end() && design.isInstAlive(mi)) {
+                const auto nl = design.instLocation(mi);
+                max_disp = std::max(max_disp,
+                                    static_cast<int64_t>(std::abs(nl.x - pit->second.x)) +
+                                        static_cast<int64_t>(std::abs(nl.y - pit->second.y)));
+              }
+            }
+            if (!abacus->verifyTouchedSubrows() || max_disp > max_nb_disp_dbu) ok = false;
+          }
+        }
+        if (ok) {
+          item_tx.commit();
+          if (abacus) abacus->commitTx();
+          const size_t edit_idx = applied_indices.size();
+          for (ieco::NetId bn : item_buf_nets) {
+            struct_nets.insert(bn);
+            if (design.isNetAlive(bn)) drv_tracker.bindNetToEdit(design, timing, bn, edit_idx, true);
+          }
+          if (e.up_drv_inst != ieco::kInvalidId && design.isInstAlive(e.up_drv_inst)) {
+            drv_tracker.bindInstConeToEdit(design, timing, e.up_drv_inst, edit_idx, true);
+          }
+          for (ieco::InstId mi : moved) {
+            if (!design.isInstAlive(mi)) continue;
+            if (mi != e.up_drv_inst) {
+              drv_tracker.bindInstConeToEdit(design, timing, mi, edit_idx, false);
+            }
+            for (ieco::PinId p : design.instPins(mi)) {
+              const ieco::NetId nid = design.pinNet(p);
+              if (nid != ieco::kInvalidId && design.isNetAlive(nid) && !design.isClockNet(nid) &&
+                  !timing.isClockNet(nid) &&
+                  (design.pinDir(p) == ieco::PinDir::kOutput || design.netPins(nid).size() <= 128)) {
+                candidate_moved_nets.insert(nid);
+              }
+            }
+          }
+          applied_indices.push_back(idx);
+        } else {
+          if (abacus) abacus->rollbackTx();
+          item_tx.rollback();
+        }
+      }
+
+      if (!applied_indices.empty()) {
+        std::vector<ieco::NetId> refresh_nets;
+        for (ieco::NetId nid : struct_nets) {
+          if (!design.isNetAlive(nid)) {
+            timing.markDirtyNet(nid);
+            continue;
+          }
+          if (!design.isClockNet(nid) && !timing.isClockNet(nid)) {
+            refresh_nets.push_back(nid);
+          }
+        }
+        std::vector<std::pair<ieco::PinId, int64_t>> moved_pin_disps;
+        for (ieco::NetId nid : candidate_moved_nets) {
+          if (struct_nets.count(nid) > 0 || !design.isNetAlive(nid) || design.isClockNet(nid) ||
+              timing.isClockNet(nid)) {
+            continue;
+          }
+          moved_pin_disps.clear();
+          int64_t max_pin_disp = 0;
+          for (ieco::PinId p : design.netPins(nid)) {
+            if (!design.isPinAlive(p)) continue;
+            auto oit = orig_pin_locs.find(p);
+            if (oit == orig_pin_locs.end()) continue;
+            const auto cl = design.pinLocation(p);
+            const int64_t d = static_cast<int64_t>(std::abs(cl.x - oit->second.x)) +
+                              static_cast<int64_t>(std::abs(cl.y - oit->second.y));
+            if (d > 0) {
+              moved_pin_disps.emplace_back(p, d);
+              max_pin_disp = std::max(max_pin_disp, d);
+            }
+          }
+          if (max_pin_disp > small_disp_thresh) {
+            if (rv.isAttached() && !rv.isUsingExactEgr()) {
+              auto sit = orig_rcs.find(nid);
+              auto hit = orig_hpwls.find(nid);
+              const int64_t ohpwl = (hit != orig_hpwls.end()) ? hit->second : 0;
+              const int64_t chpwl = batchNetHpwlDbu(design, nid);
+              if (sit != orig_rcs.end() &&
+                  eval.parasitics().applyIncrementalDisplacementRc(nid, sit->second, ohpwl, chpwl,
+                                                                   moved_pin_disps)) {
+                timing.markDirtyNet(nid);
+              } else {
+                refresh_nets.push_back(nid);
+              }
+            } else {
+              refresh_nets.push_back(nid);
+            }
+          }
+        }
+        if (!refresh_nets.empty()) {
+          eval.refreshLocalNets(refresh_nets, /*update_timing=*/false);
+        }
+        for (size_t idx : applied_indices) {
+          const auto& e = batch[idx];
+          if (e.up_drv_inst != ieco::kInvalidId && design.isInstAlive(e.up_drv_inst)) {
+            timing.markDirtyInst(e.up_drv_inst);
+          }
+        }
+        timing.updateIncremental();
+
+        const auto after_m = timing.globalMetrics();
+        const bool wns_ok = after_m.setup_wns >= eff_wns_floor;
+        const bool hold_ok = !opts.check_hold || after_m.hold_wns >= hold_floor;
+        // Exact per-net local DRV verification on every net touched by this batch
+        // (matching applyBatchedSingleGateWaveImpl — immune to unrelated chip-wide DRV jitter).
+        const auto drv_culprits = drv_tracker.analyzeCulprits(design, timing);
+        bool post_gr_headroom_ok = true;
+        if (post_gr) {
+          for (ieco::NetId nid : struct_nets) {
+            if (!design.isNetAlive(nid)) continue;
+            const auto ns = measureNetDrv(design, timing, nid);
+            if (ns.worst_slew_ratio > 0.88f || ns.worst_cap_ratio > 0.88f) {
+              post_gr_headroom_ok = false;
+              break;
+            }
+          }
+        }
+        // Every queued unbuffer already passed individual cone_g > min_gain in dry-run probe;
+        // do NOT falsely reject reconvergent-branch unbuffers whose global WNS/TNS delta is 0!
+        const bool tns_ok = after_m.setup_tns >= before_m.setup_tns - 5e-12f;
+
+        if (wns_ok && tns_ok && hold_ok && drv_culprits.culprits.empty() &&
+            post_gr_headroom_ok) {
+          if (rv.isAttached()) {
+            for (ieco::NetId nid : batch_tx.affectedNets()) rv.markDirtyNet(nid);
+            for (ieco::NetId nid : struct_nets) rv.markDirtyNet(nid);
+          }
+          if (abacus) abacus->commitTx();
+          batch_tx.commit();
+          batch_ok = true;
+        } else if (wns_ok && tns_ok && hold_ok && post_gr_headroom_ok &&
+                   !drv_culprits.culprits.empty() &&
+                   drv_culprits.culprits.size() < applied_indices.size()) {
+          for (size_t c_edit : drv_culprits.culprits) {
+            if (c_edit < applied_indices.size()) pinpoint_drop.insert(applied_indices[c_edit]);
+          }
+          try_pinpoint = !pinpoint_drop.empty();
+        }
+      }
+
+      if (!batch_ok) {
+        if (abacus) abacus->rollbackTx();
+        batch_tx.rollback();
+        for (const auto& [nid, snap] : orig_rcs) {
+          if (design.isNetAlive(nid)) {
+            eval.parasitics().restoreNetRc(snap);
+            timing.markDirtyNet(nid);
+          }
+        }
+      }
+    }
+
+    if (batch_ok) {
+      for (size_t idx : applied_indices) {
+        if (committed_flags_out) (*committed_flags_out)[idx] = true;
+      }
+      return static_cast<uint32_t>(applied_indices.size());
+    }
+
+    timing.reconcileReclaimedSlots();
+    timing.updateIncremental();
+    if (try_pinpoint) {
+      std::vector<PendingUnbufferEdit> clean_batch;
+      std::vector<size_t> clean_map;
+      clean_batch.reserve(len - pinpoint_drop.size());
+      clean_map.reserve(len - pinpoint_drop.size());
+      for (size_t k = 0; k < len; ++k) {
+        const size_t orig_idx = start + k;
+        if (pinpoint_drop.count(orig_idx) == 0) {
+          clean_batch.push_back(batch[orig_idx]);
+          clean_map.push_back(orig_idx);
+        }
+      }
+      uint32_t committed = 0u;
+      if (!clean_batch.empty()) {
+        std::vector<bool> clean_flags;
+        committed += applyUnbufferBatch(clean_batch, eval, opts, candidates, &clean_flags);
+        if (committed_flags_out) {
+          for (size_t si = 0; si < clean_map.size(); ++si) {
+            if (clean_flags[si]) (*committed_flags_out)[clean_map[si]] = true;
+          }
+        }
+      }
+      SetupOpOptions single_opts = opts;
+      single_opts.dry_run = false;
+      for (size_t dropped_idx : pinpoint_drop) {
+        const auto& e = batch[dropped_idx];
+        if (e.buf_inst != ieco::kInvalidId && design.isInstAlive(e.buf_inst)) {
+          auto ub = tryUnbufferInst(e.buf_inst, eval, single_opts, candidates);
+          if (ub.removed_cells > 0u) {
+            if (committed_flags_out) (*committed_flags_out)[dropped_idx] = true;
+            ++committed;
+          }
+        }
+      }
+      return committed;
+    }
+    const size_t mid = len / 2u;
+    return applyRange(start, mid) + applyRange(start + mid, len - mid);
+  };
+
+  return applyRange(0u, batch.size());
+}
+
+BatchedProposalResult applyStructuralProposalsBatched(
+    std::span<const BatchedProposalItem> items, analysis::LocalConeEvaluator& eval,
+    const analysis::TechDesignScale& scale, bool check_hold, float hold_margin_s,
+    float wns_tol_s, double max_utilization) {
+  BatchedProposalResult result;
+  result.outcomes.resize(items.size());
+  if (items.empty()) return result;
+
+  auto& design = eval.design();
+  auto& timing = eval.timing();
+  auto& rv_ref = eval.routing();
+  const ieco::RoutingView* rv = rv_ref.isAttached() ? &rv_ref : nullptr;
+  auto* abacus = (eval.abacus() && eval.abacus()->active()) ? eval.abacus() : nullptr;
+  const int64_t row_h = std::max<int64_t>(1, design.rowHeightDbu());
+  const double dbu = std::max(1.0, static_cast<double>(design.dbuPerMicron()));
+  const int64_t small_disp_thresh = static_cast<int64_t>(std::max(1, design.siteWidthDbu())) * 2;
+
+  std::function<void(size_t, size_t)> applyRange = [&](size_t start, size_t len) {
+    if (len == 0u) return;
+    if (len == 1u) {
+      if (items[start].prop != nullptr) {
+        result.outcomes[start] =
+            applyStructuralProposal(*items[start].prop, eval, scale, items[start].opts);
+        if (result.outcomes[start].committed) ++result.committed_count;
+      }
+      return;
+    }
+
+    const auto before_m = timing.globalMetrics();
+    const float eff_wns_floor =
+        before_m.setup_wns - std::min(std::max(wns_tol_s, 0.5e-12f), 0.5e-12f);
+    const float hold_floor = std::min(before_m.hold_wns, hold_margin_s) - 1.5e-12f;
+
+    std::unordered_map<ieco::NetId, analysis::SavedNetRc> orig_rcs;
+    std::unordered_map<ieco::NetId, int64_t> orig_hpwls;
+    std::unordered_map<ieco::PinId, ieco::PointDbu> orig_pin_locs;
+    auto snapshotNetOnce = [&](ieco::NetId nid) {
+      if (nid == ieco::kInvalidId || !design.isNetAlive(nid) || design.isClockNet(nid) ||
+          timing.isClockNet(nid)) {
+        return;
+      }
+      if (orig_rcs.find(nid) != orig_rcs.end()) return;
+      orig_rcs.emplace(nid, eval.parasitics().snapshotNetRc(nid));
+      orig_hpwls.emplace(nid, batchNetHpwlDbu(design, nid));
+      for (ieco::PinId p : design.netPins(nid)) {
+        if (design.isPinAlive(p)) orig_pin_locs.try_emplace(p, design.pinLocation(p));
+      }
+    };
+    auto snapshotInstNets = [&](ieco::InstId iid) {
+      if (iid == ieco::kInvalidId || !design.isInstAlive(iid)) return;
+      for (ieco::PinId p : design.instPins(iid)) {
+        if (!design.isPinAlive(p)) continue;
+        const ieco::NetId nid = design.pinNet(p);
+        if (nid == ieco::kInvalidId || !design.isNetAlive(nid) || design.isClockNet(nid) ||
+            timing.isClockNet(nid)) {
+          continue;
+        }
+        if (design.pinDir(p) != ieco::PinDir::kOutput && design.netPins(nid).size() > 128) continue;
+        snapshotNetOnce(nid);
+      }
+    };
+
+    WaveDrvTracker drv_tracker;
+    bool any_drv_win_prop = false;
+    for (size_t k = 0; k < len; ++k) {
+      const auto* prop = items[start + k].prop;
+      if (!prop) continue;
+      if (prop->drv_win) any_drv_win_prop = true;
+      if (prop->primary_inst != ieco::kInvalidId && design.isInstAlive(prop->primary_inst)) {
+        drv_tracker.captureInstConeBaseline(design, timing, prop->primary_inst, true);
+        snapshotInstNets(prop->primary_inst);
+      }
+      for (ieco::InstId ti : prop->touched_insts) {
+        if (ti != ieco::kInvalidId && design.isInstAlive(ti)) {
+          drv_tracker.captureInstConeBaseline(design, timing, ti, true);
+          snapshotInstNets(ti);
+        }
+      }
+      if (prop->primary_net != ieco::kInvalidId && design.isNetAlive(prop->primary_net)) {
+        drv_tracker.captureNetBaseline(design, timing, prop->primary_net);
+        snapshotNetOnce(prop->primary_net);
+      }
+      for (ieco::NetId tn : prop->touched_nets) {
+        if (tn != ieco::kInvalidId && design.isNetAlive(tn)) {
+          drv_tracker.captureNetBaseline(design, timing, tn);
+          snapshotNetOnce(tn);
+        }
+      }
+    }
+
+    struct AppliedRec {
+      size_t idx = 0;
+      uint32_t inserted_buffers = 0;
+      double disp_um = 0.0;
+      ieco::MasterId chosen_master = ieco::kInvalidId;
+    };
+    std::vector<AppliedRec> applied;
+    applied.reserve(len);
+    std::vector<ieco::NetId> created_nets;
+    std::unordered_set<ieco::NetId> struct_nets;
+    std::unordered_set<ieco::NetId> swapped_nets;
+    std::unordered_set<ieco::NetId> candidate_moved_nets;
+    std::vector<ieco::InstId> dirty_seed_insts;
+
+    bool batch_ok = false;
+    std::unordered_set<size_t> pinpoint_drop;
+    bool try_pinpoint = false;
+    {
+      ieco::EcoTransaction batch_tx(design);
+      if (abacus) abacus->beginTx();
+
+      auto flushItemAbacus = [&](int64_t max_disp_limit, std::vector<ieco::InstId>& moved_out,
+                                 double& total_disp_um_out) -> bool {
+        if (!abacus) return true;
+        const auto pend = abacus->pendingInsts();
+        std::unordered_map<ieco::InstId, ieco::PointDbu> pre_locs;
+        pre_locs.reserve(pend.size() * 2 + 4);
+        for (ieco::InstId pi : pend) {
+          if (design.isInstAlive(pi)) {
+            pre_locs.emplace(pi, design.instLocation(pi));
+            snapshotInstNets(pi);
+          }
+        }
+        abacus->applyPendingToDb(&moved_out);
+        int64_t max_d = 0;
+        int64_t sum_d = 0;
+        for (ieco::InstId mi : moved_out) {
+          snapshotInstNets(mi);
+          auto pit = pre_locs.find(mi);
+          if (pit != pre_locs.end() && design.isInstAlive(mi)) {
+            const auto nl = design.instLocation(mi);
+            const int64_t d = static_cast<int64_t>(std::abs(nl.x - pit->second.x)) +
+                              static_cast<int64_t>(std::abs(nl.y - pit->second.y));
+            max_d = std::max(max_d, d);
+            sum_d += d;
+          }
+        }
+        total_disp_um_out = static_cast<double>(sum_d) / dbu;
+        return abacus->verifyTouchedSubrows() && max_d <= max_disp_limit;
+      };
+
+      const int64_t default_max_disp = row_h * (rv != nullptr ? 10 : 16);
+
+      for (size_t k = 0; k < len; ++k) {
+        const size_t idx = start + k;
+        if (items[idx].prop == nullptr) continue;
+        const StructuralProposal& prop = *items[idx].prop;
+        const SetupOpOptions& opts = items[idx].opts;
+
+        ieco::EcoTransaction item_tx(design);
+        if (abacus) abacus->beginTx();
+
+        bool ok = false;
+        uint32_t item_ins_bufs = 0;
+        double item_disp_um = 0.0;
+        ieco::MasterId item_master = ieco::kInvalidId;
+        std::vector<ieco::NetId> item_created_nets;
+        std::vector<ieco::NetId> item_struct_nets;
+        std::vector<ieco::NetId> item_swapped_nets;
+        std::vector<ieco::InstId> item_moved;
+        std::vector<ieco::InstId> item_seeds;
+
+        switch (prop.kind) {
+          case StructuralProposalKind::kPairResize:
+          case StructuralProposalKind::kChainResize: {
+            if (!prop.resize_pairs.empty()) {
+              ok = true;
+              std::vector<int32_t> old_w(prop.resize_pairs.size(), 0);
+              for (size_t i = 0; i < prop.resize_pairs.size(); ++i) {
+                const ieco::InstId iid = prop.resize_pairs[i].first;
+                if (iid == ieco::kInvalidId || !design.isInstAlive(iid) ||
+                    design.isInstProtected(iid)) {
+                  ok = false;
+                  break;
+                }
+                item_seeds.push_back(iid);
+                old_w[i] = design.masterSize(design.instMaster(iid)).w;
+                if (!design.replaceMaster(iid, prop.resize_pairs[i].second)) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok && prop.pair_pin_swap_a != ieco::kInvalidId &&
+                  prop.pair_pin_swap_b != ieco::kInvalidId &&
+                  design.isPinAlive(prop.pair_pin_swap_a) &&
+                  design.isPinAlive(prop.pair_pin_swap_b)) {
+                const ieco::NetId na = design.pinNet(prop.pair_pin_swap_a);
+                const ieco::NetId nb = design.pinNet(prop.pair_pin_swap_b);
+                if (na != ieco::kInvalidId) {
+                  snapshotNetOnce(na);
+                  item_swapped_nets.push_back(na);
+                }
+                if (nb != ieco::kInvalidId) {
+                  snapshotNetOnce(nb);
+                  item_swapped_nets.push_back(nb);
+                }
+                if (!design.swapEquivalentPins(prop.primary_inst, prop.pair_pin_swap_a,
+                                               prop.pair_pin_swap_b)) {
+                  ok = false;
+                }
+              }
+              if (ok && abacus) {
+                for (size_t i = 0; i < prop.resize_pairs.size(); ++i) {
+                  const int32_t nw = design.masterSize(prop.resize_pairs[i].second).w;
+                  if (nw != old_w[i]) abacus->resizeCell(prop.resize_pairs[i].first, nw);
+                }
+                ok = flushItemAbacus(default_max_disp, item_moved, item_disp_um);
+              }
+              if (ok) item_master = prop.resize_pairs.back().second;
+            }
+            break;
+          }
+          case StructuralProposalKind::kCloneGate: {
+            const ieco::InstId inst = prop.primary_inst;
+            if (inst != ieco::kInvalidId && design.isInstAlive(inst) &&
+                !design.isInstProtected(inst) && !prop.clone_moved_sinks.empty()) {
+              bool sinks_ok = true;
+              for (ieco::PinId sp : prop.clone_moved_sinks) {
+                if (!design.isPinAlive(sp) || design.pinNet(sp) != prop.primary_net) {
+                  sinks_ok = false;
+                  break;
+                }
+              }
+              if (sinks_ok) {
+                const ieco::MasterId orig_m = design.instMaster(inst);
+                const int32_t orig_w = design.masterSize(orig_m).w;
+                snapshotInstNets(inst);
+                const ieco::InstId cloned =
+                    design.cloneInst(inst, prop.clone_moved_sinks, prop.target_loc, "eco_clone");
+                if (cloned != ieco::kInvalidId) {
+                  ok = true;
+                  item_seeds.push_back(inst);
+                  item_seeds.push_back(cloned);
+                  const ieco::MasterId om = (prop.clone_orig_master != ieco::kInvalidId)
+                                                ? prop.clone_orig_master
+                                                : prop.clone_pair_master;
+                  if (om != ieco::kInvalidId && om != orig_m && !design.replaceMaster(inst, om)) {
+                    ok = false;
+                  }
+                  if (ok && prop.clone_pair_master != ieco::kInvalidId &&
+                      prop.clone_pair_master != orig_m &&
+                      !design.replaceMaster(cloned, prop.clone_pair_master)) {
+                    ok = false;
+                  }
+                  if (ok) {
+                    if (prop.primary_net != ieco::kInvalidId) {
+                      item_struct_nets.push_back(prop.primary_net);
+                    }
+                    for (ieco::PinId p : design.instPins(inst)) {
+                      if (design.isPinAlive(p) && design.pinDir(p) == ieco::PinDir::kInput) {
+                        const ieco::NetId in_n = design.pinNet(p);
+                        if (in_n != ieco::kInvalidId) item_struct_nets.push_back(in_n);
+                      }
+                    }
+                    for (ieco::PinId p : design.instPins(cloned)) {
+                      if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kOutput) {
+                        continue;
+                      }
+                      const ieco::NetId cn = design.pinNet(p);
+                      if (cn != ieco::kInvalidId && cn != prop.primary_net) {
+                        item_created_nets.push_back(cn);
+                      }
+                    }
+                    if (abacus) {
+                      if (om != ieco::kInvalidId && om != orig_m &&
+                          design.masterSize(om).w != orig_w) {
+                        abacus->resizeCell(inst, design.masterSize(om).w);
+                      }
+                      abacus->insertCell(cloned, prop.target_loc.x, prop.target_loc.y);
+                      const int64_t max_clone_disp = row_h * (opts.use_gr_routes ? 8 : 12);
+                      ok = flushItemAbacus(max_clone_disp, item_moved, item_disp_um);
+                    }
+                    item_master = prop.clone_pair_master;
+                  }
+                }
+              }
+            }
+            break;
+          }
+          case StructuralProposalKind::kGateMove: {
+            const ieco::InstId inst = prop.primary_inst;
+            if (inst != ieco::kInvalidId && design.isInstAlive(inst) &&
+                !design.isInstProtected(inst)) {
+              snapshotInstNets(inst);
+              item_seeds.push_back(inst);
+              const int64_t max_mv_disp = row_h * (rv != nullptr ? 8 : 14);
+              if (abacus) {
+                abacus->moveCell(inst, prop.target_loc.x, prop.target_loc.y);
+                ok = flushItemAbacus(max_mv_disp, item_moved, item_disp_um);
+              } else {
+                ok = design.moveInst(inst, prop.target_loc, design.instOrient(inst));
+                item_moved.push_back(inst);
+                item_disp_um = prop.total_disp_um;
+              }
+            }
+            break;
+          }
+          case StructuralProposalKind::kVgRebuffer:
+          case StructuralProposalKind::kLoadIsolation:
+          case StructuralProposalKind::kInverterPair: {
+            const ieco::NetId net = prop.primary_net;
+            if (net == ieco::kInvalidId || !design.isNetAlive(net) || prop.vg_plan.nodes.empty()) {
+              break;
+            }
+            const ieco::PinId dp = design.netDriverPin(net);
+            if (dp == ieco::kInvalidId || timing.isClockPin(dp)) break;
+            const ieco::InstId di = design.pinIsIoPort(dp) ? ieco::kInvalidId : design.pinInst(dp);
+            const bool resize = prop.vg_driver_master != ieco::kInvalidId;
+            if (resize && prop.kind != StructuralProposalKind::kVgRebuffer) break;
+
+            bool pre_ok = true;
+            if (prop.kind == StructuralProposalKind::kVgRebuffer &&
+                (opts.vg_joint || prop.vg_driver_pin != ieco::kInvalidId || resize)) {
+              if (!opts.vg_joint || opts.zero_displacement_only || dp != prop.vg_driver_pin ||
+                  di == ieco::kInvalidId || !design.isInstAlive(di) || di != prop.primary_inst ||
+                  design.isInstProtected(di) || design.instMaster(di) != prop.vg_original_master ||
+                  design.isClockNet(net) || timing.isClockNet(net) || design.isDontTouchNet(net) ||
+                  prop.vg_plan.net != net || prop.vg_plan.driver_replacement ||
+                  vgNetPins(design, net) != prop.vg_original_pins) {
+                pre_ok = false;
+              }
+              if (pre_ok && resize &&
+                  (prop.vg_unload_output || (prop.branch_split && !opts.search.branch_drivers) ||
+                   !validVgResize(design, timing, di, net, prop.vg_driver_master,
+                                  prop.branch_split))) {
+                pre_ok = false;
+              }
+              if (pre_ok) {
+                for (const auto& node : prop.vg_plan.nodes) {
+                  if (node.master >= design.numMasters() || design.isDontUseMaster(node.master) ||
+                      (!timing.isMasterBuffer(node.master) &&
+                       !timing.isMasterInverter(node.master))) {
+                    pre_ok = false;
+                    break;
+                  }
+                  for (auto pin : node.loads) {
+                    if (!design.isPinAlive(pin) || pin == dp || design.pinNet(pin) != net) {
+                      pre_ok = false;
+                      break;
+                    }
+                  }
+                  if (!pre_ok) break;
+                }
+              }
+            }
+            if (pre_ok && prop.kind == StructuralProposalKind::kInverterPair) {
+              if (di == ieco::kInvalidId || !design.isInstAlive(di)) {
+                pre_ok = false;
+              } else {
+                const ieco::MasterId dmid = design.instMaster(di);
+                if (timing.isMasterBuffer(dmid) || timing.isMasterInverter(dmid)) pre_ok = false;
+              }
+            } else if (pre_ok && prop.kind == StructuralProposalKind::kLoadIsolation) {
+              if (prop.logic_isolation) {
+                if (!opts.allow_logic_isolation || opts.zero_displacement_only ||
+                    prop.primary_inst != di || !canIsolateLogicOutput(design, timing, di, net) ||
+                    prop.vg_plan.net != net || prop.vg_plan.nodes.size() != 1) {
+                  pre_ok = false;
+                }
+              }
+              if (pre_ok && di != ieco::kInvalidId && design.isInstAlive(di) &&
+                  upstreamRepeaterDepth(design, timing, di, 2u) >= 2u) {
+                pre_ok = false;
+              }
+            } else if (pre_ok && prop.kind == StructuralProposalKind::kVgRebuffer) {
+              if (prop.vg_unload_output || !prop.vg_siblings.empty()) {
+                if (!opts.vg_output_arcs || di != prop.primary_inst || prop.vg_siblings.empty() ||
+                    coupledOutputs(design, timing, di, dp) != prop.vg_siblings) {
+                  pre_ok = false;
+                }
+                if (pre_ok && prop.vg_unload_output &&
+                    (!rv || !opts.use_gr_routes || opts.zero_displacement_only ||
+                     prop.vg_driver_master != ieco::kInvalidId ||
+                     !validOutputUnloading(design, timing, scale, di, net, prop.vg_plan))) {
+                  pre_ok = false;
+                }
+              }
+              if (pre_ok && prop.branch_split) {
+                if (!opts.allow_branch_split || !opts.use_gr_routes || !rv ||
+                    di != prop.primary_inst || di == ieco::kInvalidId || !design.isInstAlive(di) ||
+                    design.isInstProtected(di)) {
+                  pre_ok = false;
+                }
+              }
+            }
+            if (!pre_ok) break;
+
+            ok = true;
+            if (di != ieco::kInvalidId && design.isInstAlive(di)) {
+              item_seeds.push_back(di);
+              snapshotInstNets(di);
+            }
+            snapshotNetOnce(net);
+            if (resize) {
+              if (!design.replaceMaster(di, prop.vg_driver_master)) {
+                ok = false;
+              } else if (abacus) {
+                abacus->resizeCell(di, design.masterSize(prop.vg_driver_master).w);
+              }
+            }
+            if (ok) {
+              ieco::BufferInsertionOptions bio;
+              if (prop.kind == StructuralProposalKind::kLoadIsolation) {
+                bio.buffer_name_prefix = "iso_buf";
+                bio.net_name_prefix = "iso_net";
+              } else if (prop.kind == StructuralProposalKind::kInverterPair) {
+                bio.buffer_name_prefix = "inv2_buf";
+                bio.net_name_prefix = "inv2_net";
+              } else {
+                bio.buffer_name_prefix = "vg_buf";
+                bio.net_name_prefix = "vg_net";
+              }
+              const auto edits = design.applyBufferTree(prop.vg_plan, bio);
+              if (!edits.ok || edits.insertions.empty()) {
+                ok = false;
+              } else {
+                item_ins_bufs = static_cast<uint32_t>(edits.insertions.size());
+                item_struct_nets.push_back(net);
+                for (const auto& ins : edits.insertions) {
+                  if (ins.output_net != ieco::kInvalidId) {
+                    item_created_nets.push_back(ins.output_net);
+                  }
+                  if (abacus && ins.buffer != ieco::kInvalidId && design.isInstAlive(ins.buffer)) {
+                    const auto loc = design.instLocation(ins.buffer);
+                    abacus->insertCell(ins.buffer, loc.x, loc.y);
+                  }
+                }
+                if (abacus) ok = flushItemAbacus(default_max_disp, item_moved, item_disp_um);
+              }
+            }
+            break;
+          }
+        }
+
+        if (ok) {
+          item_tx.commit();
+          if (abacus) abacus->commitTx();
+          const size_t edit_idx = applied.size();
+          for (ieco::InstId si : item_seeds) {
+            dirty_seed_insts.push_back(si);
+            if (design.isInstAlive(si)) drv_tracker.bindInstConeToEdit(design, timing, si, edit_idx, true);
+          }
+          for (ieco::NetId cn : item_created_nets) {
+            created_nets.push_back(cn);
+            drv_tracker.bindNetToEdit(design, timing, cn, edit_idx, true);
+          }
+          for (ieco::NetId sn : item_struct_nets) {
+            struct_nets.insert(sn);
+            drv_tracker.bindNetToEdit(design, timing, sn, edit_idx, true);
+          }
+          for (ieco::NetId wn : item_swapped_nets) {
+            swapped_nets.insert(wn);
+            drv_tracker.bindNetToEdit(design, timing, wn, edit_idx, true);
+          }
+          for (ieco::InstId mi : item_moved) {
+            if (!design.isInstAlive(mi)) continue;
+            drv_tracker.bindInstConeToEdit(design, timing, mi, edit_idx, false);
+            for (ieco::PinId p : design.instPins(mi)) {
+              const ieco::NetId nid = design.pinNet(p);
+              if (nid != ieco::kInvalidId && design.isNetAlive(nid) && !design.isClockNet(nid) &&
+                  !timing.isClockNet(nid) &&
+                  (design.pinDir(p) == ieco::PinDir::kOutput || design.netPins(nid).size() <= 128)) {
+                candidate_moved_nets.insert(nid);
+              }
+            }
+          }
+          applied.push_back({idx, item_ins_bufs, item_disp_um, item_master});
+        } else {
+          if (abacus) abacus->rollbackTx();
+          item_tx.rollback();
+        }
+      }
+
+      if (!applied.empty()) {
+        std::vector<ieco::NetId> refresh_nets;
+        std::unordered_set<ieco::NetId> ref_seen;
+        auto addRefresh = [&](ieco::NetId nid) {
+          if (nid != ieco::kInvalidId && design.isNetAlive(nid) && !design.isClockNet(nid) &&
+              !timing.isClockNet(nid) && ref_seen.insert(nid).second) {
+            refresh_nets.push_back(nid);
+          }
+        };
+        for (ieco::NetId cn : created_nets) addRefresh(cn);
+        for (ieco::NetId sn : struct_nets) addRefresh(sn);
+        for (ieco::NetId wn : swapped_nets) {
+          if (!design.isNetAlive(wn) || design.isClockNet(wn) || timing.isClockNet(wn)) continue;
+          if (rv && rv->netRouteTree(wn).valid() &&
+              eval.parasitics().estimateNetGlobalRouteRc(wn)) {
+            timing.markDirtyNet(wn);
+          } else {
+            addRefresh(wn);
+          }
+        }
+        std::vector<std::pair<ieco::PinId, int64_t>> moved_pin_disps;
+        for (ieco::NetId nid : candidate_moved_nets) {
+          if (ref_seen.count(nid) > 0 || swapped_nets.count(nid) > 0 || !design.isNetAlive(nid) ||
+              design.isClockNet(nid) || timing.isClockNet(nid)) {
+            continue;
+          }
+          moved_pin_disps.clear();
+          int64_t max_pin_disp = 0;
+          for (ieco::PinId p : design.netPins(nid)) {
+            if (!design.isPinAlive(p)) continue;
+            auto oit = orig_pin_locs.find(p);
+            if (oit == orig_pin_locs.end()) continue;
+            const auto cl = design.pinLocation(p);
+            const int64_t d = static_cast<int64_t>(std::abs(cl.x - oit->second.x)) +
+                              static_cast<int64_t>(std::abs(cl.y - oit->second.y));
+            if (d > 0) {
+              moved_pin_disps.emplace_back(p, d);
+              max_pin_disp = std::max(max_pin_disp, d);
+            }
+          }
+          if (max_pin_disp > small_disp_thresh) {
+            if (rv && !rv->isUsingExactEgr()) {
+              auto sit = orig_rcs.find(nid);
+              auto hit = orig_hpwls.find(nid);
+              const int64_t ohpwl = (hit != orig_hpwls.end()) ? hit->second : 0;
+              const int64_t chpwl = batchNetHpwlDbu(design, nid);
+              if (sit != orig_rcs.end() &&
+                  eval.parasitics().applyIncrementalDisplacementRc(nid, sit->second, ohpwl, chpwl,
+                                                                   moved_pin_disps)) {
+                timing.markDirtyNet(nid);
+              } else {
+                addRefresh(nid);
+              }
+            } else if (rv && rv->isUsingExactEgr() && design.netPins(nid).size() > 64) {
+              timing.markDirtyNet(nid);
+            } else {
+              addRefresh(nid);
+            }
+          }
+        }
+        if (!refresh_nets.empty()) {
+          eval.refreshLocalNets(refresh_nets, /*update_timing=*/false);
+        }
+        for (ieco::InstId si : dirty_seed_insts) {
+          if (design.isInstAlive(si)) timing.markDirtyInst(si);
+        }
+        timing.updateIncremental();
+
+        const auto after_m = timing.globalMetrics();
+        const bool legal_ok = !abacus || abacus->verifyTouchedSubrows();
+        const bool util_ok =
+            !(max_utilization > 0.0 && max_utilization < 1.0) ||
+            analysis::computePlaceableUtilization(design) <= max_utilization + 1e-4;
+        const bool wns_ok = after_m.setup_wns >= eff_wns_floor;
+        const bool hold_ok = !check_hold || after_m.hold_wns >= hold_floor;
+        // Exact per-net local DRV verification on every net touched by this batch
+        // (matching applyBatchedSingleGateWaveImpl — immune to unrelated chip-wide DRV jitter).
+        const auto drv_culprits = drv_tracker.analyzeCulprits(design, timing);
+        // Every queued proposal already passed individual cone_g/wns_g/drv_win validation in its
+        // probe; do NOT falsely reject reconvergent-cone wins whose global WNS/TNS delta is 0!
+        const bool tns_ok =
+            any_drv_win_prop || (before_m.setup_wns >= 0.0f && after_m.setup_wns >= 0.0f) ||
+            (after_m.setup_tns >= before_m.setup_tns - 5e-12f);
+
+        if (legal_ok && util_ok && wns_ok && tns_ok && hold_ok &&
+            drv_culprits.culprits.empty()) {
+          if (rv_ref.isAttached()) {
+            for (ieco::NetId nid : batch_tx.affectedNets()) rv_ref.markDirtyNet(nid);
+            for (ieco::NetId cn : created_nets) rv_ref.markDirtyNet(cn);
+            for (ieco::NetId sn : struct_nets) rv_ref.markDirtyNet(sn);
+          }
+          if (abacus) abacus->commitTx();
+          batch_tx.commit();
+          batch_ok = true;
+        } else if (legal_ok && util_ok && wns_ok && tns_ok && hold_ok &&
+                   !drv_culprits.culprits.empty() &&
+                   drv_culprits.culprits.size() < applied.size()) {
+          for (size_t c_edit : drv_culprits.culprits) {
+            if (c_edit < applied.size()) pinpoint_drop.insert(applied[c_edit].idx);
+          }
+          try_pinpoint = !pinpoint_drop.empty();
+        }
+      }
+
+      if (!batch_ok) {
+        for (ieco::NetId cn : created_nets) eval.parasitics().eraseNetRc(cn);
+        if (abacus) abacus->rollbackTx();
+        batch_tx.rollback();
+        for (const auto& [nid, snap] : orig_rcs) {
+          if (design.isNetAlive(nid)) {
+            eval.parasitics().restoreNetRc(snap);
+            timing.markDirtyNet(nid);
+          }
+        }
+      }
+    }
+
+    if (batch_ok) {
+      for (const auto& rec : applied) {
+        const StructuralProposal& prop = *items[rec.idx].prop;
+        auto& out = result.outcomes[rec.idx];
+        out.committed = true;
+        out.wns_gain_s = prop.wns_gain_s;
+        out.tns_gain_s = prop.tns_gain_s;
+        out.cone_slack_gain_s = prop.out_gain_s;
+        out.inserted_buffers = rec.inserted_buffers;
+        out.chosen_master = rec.chosen_master;
+        out.area_delta_um2 = prop.area_delta_um2;
+        out.leak_delta_w = prop.leak_delta_w;
+        out.total_disp_um = rec.disp_um;
+        out.roi = prop.roi;
+        out.is_tier0 = prop.is_tier0;
+        ++result.committed_count;
+      }
+      return;
+    }
+
+    ++result.batch_rollbacks;
+    timing.reconcileReclaimedSlots();
+    timing.updateIncremental();
+    if (try_pinpoint) {
+      std::vector<BatchedProposalItem> clean_items;
+      std::vector<size_t> clean_map;
+      clean_items.reserve(len - pinpoint_drop.size());
+      clean_map.reserve(len - pinpoint_drop.size());
+      for (size_t k = 0; k < len; ++k) {
+        const size_t orig_idx = start + k;
+        if (pinpoint_drop.count(orig_idx) == 0 && items[orig_idx].prop != nullptr) {
+          clean_items.push_back(items[orig_idx]);
+          clean_map.push_back(orig_idx);
+        }
+      }
+      if (!clean_items.empty()) {
+        const auto sub = applyStructuralProposalsBatched(
+            clean_items, eval, scale, check_hold, hold_margin_s, wns_tol_s, max_utilization);
+        result.batch_rollbacks += sub.batch_rollbacks;
+        result.batch_splits += sub.batch_splits;
+        for (size_t si = 0; si < clean_map.size(); ++si) {
+          result.outcomes[clean_map[si]] = sub.outcomes[si];
+          if (sub.outcomes[si].committed) ++result.committed_count;
+        }
+      }
+      for (size_t dropped_idx : pinpoint_drop) {
+        if (items[dropped_idx].prop != nullptr) {
+          result.outcomes[dropped_idx] = applyStructuralProposal(
+              *items[dropped_idx].prop, eval, scale, items[dropped_idx].opts);
+          if (result.outcomes[dropped_idx].committed) ++result.committed_count;
+        }
+      }
+      return;
+    }
+    ++result.batch_splits;
+    const size_t mid = len / 2u;
+    applyRange(start, mid);
+    applyRange(start + mid, len - mid);
+  };
+
+  applyRange(0u, items.size());
+  return result;
 }
 
 }  // namespace ecc_placeopt::opt

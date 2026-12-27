@@ -933,60 +933,169 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         uint32_t rest_checks = 0, rest_misses = 0;
         uint32_t ld_checks = 0, ld_misses = 0;
 
+        // Sub-step 0a: Batched defer-on-clash Phase 0 unbuffer waves.
+        // Probes disjoint buffers in read-only TrialScope (keeping rollback_baseline_valid_
+        // intact) and packs up to 32 disjoint unbuffers per wave into a single incremental
+        // timing update + pinpoint/binary-split fallback, deferring clashing buffers to the
+        // next wave instead of flushing tiny batches early.
+        if (opts.allow_unbuffer) {
+          constexpr size_t kUnbufBatchMax = 32u;
+          std::vector<const analysis::ConeInstInfo*> unbuf_queue;
+          for (const auto* ci : p0_order) {
+            const ieco::InstId inst = ci->inst;
+            if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+                isProtectedClockComb(design, timing, inst)) {
+              continue;
+            }
+            if (timing.isMasterBuffer(design.instMaster(inst))) {
+              unbuf_queue.push_back(ci);
+            }
+          }
+
+          std::vector<PendingUnbufferEdit> pending_unbuf;
+          std::vector<std::vector<ieco::InstId>> pending_unbuf_neighbors;
+          std::vector<ieco::InstId> pending_unbuf_area_insts;
+          std::unordered_set<ieco::InstId> pending_unbuf_locked_insts;
+          std::unordered_set<ieco::NetId> pending_unbuf_locked_nets;
+
+          auto flushPendingUnbuf = [&]() {
+            if (pending_unbuf.empty()) return;
+            const auto ub_ag = area_tracker.beginEdit(design, pending_unbuf_area_insts);
+            std::vector<bool> flags;
+            const uint32_t c_cnt =
+                applyUnbufferBatch(pending_unbuf, eval, op_opts, &candidates, &flags);
+            area_tracker.commitEdit(design, ub_ag);
+            if (c_cnt > 0u) {
+              res.unbuffered_cells += c_cnt;
+              p0_commits += c_cnt;
+              pass_commits += c_cnt;
+              total_commits += c_cnt;
+              for (size_t ui = 0; ui < pending_unbuf.size(); ++ui) {
+                if (!flags[ui]) continue;
+                p0_touched.insert(pending_unbuf[ui].buf_inst);
+                for (ieco::InstId nb : pending_unbuf_neighbors[ui]) p0_touched.insert(nb);
+              }
+            }
+            pending_unbuf.clear();
+            pending_unbuf_neighbors.clear();
+            pending_unbuf_area_insts.clear();
+            pending_unbuf_locked_insts.clear();
+            pending_unbuf_locked_nets.clear();
+          };
+
+          std::vector<const analysis::ConeInstInfo*> next_unbuf_queue;
+          while (!unbuf_queue.empty() && total_commits < opts.max_commits &&
+                 unbuf_checks < p0_check_cap && unbuf_misses < 64u) {
+            next_unbuf_queue.clear();
+            bool wave_made_progress = false;
+            for (size_t qi = 0; qi < unbuf_queue.size(); ++qi) {
+              if (total_commits + static_cast<uint32_t>(pending_unbuf.size()) >= opts.max_commits ||
+                  pending_unbuf.size() >= kUnbufBatchMax) {
+                next_unbuf_queue.insert(next_unbuf_queue.end(),
+                                        unbuf_queue.begin() + static_cast<ptrdiff_t>(qi),
+                                        unbuf_queue.end());
+                break;
+              }
+              if (unbuf_checks >= p0_check_cap || unbuf_misses >= 64u) break;
+              const auto* ci = unbuf_queue[qi];
+              const ieco::InstId inst = ci->inst;
+              if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+                  isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0 ||
+                  !timing.isMasterBuffer(design.instMaster(inst))) {
+                continue;
+              }
+
+              // Capture upstream driver AND incident neighbors/nets BEFORE deletion.
+              std::vector<ieco::InstId> ub_area_insts{inst};
+              std::vector<ieco::InstId> ub_neighbors;
+              std::vector<ieco::NetId> ub_nets;
+              ieco::InstId up_drv_inst = ieco::kInvalidId;
+              for (ieco::PinId p : design.instPins(inst)) {
+                if (!design.isPinAlive(p)) continue;
+                const ieco::NetId n = design.pinNet(p);
+                if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n)) continue;
+                ub_nets.push_back(n);
+                if (design.pinDir(p) == ieco::PinDir::kInput) {
+                  const ieco::PinId dp = design.netDriverPin(n);
+                  if (dp != ieco::kInvalidId && !design.pinIsIoPort(dp)) {
+                    const ieco::InstId di = design.pinInst(dp);
+                    if (di != ieco::kInvalidId && di != inst && design.isInstAlive(di)) {
+                      up_drv_inst = di;
+                      ub_area_insts.push_back(di);
+                      ub_neighbors.push_back(di);
+                      for (ieco::PinId up : design.instPins(di)) {
+                        if (!design.isPinAlive(up)) continue;
+                        const ieco::NetId un = design.pinNet(up);
+                        if (un != ieco::kInvalidId && design.isNetAlive(un) &&
+                            !design.isClockNet(un) && design.netPins(un).size() <= 64u) {
+                          ub_nets.push_back(un);
+                        }
+                      }
+                    }
+                  }
+                } else if (design.pinDir(p) == ieco::PinDir::kOutput) {
+                  for (ieco::PinId sp : design.netPins(n)) {
+                    if (sp == p || !design.isPinAlive(sp) || design.pinIsIoPort(sp)) continue;
+                    const ieco::InstId si = design.pinInst(sp);
+                    if (si != ieco::kInvalidId && si != inst && design.isInstAlive(si)) {
+                      ub_neighbors.push_back(si);
+                    }
+                  }
+                }
+              }
+
+              // Defer overlapping buffers to the next wave instead of flushing prematurely!
+              bool clash = (pending_unbuf_locked_insts.count(inst) > 0);
+              if (!clash && up_drv_inst != ieco::kInvalidId &&
+                  pending_unbuf_locked_insts.count(up_drv_inst) > 0) {
+                clash = true;
+              }
+              if (!clash) {
+                for (ieco::NetId un : ub_nets) {
+                  if (pending_unbuf_locked_nets.count(un) > 0) {
+                    clash = true;
+                    break;
+                  }
+                }
+              }
+              if (clash) {
+                next_unbuf_queue.push_back(ci);
+                continue;
+              }
+
+              ++unbuf_checks;
+              wave_made_progress = true;
+              SetupOpOptions ub_probe_opts = op_opts;
+              ub_probe_opts.dry_run = true;
+              auto ub = tryUnbufferInst(inst, eval, ub_probe_opts, &candidates);
+              if (ub.removed_cells > 0u) {
+                unbuf_misses = 0;
+                pending_unbuf.push_back({inst, ub.co_resized_inst, ub.chosen_master});
+                pending_unbuf_neighbors.push_back(std::move(ub_neighbors));
+                for (ieco::InstId ai : ub_area_insts) pending_unbuf_area_insts.push_back(ai);
+                pending_unbuf_locked_insts.insert(inst);
+                if (up_drv_inst != ieco::kInvalidId) pending_unbuf_locked_insts.insert(up_drv_inst);
+                for (ieco::NetId un : ub_nets) pending_unbuf_locked_nets.insert(un);
+              } else {
+                ++unbuf_misses;
+              }
+            }
+            if (!pending_unbuf.empty()) {
+              flushPendingUnbuf();
+            } else if (!wave_made_progress) {
+              break;
+            }
+            unbuf_queue.swap(next_unbuf_queue);
+          }
+        }
+
+        // Sub-step 0b: Area-Safe LogicRestructure and Side-LoadDownsize.
         for (const auto* ci : p0_order) {
           if (total_commits >= opts.max_commits) break;
           const ieco::InstId inst = ci->inst;
           if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
               isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
             continue;
-          }
-          const ieco::MasterId mid = design.instMaster(inst);
-
-          if (opts.allow_unbuffer && timing.isMasterBuffer(mid) &&
-              unbuf_checks < p0_check_cap && unbuf_misses < 64u) {
-            ++unbuf_checks;
-            // Capture upstream driver AND incident neighbors BEFORE deletion so area_tracker
-            // accounts for coordinated upstream resize and cache invalidation sees live
-            // neighbors even after `inst` is deleted!
-            std::vector<ieco::InstId> ub_area_insts{inst};
-            std::vector<ieco::InstId> ub_neighbors;
-            for (ieco::PinId p : design.instPins(inst)) {
-              if (!design.isPinAlive(p)) continue;
-              const ieco::NetId n = design.pinNet(p);
-              if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n)) continue;
-              if (design.pinDir(p) == ieco::PinDir::kInput) {
-                const ieco::PinId dp = design.netDriverPin(n);
-                if (dp != ieco::kInvalidId && !design.pinIsIoPort(dp)) {
-                  const ieco::InstId di = design.pinInst(dp);
-                  if (di != ieco::kInvalidId && di != inst && design.isInstAlive(di)) {
-                    ub_area_insts.push_back(di);
-                    ub_neighbors.push_back(di);
-                  }
-                }
-              } else if (design.pinDir(p) == ieco::PinDir::kOutput) {
-                for (ieco::PinId sp : design.netPins(n)) {
-                  if (sp == p || !design.isPinAlive(sp) || design.pinIsIoPort(sp)) continue;
-                  const ieco::InstId si = design.pinInst(sp);
-                  if (si != ieco::kInvalidId && si != inst && design.isInstAlive(si)) {
-                    ub_neighbors.push_back(si);
-                  }
-                }
-              }
-            }
-            const auto ub_ag = area_tracker.beginEdit(design, ub_area_insts);
-            auto ub = tryUnbufferInst(inst, eval, op_opts, &candidates);
-            if (ub.committed) {
-              area_tracker.commitEdit(design, ub_ag);
-              unbuf_misses = 0;
-              ++res.unbuffered_cells;
-              ++p0_commits;
-              ++pass_commits;
-              ++total_commits;
-              p0_touched.insert(inst);
-              for (ieco::InstId nb : ub_neighbors) p0_touched.insert(nb);
-              continue;
-            }
-            ++unbuf_misses;
           }
 
           if (opts.allow_logic_restructure && !design.isInstSequential(inst) &&
@@ -1444,7 +1553,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       auto runStructuralWave = [&](bool probe_buffers, bool probe_others, bool rebuild) {
         if (total_commits >= opts.max_commits ||
             !(timing.globalMetrics().setup_wns < opts.slack_margin_s)) return;
-        if (rebuild) cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+        if (rebuild) {
+          cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+        }
         if (!cone.empty()) {
           const BonnRoiCostModel b_cost_model = BonnRoiCostModel::fromScale(
               scale, cone, has_abacus, opts.wns_weight, opts.tns_weight, opts.roi_eps_cost);
@@ -2009,149 +2120,268 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           uint32_t move_commits_pass = 0;
           const uint32_t max_mv_com = post_gr_move ? 24u : 48u;
 
-          for (const auto& prop : b_proposals) {
-            if (total_commits >= opts.max_commits) break;
-            auto& count = counts[static_cast<size_t>(prop.kind)];
-            if (prop.kind == StructuralProposalKind::kGateMove && move_commits_pass >= max_mv_com) {
-              ++count.budget;
-              continue;
-            }
-            if (use_area_budget && prop.area_delta_um2 > 1e-9 &&
-                areaGrowthUm2() + prop.area_delta_um2 > total_area_cap_um2) {
-              ++count.budget;
-              continue;
-            }
-            // Protect the whole placeable area even when a local insertion still fits (O(1) cached).
-            const bool independently_enabled =
-                (prop.kind == StructuralProposalKind::kLoadIsolation && opts.allow_load_isolation == true) ||
-                (prop.kind == StructuralProposalKind::kInverterPair && opts.allow_inverter_pair == true);
-            if (prop.area_delta_um2 > 0.0 &&
-                area_tracker.area_um2 + prop.area_delta_um2 > max_movable_area_um2) {
-              ++count.budget;
-              continue;
-            }
-            const double live_theta = currentShadowPrice(0.0, total_area_cap_um2);
-            if (!prop.is_tier0 && !prop.drv_win && prop.roi < live_theta) {
-              ++count.price;
-              continue;
-            }
+          // Batched non-overlapping Phase B commit: packs up to 32 strictly inst- and
+          // net-disjoint ROI-ordered structural proposals into a single EcoTransaction +
+          // single timing.updateIncremental(), with automatic binary-split fallback to
+          // exact singleton `applyStructuralProposal` on the rare (~2%) rollback.
+          constexpr size_t kPhaseBBatchMax = 32u;
+          std::vector<BatchedProposalItem> b_batch_items;
+          std::vector<ieco::InstId> b_batch_area_insts;
+          std::unordered_set<ieco::InstId> b_batch_insts;
+          std::unordered_set<ieco::NetId> b_batch_nets;
+          double b_batch_area_um2 = 0.0;
+          uint32_t b_batch_moves = 0u;
+          b_batch_items.reserve(kPhaseBBatchMax);
 
-            // VirtualSlackGraph check against earlier Phase B commits in the same pass.
-            if (!prop.drv_win && prop.primary_inst != ieco::kInvalidId) {
-              const auto* ci = cone.instInfo(prop.primary_inst);
-              const float orig_s = ci ? ci->orig_slack_s : cone.activeWns();
-              const float estimated = opts.search.pin_flow && prop.vg_driver_pin != ieco::kInvalidId
-                  ? b_vgraph.pinEstimatedSlack(prop.vg_driver_pin, orig_s)
-                  : b_vgraph.instEstimatedSlack(prop.primary_inst, orig_s);
-              if (estimated >= opts.slack_margin_s - op_opts.min_gain_s) {
-                ++count.slack;
-                continue;
+          auto collectProposalFootprint = [&](const StructuralProposal& p,
+                                              std::vector<ieco::InstId>& out_insts,
+                                              std::vector<ieco::NetId>& out_nets) {
+            out_insts.clear();
+            out_nets.clear();
+            auto pushI = [&](ieco::InstId iid) {
+              if (iid != ieco::kInvalidId && design.isInstAlive(iid)) out_insts.push_back(iid);
+            };
+            pushI(p.primary_inst);
+            for (ieco::InstId ti : p.touched_insts) pushI(ti);
+            if (p.primary_net != ieco::kInvalidId && design.isNetAlive(p.primary_net)) {
+              out_nets.push_back(p.primary_net);
+            }
+            for (ieco::NetId tn : p.touched_nets) {
+              if (tn != ieco::kInvalidId && design.isNetAlive(tn)) out_nets.push_back(tn);
+            }
+            for (ieco::InstId iid : out_insts) {
+              for (ieco::PinId pin : design.instPins(iid)) {
+                if (!design.isPinAlive(pin)) continue;
+                const ieco::NetId nid = design.pinNet(pin);
+                if (nid == ieco::kInvalidId || !design.isNetAlive(nid) ||
+                    design.isClockNet(nid) || timing.isClockNet(nid)) {
+                  continue;
+                }
+                if (design.pinDir(pin) == ieco::PinDir::kOutput ||
+                    design.netPins(nid).size() <= 64u) {
+                  out_nets.push_back(nid);
+                }
               }
             }
+          };
 
-            // Conflict check against already-committed Phase B edits in this pass.
-            bool conflict = false;
-            for (ieco::InstId ti : prop.touched_insts) {
-              if (b_locked_insts.count(ti) > 0) {
-                conflict = true;
+          auto flushPhaseBBatch = [&]() {
+            if (b_batch_items.empty()) return;
+            const auto b_ag = area_tracker.beginEdit(design, b_batch_area_insts);
+            const auto bres = applyStructuralProposalsBatched(
+                b_batch_items, eval, scale, opts.check_hold, opts.hold_margin_s,
+                op_opts.wns_tolerance_s, opts.max_utilization);
+            area_tracker.commitEdit(design, b_ag);
+            res.wave_rollbacks += bres.batch_rollbacks;
+            res.wave_bisections += bres.batch_splits;
+            for (size_t bi = 0; bi < b_batch_items.size(); ++bi) {
+              const auto& prop = *b_batch_items[bi].prop;
+              const auto& out = bres.outcomes[bi];
+              if (!out.committed) continue;
+              auto& count = counts[static_cast<size_t>(prop.kind)];
+              ++count.kept;
+
+              if (prop.out_gain_s > 1e-13f && out.cone_slack_gain_s > 1e-13f) {
+                calibrator.observe(prop.op_class, static_cast<double>(prop.out_gain_s),
+                                   static_cast<double>(out.cone_slack_gain_s));
+              }
+              for (ieco::InstId ti : prop.touched_insts) b_locked_insts.insert(ti);
+              for (ieco::NetId tn : prop.touched_nets) b_locked_nets.insert(tn);
+              if (prop.primary_inst != ieco::kInvalidId && out.cone_slack_gain_s > 0.0f) {
+                const auto pin = cone.pinIndex(prop.vg_driver_pin);
+                if (opts.search.pin_flow && pin < cone.nodes().size() &&
+                    prop.vg_driver_master == ieco::kInvalidId) {
+                  b_vgraph.applyPinDelayDelta(pin, -out.cone_slack_gain_s);
+                } else {
+                  b_vgraph.applyInstDelayDelta(prop.primary_inst, -out.cone_slack_gain_s);
+                }
+              }
+              switch (prop.kind) {
+                case StructuralProposalKind::kPairResize:
+                  res.upsized_cells += 2;
+                  break;
+                case StructuralProposalKind::kChainResize:
+                  ++res.chain_resizes;
+                  res.upsized_cells += 3;
+                  break;
+                case StructuralProposalKind::kCloneGate:
+                  ++res.cloned_cells;
+                  break;
+                case StructuralProposalKind::kGateMove:
+                  ++res.moved_cells;
+                  ++move_commits_pass;
+                  break;
+                case StructuralProposalKind::kLoadIsolation:
+                  if (prop.logic_isolation) ++res.logic_isolations;
+                  ++res.load_isolation_commits;
+                  ++res.rebuffered_nets;
+                  res.inserted_buffers += out.inserted_buffers;
+                  break;
+                case StructuralProposalKind::kInverterPair:
+                  ++res.inverter_pair_commits;
+                  ++res.rebuffered_nets;
+                  res.inserted_buffers += out.inserted_buffers;
+                  break;
+                case StructuralProposalKind::kVgRebuffer:
+                  ++vg_commits;
+                  vg_stats.parallel_commits += prop.branch_split && prop.vg_plan.nodes.size() == 2;
+                  vg_stats.driver_commits += prop.vg_driver_alternative;
+                  vg_stats.branch_resize_commits += prop.branch_split && prop.vg_driver_alternative;
+                  vg_stats.backup_commits += prop.vg_backup;
+                  vg_unload_commits += prop.vg_unload_output;
+                  vg_stats.single_commits += prop.vg_single_alternative;
+                  vg_stats.steiner_commits += prop.vg_steiner_alternative;
+                  if (prop.vg_driver_master != ieco::kInvalidId) {
+                    ++vg_stats.resize_commits;
+                    if (prop.vg_driver_alternative &&
+                        design.masterSize(prop.vg_driver_master).w <
+                            design.masterSize(prop.vg_original_master).w)
+                      ++res.load_downsizes;
+                    else
+                      ++res.upsized_cells;
+                  }
+                  if (per_net) {
+                    const auto* ci = cone.instInfo(prop.primary_inst);
+                    if (ci && design.netDriverPin(prop.primary_net) != ci->worst_out_pin)
+                      ++vg_secondary_commits;
+                  }
+                  if (prop.branch_split) ++res.branch_splits;
+                  ++res.rebuffered_nets;
+                  res.inserted_buffers += out.inserted_buffers;
+                  break;
+              }
+              ++pass_commits;
+              ++total_commits;
+            }
+            b_batch_items.clear();
+            b_batch_area_insts.clear();
+            b_batch_insts.clear();
+            b_batch_nets.clear();
+            b_batch_area_um2 = 0.0;
+            b_batch_moves = 0u;
+          };
+
+          // Defer-on-clash wave packing: scan ROI-ordered proposals, packing up to
+          // kPhaseBBatchMax strictly footprint-disjoint proposals per wave while deferring
+          // clashing proposals to the next wave (preserving ROI priority and avoiding tiny
+          // premature flushes).
+          std::vector<ieco::InstId> fp_insts;
+          std::vector<ieco::NetId> fp_nets;
+          std::vector<size_t> remaining;
+          remaining.reserve(b_proposals.size());
+          for (size_t pi = 0; pi < b_proposals.size(); ++pi) remaining.push_back(pi);
+          std::vector<size_t> next_remaining;
+          next_remaining.reserve(b_proposals.size());
+
+          while (!remaining.empty() && total_commits < opts.max_commits) {
+            next_remaining.clear();
+            for (size_t ri = 0; ri < remaining.size(); ++ri) {
+              if (total_commits + static_cast<uint32_t>(b_batch_items.size()) >= opts.max_commits ||
+                  b_batch_items.size() >= kPhaseBBatchMax) {
+                next_remaining.insert(next_remaining.end(),
+                                      remaining.begin() + static_cast<ptrdiff_t>(ri),
+                                      remaining.end());
                 break;
               }
-            }
-            if (!conflict) {
-              for (ieco::NetId tn : prop.touched_nets) {
-                if (b_locked_nets.count(tn) > 0) {
+              const size_t pi = remaining[ri];
+              const auto& prop = b_proposals[pi];
+              auto& count = counts[static_cast<size_t>(prop.kind)];
+              if (prop.kind == StructuralProposalKind::kGateMove &&
+                  move_commits_pass + b_batch_moves >= max_mv_com) {
+                ++count.budget;
+                continue;
+              }
+              if (use_area_budget && prop.area_delta_um2 > 1e-9 &&
+                  areaGrowthUm2() + b_batch_area_um2 + prop.area_delta_um2 > total_area_cap_um2) {
+                ++count.budget;
+                continue;
+              }
+              // Protect the whole placeable area even when a local insertion still fits (O(1) cached).
+              const bool independently_enabled =
+                  (prop.kind == StructuralProposalKind::kLoadIsolation && opts.allow_load_isolation == true) ||
+                  (prop.kind == StructuralProposalKind::kInverterPair && opts.allow_inverter_pair == true);
+              if (prop.area_delta_um2 > 0.0 &&
+                  area_tracker.area_um2 + b_batch_area_um2 + prop.area_delta_um2 > max_movable_area_um2) {
+                ++count.budget;
+                continue;
+              }
+              const double live_theta = currentShadowPrice(b_batch_area_um2, total_area_cap_um2);
+              if (!prop.is_tier0 && !prop.drv_win && prop.roi < live_theta) {
+                ++count.price;
+                continue;
+              }
+
+              // VirtualSlackGraph check against earlier Phase B commits in the same pass.
+              if (!prop.drv_win && prop.primary_inst != ieco::kInvalidId) {
+                const auto* ci = cone.instInfo(prop.primary_inst);
+                const float orig_s = ci ? ci->orig_slack_s : cone.activeWns();
+                const float estimated = opts.search.pin_flow && prop.vg_driver_pin != ieco::kInvalidId
+                    ? b_vgraph.pinEstimatedSlack(prop.vg_driver_pin, orig_s)
+                    : b_vgraph.instEstimatedSlack(prop.primary_inst, orig_s);
+                if (estimated >= opts.slack_margin_s - op_opts.min_gain_s) {
+                  ++count.slack;
+                  continue;
+                }
+              }
+
+              // Conflict check against already-committed Phase B edits in this pass.
+              bool conflict = false;
+              for (ieco::InstId ti : prop.touched_insts) {
+                if (b_locked_insts.count(ti) > 0) {
                   conflict = true;
                   break;
                 }
               }
-            }
-            if (conflict) {
-              ++count.blocked;
-              continue;
-            }
-            ++count.tried;
-
-            // Exact single-pass revalidated apply of the immutable plan!
-            auto apply_opts = op_opts;
-            apply_opts.full_incremental_buffer_trial = independently_enabled && !opts.use_gr_routes;
-            std::vector<ieco::InstId> b_area_insts = prop.touched_insts;
-            if (prop.primary_inst != ieco::kInvalidId) b_area_insts.push_back(prop.primary_inst);
-            const auto b_ag = area_tracker.beginEdit(design, b_area_insts);
-            const auto out = applyStructuralProposal(prop, eval, scale, apply_opts);
-            if (!out.committed) continue;
-            area_tracker.commitEdit(design, b_ag);
-            ++count.kept;
-
-            if (prop.out_gain_s > 1e-13f && out.cone_slack_gain_s > 1e-13f) {
-              calibrator.observe(prop.op_class, static_cast<double>(prop.out_gain_s),
-                                 static_cast<double>(out.cone_slack_gain_s));
-            }
-            for (ieco::InstId ti : prop.touched_insts) b_locked_insts.insert(ti);
-            for (ieco::NetId tn : prop.touched_nets) b_locked_nets.insert(tn);
-            if (prop.primary_inst != ieco::kInvalidId && out.cone_slack_gain_s > 0.0f) {
-              const auto pin = cone.pinIndex(prop.vg_driver_pin);
-              if (opts.search.pin_flow && pin < cone.nodes().size() &&
-                  prop.vg_driver_master == ieco::kInvalidId) {
-                b_vgraph.applyPinDelayDelta(pin, -out.cone_slack_gain_s);
-              } else {
-                b_vgraph.applyInstDelayDelta(prop.primary_inst, -out.cone_slack_gain_s);
+              if (!conflict) {
+                for (ieco::NetId tn : prop.touched_nets) {
+                  if (b_locked_nets.count(tn) > 0) {
+                    conflict = true;
+                    break;
+                  }
+                }
               }
-            }
-            switch (prop.kind) {
-              case StructuralProposalKind::kPairResize:
-                res.upsized_cells += 2;
-                break;
-              case StructuralProposalKind::kChainResize:
-                ++res.chain_resizes;
-                res.upsized_cells += 3;
-                break;
-              case StructuralProposalKind::kCloneGate:
-                ++res.cloned_cells;
-                break;
-              case StructuralProposalKind::kGateMove:
-                ++res.moved_cells;
-                ++move_commits_pass;
-                break;
-              case StructuralProposalKind::kLoadIsolation:
-                if (prop.logic_isolation) ++res.logic_isolations;
-                ++res.load_isolation_commits;
-                ++res.rebuffered_nets;
-                res.inserted_buffers += out.inserted_buffers;
-                break;
-              case StructuralProposalKind::kInverterPair:
-                ++res.inverter_pair_commits;
-                ++res.rebuffered_nets;
-                res.inserted_buffers += out.inserted_buffers;
-                break;
-              case StructuralProposalKind::kVgRebuffer:
-                ++vg_commits;
-                vg_stats.parallel_commits += prop.branch_split && prop.vg_plan.nodes.size() == 2;
-                vg_stats.driver_commits += prop.vg_driver_alternative;
-                vg_stats.branch_resize_commits += prop.branch_split && prop.vg_driver_alternative;
-                vg_stats.backup_commits += prop.vg_backup;
-                vg_unload_commits += prop.vg_unload_output;
-                vg_stats.single_commits += prop.vg_single_alternative;
-                vg_stats.steiner_commits += prop.vg_steiner_alternative;
-                if (prop.vg_driver_master != ieco::kInvalidId) {
-                  ++vg_stats.resize_commits;
-                  if (prop.vg_driver_alternative &&
-                      design.masterSize(prop.vg_driver_master).w < design.masterSize(prop.vg_original_master).w)
-                    ++res.load_downsizes;
-                  else
-                    ++res.upsized_cells;
+              if (conflict) {
+                ++count.blocked;
+                continue;
+              }
+
+              // Check strict electrical footprint disjointness against the current uncommitted batch.
+              collectProposalFootprint(prop, fp_insts, fp_nets);
+              bool batch_clash = false;
+              for (ieco::InstId fi : fp_insts) {
+                if (b_batch_insts.count(fi) > 0) {
+                  batch_clash = true;
+                  break;
                 }
-                if (per_net) {
-                  const auto* ci = cone.instInfo(prop.primary_inst);
-                  if (ci && design.netDriverPin(prop.primary_net) != ci->worst_out_pin)
-                    ++vg_secondary_commits;
+              }
+              if (!batch_clash) {
+                for (ieco::NetId fn : fp_nets) {
+                  if (b_batch_nets.count(fn) > 0) {
+                    batch_clash = true;
+                    break;
+                  }
                 }
-                if (prop.branch_split) ++res.branch_splits;
-                ++res.rebuffered_nets;
-                res.inserted_buffers += out.inserted_buffers;
-                break;
+              }
+              if (batch_clash) {
+                next_remaining.push_back(pi);
+                continue;
+              }
+
+              ++count.tried;
+              auto apply_opts = op_opts;
+              apply_opts.full_incremental_buffer_trial = independently_enabled && !opts.use_gr_routes;
+              b_batch_items.push_back({&prop, apply_opts});
+              for (ieco::InstId fi : fp_insts) {
+                b_batch_insts.insert(fi);
+                b_batch_area_insts.push_back(fi);
+              }
+              for (ieco::NetId fn : fp_nets) b_batch_nets.insert(fn);
+              if (prop.area_delta_um2 > 0.0) b_batch_area_um2 += prop.area_delta_um2;
+              if (prop.kind == StructuralProposalKind::kGateMove) ++b_batch_moves;
             }
-            ++pass_commits;
-            ++total_commits;
+            if (b_batch_items.empty()) break;
+            flushPhaseBBatch();
+            remaining.swap(next_remaining);
           }
           if (!b_locked_insts.empty()) invalidateFailedAroundInsts(b_locked_insts);
         }

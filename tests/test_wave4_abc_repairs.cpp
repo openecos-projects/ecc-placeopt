@@ -2517,6 +2517,190 @@ int main() {
             est.estimateAllPlacementRc();
             tv.updateIncremental();
           }
+
+          {
+            // 15e: Batched Phase-0 unbuffer (`dry_run` + `applyUnbufferBatch`) and batched
+            //      Phase-B structural commit (`applyStructuralProposalsBatched` + two-stage
+            //      `full_incremental_buffer_trial` + fallback isolation).
+            const ieco::InstId ff_a = dv.findInst("u_ff_a");
+            const ieco::InstId ff_b = dv.findInst("u_ff_b");
+            const ieco::InstId ff_out = dv.findInst("u_ff_out");
+            const ieco::InstId ff_hold = dv.findInst("u_ff_hold_dst");
+            check(ff_a != ieco::kInvalidId && ff_b != ieco::kInvalidId &&
+                      ff_out != ieco::kInvalidId && ff_hold != ieco::kInvalidId,
+                  "15e missing base FFs");
+
+            // Part 1: Two disjoint redundant buffers probed with dry_run=true and committed in 1 batch.
+            {
+              ieco::EcoTransaction tx_ub(dv);
+              const ieco::PinId ffa_q = dv.findInstPin(ff_a, "Q");
+              const ieco::PinId ffb_q = dv.findInstPin(ff_b, "Q");
+              const ieco::PinId ffout_d = dv.findInstPin(ff_out, "D");
+              const ieco::PinId ffhold_d = dv.findInstPin(ff_hold, "D");
+
+              const ieco::NetId n_a0 = dv.createNet("n_15e_a0");
+              const ieco::NetId n_a1 = dv.createNet("n_15e_a1");
+              const ieco::NetId n_a2 = dv.createNet("n_15e_a2");
+              const ieco::NetId n_b0 = dv.createNet("n_15e_b0");
+              const ieco::NetId n_b1 = dv.createNet("n_15e_b1");
+              const ieco::NetId n_b2 = dv.createNet("n_15e_b2");
+              const ieco::InstId d1 = dv.createInst("u_15e_drv1", m_buf4, {2000, 2000});
+              const ieco::InstId b1 = dv.createInst("u_15e_ub1", m_buf1, {2400, 2000});
+              const ieco::InstId d2 = dv.createInst("u_15e_drv2", m_buf4, {2000, 3000});
+              const ieco::InstId b2 = dv.createInst("u_15e_ub2", m_buf1, {2400, 3000});
+              check(dv.disconnectPin(ffa_q) && dv.connectPin(ffa_q, n_a0), "15e ffa->n_a0");
+              connTerm(d1, "A", n_a0);
+              connTerm(d1, "Y", n_a1);
+              connTerm(b1, "A", n_a1);
+              connTerm(b1, "Y", n_a2);
+              check(dv.disconnectPin(ffout_d) && dv.connectPin(ffout_d, n_a2), "15e ffout->n_a2");
+
+              check(dv.disconnectPin(ffb_q) && dv.connectPin(ffb_q, n_b0), "15e ffb->n_b0");
+              connTerm(d2, "A", n_b0);
+              connTerm(d2, "Y", n_b1);
+              connTerm(b2, "A", n_b1);
+              connTerm(b2, "Y", n_b2);
+              check(dv.disconnectPin(ffhold_d) && dv.connectPin(ffhold_d, n_b2),
+                    "15e ffhold->n_b2");
+
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+              const float wns_before = tv.globalMetrics().setup_wns;
+
+              ecc_placeopt::opt::CellCandidates c15e;
+              c15e.build(dv, tv, true);
+              ecc_placeopt::analysis::LocalConeEvaluator e15e(session, est, nullptr);
+              ecc_placeopt::opt::SetupOpOptions uopts;
+              uopts.check_hold = false;
+              uopts.hold_margin_s = -1.0f;
+              uopts.use_gr_routes = false;
+              uopts.dry_run = true;
+
+              const auto p1 = ecc_placeopt::opt::tryUnbufferInst(b1, e15e, uopts, &c15e);
+              const auto p2 = ecc_placeopt::opt::tryUnbufferInst(b2, e15e, uopts, &c15e);
+              check(p1.removed_cells == 1u && p2.removed_cells == 1u,
+                    "15e: dry_run tryUnbufferInst must accept both redundant short-net buffers");
+              check(dv.isInstAlive(b1) && dv.isInstAlive(b2),
+                    "15e: dry_run tryUnbufferInst must not mutate the netlist");
+
+              uopts.dry_run = false;
+              std::vector<ecc_placeopt::opt::PendingUnbufferEdit> batch = {
+                  {b1, p1.co_resized_inst, p1.chosen_master},
+                  {b2, p2.co_resized_inst, p2.chosen_master},
+              };
+              std::vector<bool> flags;
+              const uint32_t c_cnt =
+                  ecc_placeopt::opt::applyUnbufferBatch(batch, e15e, uopts, &c15e, &flags);
+              check(c_cnt == 2u && flags.size() == 2u && flags[0] && flags[1],
+                    "15e: applyUnbufferBatch must commit both disjoint buffers in one batch");
+              check(!dv.isInstAlive(b1) && !dv.isInstAlive(b2),
+                    "15e: both unbuffered cells must be removed after batch commit");
+              check(tv.globalMetrics().setup_wns >= wns_before - 1e-12f,
+                    "15e: batched unbuffer must not regress setup WNS");
+
+              tx_ub.rollback();
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+            }
+
+            // Part 2: Two disjoint LoadIsolation proposals committed in 1 batch + fallback on stale item.
+            {
+              ieco::EcoTransaction tx_pb(dv);
+              const ieco::PinId ffa_q = dv.findInstPin(ff_a, "Q");
+              const ieco::PinId ffb_q = dv.findInstPin(ff_b, "Q");
+              const ieco::PinId ffout_d = dv.findInstPin(ff_out, "D");
+              const ieco::PinId ffhold_d = dv.findInstPin(ff_hold, "D");
+
+              auto buildOverloadedBranch = [&](const std::string& tag, ieco::PinId launch_q,
+                                               ieco::PinId cap_d, int32_t base_y) -> ieco::NetId {
+                const ieco::NetId n_iso = dv.createNet("n_15e_iso_" + tag);
+                check(dv.disconnectPin(launch_q) && dv.connectPin(launch_q, n_iso),
+                      "15e rewire launch");
+                if (dv.pinNet(cap_d) != ieco::kInvalidId) check(dv.disconnectPin(cap_d), "15e disc cap");
+                ieco::NetId cur = n_iso;
+                for (int k = 0; k < 8; ++k) {
+                  const ieco::InstId g =
+                      dv.createInst("u_15e_" + tag + "_c" + std::to_string(k), m_inv,
+                                    {1800 + k * 400, base_y});
+                  connTerm(g, "A", cur);
+                  const ieco::NetId nxt = dv.createNet("n_15e_" + tag + "_c" + std::to_string(k));
+                  connTerm(g, "Y", nxt);
+                  cur = nxt;
+                }
+                check(dv.connectPin(cap_d, cur), "15e connect cap");
+                for (int k = 0; k < 6; ++k) {
+                  const ieco::InstId off =
+                      dv.createInst("u_15e_" + tag + "_off" + std::to_string(k), m_buf4,
+                                    {26000 + k * 600, base_y + (k % 2) * 1000});
+                  connTerm(off, "A", n_iso);
+                }
+                return n_iso;
+              };
+
+              const ieco::NetId n_iso1 = buildOverloadedBranch("b1", ffa_q, ffout_d, 2000);
+              const ieco::NetId n_iso2 = buildOverloadedBranch("b2", ffb_q, ffhold_d, 3000);
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+              const float wns_before = tv.globalMetrics().setup_wns;
+
+              ecc_placeopt::opt::CellCandidates c15e;
+              c15e.build(dv, tv, true);
+              ecc_placeopt::analysis::LocalConeEvaluator e15e(session, est, nullptr);
+              ecc_placeopt::opt::SetupOpOptions bopts;
+              bopts.check_hold = false;
+              bopts.hold_margin_s = -1.0f;
+              bopts.use_gr_routes = false;
+
+              auto prop1 = ecc_placeopt::opt::probeLoadIsolation(n_iso1, e15e, scale, c15e, bopts);
+              auto prop2 = ecc_placeopt::opt::probeLoadIsolation(n_iso2, e15e, scale, c15e, bopts);
+              check(prop1.has_value() && prop2.has_value(),
+                    "15e: probeLoadIsolation must propose both disjoint branches");
+
+              // (a) Clean disjoint batch: commits both in a single transaction with 0 rollbacks.
+              {
+                ieco::EcoTransaction tx_clean(dv);
+                std::vector<ecc_placeopt::opt::BatchedProposalItem> items = {
+                    {&*prop1, bopts},
+                    {&*prop2, bopts},
+                };
+                const auto bres = ecc_placeopt::opt::applyStructuralProposalsBatched(
+                    items, e15e, scale, /*check_hold=*/false, -1.0f, bopts.wns_tolerance_s, 0.96);
+                check(bres.committed_count == 2u && bres.batch_rollbacks == 0u &&
+                          bres.outcomes[0].committed && bres.outcomes[1].committed,
+                      "15e: applyStructuralProposalsBatched must commit 2 disjoint proposals in 1 wave");
+                check(tv.globalMetrics().setup_wns >= wns_before - 1e-12f,
+                      "15e: batched Phase B commit must not regress setup WNS");
+                tx_clean.rollback();
+                est.estimateAllPlacementRc();
+                tv.updateIncremental();
+              }
+
+              // (b) Mixed batch with one valid proposal + one stale invalid proposal: valid commits!
+              {
+                ieco::EcoTransaction tx_mix(dv);
+                ecc_placeopt::opt::StructuralProposal bad_prop = *prop2;
+                bad_prop.primary_net = ieco::kInvalidId;
+                std::vector<ecc_placeopt::opt::BatchedProposalItem> items = {
+                    {&*prop1, bopts},
+                    {&bad_prop, bopts},
+                };
+                const auto bres = ecc_placeopt::opt::applyStructuralProposalsBatched(
+                    items, e15e, scale, /*check_hold=*/false, -1.0f, bopts.wns_tolerance_s, 0.96);
+                check(bres.committed_count == 1u && bres.outcomes[0].committed &&
+                          !bres.outcomes[1].committed,
+                      "15e: mixed batch must cleanly commit valid proposal and skip invalid one");
+                check(tv.globalMetrics().setup_wns >= wns_before - 1e-12f,
+                      "15e: mixed batch must not regress setup WNS");
+                tx_mix.rollback();
+                est.estimateAllPlacementRc();
+                tv.updateIncremental();
+              }
+
+              tx_pb.rollback();
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+            }
+          }
         }
       }
 

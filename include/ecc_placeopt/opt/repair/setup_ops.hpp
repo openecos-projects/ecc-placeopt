@@ -494,6 +494,41 @@ SetupOpOutcome applyStructuralProposal(const StructuralProposal& prop,
                                        const analysis::TechDesignScale& scale,
                                        const SetupOpOptions& opts = {});
 
+/// Batched non-overlapping Phase 0 unbuffer edit (buffer removal + optional upstream resize).
+struct PendingUnbufferEdit {
+  ieco::InstId buf_inst = ieco::kInvalidId;
+  ieco::InstId up_drv_inst = ieco::kInvalidId;
+  ieco::MasterId up_master = ieco::kInvalidId;  // kInvalidId => remove buffer only
+};
+
+/// Commit a batch of strictly disjoint Phase 0 unbuffer edits with a single incremental
+/// timing update, falling back via binary-split to exact singleton `tryUnbufferInst` on
+/// any legality/DRV/hold/timing rollback.
+uint32_t applyUnbufferBatch(std::span<const PendingUnbufferEdit> batch,
+                            analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
+                            const CellCandidates* candidates,
+                            std::vector<bool>* committed_flags_out = nullptr);
+
+struct BatchedProposalItem {
+  const StructuralProposal* prop = nullptr;
+  SetupOpOptions opts;
+};
+
+struct BatchedProposalResult {
+  std::vector<SetupOpOutcome> outcomes;  // 1:1 with input items
+  uint32_t committed_count = 0;
+  uint32_t batch_rollbacks = 0;
+  uint32_t batch_splits = 0;
+};
+
+/// Commit a batch of strictly disjoint Phase B structural proposals with a single
+/// incremental timing update, falling back via binary-split to exact singleton
+/// `applyStructuralProposal` on any legality/DRV/hold/timing rollback.
+BatchedProposalResult applyStructuralProposalsBatched(
+    std::span<const BatchedProposalItem> items, analysis::LocalConeEvaluator& eval,
+    const analysis::TechDesignScale& scale, bool check_hold, float hold_margin_s,
+    float wns_tol_s, double max_utilization);
+
 /// Compute per-upstream-net input capacitance deltas (net, delta_cap_f) when
 /// replacing `inst` from its current master to `next_master`.
 std::vector<std::pair<ieco::NetId, float>> computeInstUpstreamCapDeltas(

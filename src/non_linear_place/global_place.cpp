@@ -196,6 +196,38 @@ GpDivergenceReason detect_gp_divergence(
   return GpDivergenceReason::kNone;
 }
 
+bool should_stop_lgamma_divergence(
+    std::size_t metrics_size,
+    std::size_t lookback,
+    int64_t lgamma_step,
+    int64_t last_discontinuity_lgamma_step,
+    double cur_overflow,
+    double prev_overflow,
+    double cur_hpwl,
+    double best_hpwl) {
+  if (lookback == 0 || metrics_size <= lookback) return false;
+  if (!std::isfinite(cur_overflow) || !std::isfinite(cur_hpwl)) return true;
+  if (last_discontinuity_lgamma_step >= 0
+      && (lgamma_step - last_discontinuity_lgamma_step) <= static_cast<int64_t>(lookback)) {
+    return false;
+  }
+  if (!std::isfinite(prev_overflow) || !std::isfinite(best_hpwl) || !(best_hpwl > 0.0)) {
+    return false;
+  }
+  return cur_overflow > prev_overflow && cur_hpwl > best_hpwl * 2.0;
+}
+
+bool record_early_rescue_lgamma_discontinuity(
+    int64_t lgamma_step,
+    int64_t& last_discontinuity_lgamma_step,
+    int64_t& rescue_refresh_count,
+    int64_t max_refreshes) {
+  if (max_refreshes <= 0 || rescue_refresh_count >= max_refreshes) return false;
+  last_discontinuity_lgamma_step = lgamma_step;
+  ++rescue_refresh_count;
+  return true;
+}
+
 NonLinearPlace::NonLinearPlace(const PlaceOptConfig& cfg, MacroPlaceDB& placedb) : BasicPlace(cfg, placedb) {
   build_legality_check(placedb);
 }
@@ -426,6 +458,8 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
     // so mid-GP objective discontinuities such as IO pin assignment can reset history)
     std::vector<double> overflow_list = {1};
     std::vector<std::array<double, 2>> divergence_list;
+    int64_t last_lgamma_discontinuity_step = -1;
+    int64_t early_rescue_discontinuity_refreshes = 0;
     const int64_t min_restart_settle_iters =
         (is_midplace_restart_stage && !cfg.gp.coarse_gp_only_flag && cfg.timing.with_sta) ? 25 : 0;
     const int64_t stage_start_iteration = iteration;
@@ -453,10 +487,14 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
         }
       }
       // a heuristic to detect divergence and stop early
-      if (metrics.size() > 50 && best_metric) {
+      constexpr std::size_t kLgammaDivergenceLookback = 50;
+      if (metrics.size() > kLgammaDivergenceLookback && best_metric) {
         const auto& cur = *metrics.back().back().back();
-        const auto& prev = *metrics[metrics.size() - 50].back().back();
-        if ((cur.overflow[-1] > prev.overflow[-1]).item<bool>() && (cur.hpwl > best_metric->hpwl * 2).item<bool>()) {
+        const auto& prev = *metrics[metrics.size() - kLgammaDivergenceLookback].back().back();
+        if (should_stop_lgamma_divergence(
+                metrics.size(), kLgammaDivergenceLookback, Lgamma_step, last_lgamma_discontinuity_step,
+                cur.overflow[-1].item<double>(), prev.overflow[-1].item<double>(),
+                cur.hpwl.item<double>(), best_metric->hpwl.item<double>())) {
           return true;
         }
       }
@@ -584,6 +622,7 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
             best_pos = torch::Tensor();
             divergence_list.clear();
             overflow_list.clear();
+            last_lgamma_discontinuity_step = Lgamma_step;
             cur_metric->evaluate(eval_ops, eval_overflow, pos, movable_area());
             model->overflow = cur_metric->overflow.detach().clone();
           }
@@ -890,18 +929,31 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
           // quadratic penalty and entropy injection
           if (iteration - last_perturb_iter > min_perturb_interval && check_plateau(overflow_list, 15, 0.001)) {
             if (overflow_list.back() > 0.9) {  // stuck at high overflow
+              const double stuck_overflow = overflow_list.back();
               model->quad_penalty = true;
               model->density_factor *= 2;
               std::clog << "Stuck at early stage. Turn on quadratic penalty with double density factor to "
                            "accelerate convergence\n";
               // stuck at very high overflow
-              if (overflow_list.back() > 0.95) {
+              if (stuck_overflow > 0.95) {
                 const double noise_intensity =
-                    std::min(std::max(40 + (120 - 40) * (overflow_list.back() - 0.95) * 10, 40.0), 90.0);
+                    std::min(std::max(40 + (120 - 40) * (stuck_overflow - 0.95) * 10, 40.0), 90.0);
                 entropy_injection(0.996, noise_intensity);
                 std::clog << "Stuck at very early stage. Turn on entropy injection with noise intensity = "
                           << noise_intensity << " to help convergence\n";
               }
+              (*op_collections.move_boundary_op)(pos);
+              if (!sizing_optimizer) {
+                optimizer.rebase_objective_state("entropy_injection");
+                initialize_learning_rate(pos);
+              }
+              if (record_early_rescue_lgamma_discontinuity(
+                      Lgamma_step, last_lgamma_discontinuity_step, early_rescue_discontinuity_refreshes)) {
+                best_metric.reset();
+                best_pos = torch::Tensor();
+                divergence_list.clear();
+              }
+              overflow_list.assign({stuck_overflow});
               last_perturb_iter = iteration;
             }
           }
@@ -1010,6 +1062,7 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
               model->Lsub_iteration = model->routability_Lsub_iteration;
               best_metric.reset();
               best_pos = torch::Tensor();
+              last_lgamma_discontinuity_step = Lgamma_step;
               if (model->use_l_shape_routability && !cfg.l_shape.l_shape_keep_during_inflation) {
                 flows::disable_l_shape_for_inflation(cfg, *model, num_area_adjust);
               }
@@ -1193,6 +1246,7 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
               best_metric.reset();
               best_pos = torch::Tensor();
               divergence_list.clear();
+              last_lgamma_discontinuity_step = Lgamma_step;
               model->inflation_auto_act_state.reset();
               break;
             }

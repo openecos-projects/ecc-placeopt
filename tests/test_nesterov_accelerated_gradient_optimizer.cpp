@@ -8,6 +8,7 @@
 #include <ecc_placeopt/non_linear_place.h>
 
 #include <cstdio>
+#include <limits>
 
 using ecc_placeopt::NesterovAcceleratedGradientOptimizer;
 
@@ -167,6 +168,71 @@ int check_gp_divergence_guard() {
   return 0;
 }
 
+int check_lgamma_divergence_guard() {
+  using ecc_placeopt::kMaxEarlyRescueDiscontinuityRefreshes;
+  using ecc_placeopt::record_early_rescue_lgamma_discontinuity;
+  using ecc_placeopt::should_stop_lgamma_divergence;
+
+  // 1. Right after an early-stage entropy-injection / quad-penalty rescue at step 66,
+  //    overflow is still above the 50-step-earlier value and HPWL jumped >2x above
+  //    the pre-rescue clumped best_hpwl. Must NOT abort during the 50-step settling window.
+  TORCH_CHECK(!should_stop_lgamma_divergence(68, 50, 67, 66, 0.9562, 0.9236, 1.582e8, 7.357e7),
+              "must not abort on the first step after entropy-injection / quad-penalty rescue");
+  TORCH_CHECK(!should_stop_lgamma_divergence(117, 50, 116, 66, 0.9562, 0.9236, 1.582e8, 7.357e7),
+              "must enforce the full 50-step settling window after a mid-GP discontinuity");
+
+  // 2. Once more than 50 Lgamma steps have elapsed since the discontinuity, genuine
+  //    divergence (overflow rising above 50 steps ago AND HPWL > 2x best) must still stop.
+  TORCH_CHECK(should_stop_lgamma_divergence(118, 50, 117, 66, 0.9562, 0.9236, 1.582e8, 7.357e7),
+              "genuine post-settling divergence must still trigger early stop");
+
+  // 3. Non-finite cur_hpwl or cur_overflow (+inf / NaN) must NEVER be suppressed,
+  //    even during a post-discontinuity settling window.
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  const double quiet_nan = std::numeric_limits<double>::quiet_NaN();
+  TORCH_CHECK(should_stop_lgamma_divergence(68, 50, 67, 66, 0.9562, 0.9236, pos_inf, 7.357e7),
+              "non-finite cur_hpwl (+inf) must immediately trigger early stop");
+  TORCH_CHECK(should_stop_lgamma_divergence(68, 50, 67, 66, 0.9562, 0.9236, quiet_nan, 7.357e7),
+              "non-finite cur_hpwl (NaN) must immediately trigger early stop");
+  TORCH_CHECK(should_stop_lgamma_divergence(68, 50, 67, 66, pos_inf, 0.9236, 1.0e8, 7.357e7),
+              "non-finite cur_overflow (+inf) must immediately trigger early stop");
+  TORCH_CHECK(should_stop_lgamma_divergence(68, 50, 67, 66, quiet_nan, 0.9236, 1.0e8, 7.357e7),
+              "non-finite cur_overflow (NaN) must immediately trigger early stop");
+
+  // 4. With no discontinuity (-1), normal early-stop semantics are preserved.
+  TORCH_CHECK(should_stop_lgamma_divergence(68, 50, 67, -1, 0.9562, 0.9236, 1.582e8, 7.357e7),
+              "genuine divergence without a prior discontinuity must trigger early stop");
+  TORCH_CHECK(!should_stop_lgamma_divergence(50, 50, 49, -1, 0.9562, 0.9236, 1.582e8, 7.357e7),
+              "metrics_size <= lookback must not trigger early stop");
+  TORCH_CHECK(!should_stop_lgamma_divergence(68, 50, 67, -1, 0.9000, 0.9236, 1.582e8, 7.357e7),
+              "decreasing overflow must not trigger early stop");
+  TORCH_CHECK(!should_stop_lgamma_divergence(68, 50, 67, -1, 0.9562, 0.9236, 1.40e8, 7.357e7),
+              "HPWL <= 2x best_hpwl must not trigger early stop");
+  TORCH_CHECK(!should_stop_lgamma_divergence(68, 50, 67, -1, 0.9562, 0.9236, 1.582e8, 0.0),
+              "non-positive best_hpwl must not trigger early stop");
+  TORCH_CHECK(!should_stop_lgamma_divergence(68, 50, 67, -1, 0.9562, quiet_nan, 1.582e8, 7.357e7),
+              "non-finite prev_overflow reference must not falsely trigger early stop");
+
+  // 5. Early-stage rescue discontinuity refresh cap: at most 2 refreshes per stage so
+  //    repeated rescues on a hopeless design cannot defer divergence stop indefinitely.
+  int64_t last_disc = -1;
+  int64_t refresh_count = 0;
+  TORCH_CHECK(kMaxEarlyRescueDiscontinuityRefreshes == 2, "expected default rescue refresh cap of 2");
+  TORCH_CHECK(record_early_rescue_lgamma_discontinuity(66, last_disc, refresh_count)
+                  && last_disc == 66 && refresh_count == 1,
+              "first rescue must refresh discontinuity step");
+  TORCH_CHECK(record_early_rescue_lgamma_discontinuity(117, last_disc, refresh_count)
+                  && last_disc == 117 && refresh_count == 2,
+              "second rescue must refresh discontinuity step");
+  TORCH_CHECK(!record_early_rescue_lgamma_discontinuity(168, last_disc, refresh_count)
+                  && last_disc == 117 && refresh_count == 2,
+              "third rescue must be capped and keep previous discontinuity step");
+  TORCH_CHECK(should_stop_lgamma_divergence(169, 50, 168, last_disc, 0.96, 0.92, 1.6e8, 7.3e7),
+              "after rescue refresh cap is exhausted, divergence stop must fire");
+
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -184,6 +250,12 @@ int main() {
     failures += check_gp_divergence_guard();
   } catch (const std::exception& error) {
     std::fprintf(stderr, "gp divergence guard failure: %s\n", error.what());
+    ++failures;
+  }
+  try {
+    failures += check_lgamma_divergence_guard();
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "lgamma divergence guard failure: %s\n", error.what());
     ++failures;
   }
   return failures != 0;

@@ -193,4 +193,29 @@ GpDivergenceReason detect_gp_divergence(
     double stop_overflow,
     bool routability);
 
+inline constexpr int64_t kMaxEarlyRescueDiscontinuityRefreshes = 2;
+
+/// Check the Lgamma outer-loop early-stop divergence heuristic while enforcing a
+/// post-discontinuity settling window after entropy injection, IO pin assignment,
+/// or inflation restarts so pre-discontinuity metrics cannot trigger a false abort.
+/// Non-finite current overflow or HPWL always triggers early stop.
+bool should_stop_lgamma_divergence(
+    std::size_t metrics_size,
+    std::size_t lookback,
+    int64_t lgamma_step,
+    int64_t last_discontinuity_lgamma_step,
+    double cur_overflow,
+    double prev_overflow,
+    double cur_hpwl,
+    double best_hpwl);
+
+/// Record an early-stage high-overflow rescue discontinuity marker at most
+/// max_refreshes times per GP stage so repeated rescues cannot defer Lgamma
+/// divergence early-stopping indefinitely. Returns true if the marker was updated.
+bool record_early_rescue_lgamma_discontinuity(
+    int64_t lgamma_step,
+    int64_t& last_discontinuity_lgamma_step,
+    int64_t& rescue_refresh_count,
+    int64_t max_refreshes = kMaxEarlyRescueDiscontinuityRefreshes);
+
 }  // namespace ecc_placeopt

@@ -247,6 +247,7 @@ NonLinearPlace::NonLinearPlace(const PlaceOptConfig& cfg, MacroPlaceDB& placedb)
 
 std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPlaceDB& placedb) {
   ECC_PLACEOPT_PROFILE_SCOPE("global_placement");
+  gp_cancelled = false;
   last_gp_outcome = flows::GpRunOutcome::kCompleted;
   if (!cfg.gp.global_place_flag) unsupported("placement without global placement");
   if (cfg.timing.with_sta && cfg.timing.enable_net_weighting && !flows::diff_tdp_enabled(cfg)) {
@@ -912,6 +913,13 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
         for (int64_t Lsub_step =
                  resume_cursor ? resume_cursor->start(static_cast<int64_t>(cur_stage), Lgamma_step, Llambda_step) : 0;
              Lsub_step < model->Lsub_iteration; ++Lsub_step) {
+          if (cancel_requested_fn && cancel_requested_fn()) {
+            std::clog << "[ecc-placeopt] GP cancelled by signal at iter=" << iteration << '\n';
+            gp_cancelled = true;
+            active_routability_controller = nullptr;
+            // Leave all nested loops before legalization or database write-back.
+            return exit_with_outcome(flows::GpRunOutcome::kBoundedStop);
+          }
           // divergence threshold should decrease as overflow decreases
           const bool can_check_div = !overflow_list.empty();
           bool div_flag = can_check_div && check_divergence(divergence_list, 50, overflow_list.back());

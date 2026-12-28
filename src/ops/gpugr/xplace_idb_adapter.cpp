@@ -4,38 +4,7 @@
 #include <ecc_placeopt/ops/routability/fast_egr_adapter.h>
 #include <ecc_placeopt/runtime_profile.h>
 
-#include <chrono>
-#include <limits>
-#include <numeric>
-#include <set>
-#include <unordered_map>
-#include <unordered_set>
-
-#include "IdbBlockages.h"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbDie.h"
-#include "IdbEnum.h"
-#include "IdbGCellGrid.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayerShape.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbRegion.h"
-#include "IdbRegularWire.h"
-#include "IdbRow.h"
-#include "IdbSite.h"
-#include "IdbSpecialNet.h"
-#include "IdbSpecialWire.h"
-#include "IdbTerm.h"
-#include "IdbTrackGrid.h"
-#include "IdbUnits.h"
-#include "IdbViaMaster.h"
-#include "IdbViaRule.h"
-#include "IdbVias.h"
-#include "idm.h"
+#include "PlaceoptSession.h"
 
 #include "common/db/Cell.h"
 #include "common/db/Database.h"
@@ -51,8 +20,18 @@
 #include "common/db/Via.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ecc_placeopt::ops {
@@ -65,441 +44,225 @@ std::string validate_token_str(std::string name) {
   return name;
 }
 
-int to_def_orient(idb::IdbOrient o) {
-  switch (o) {
-    case idb::IdbOrient::kN_R0: return 0;
-    case idb::IdbOrient::kW_R90: return 1;
-    case idb::IdbOrient::kS_R180: return 2;
-    case idb::IdbOrient::kE_R270: return 3;
-    case idb::IdbOrient::kFN_MY: return 4;
-    case idb::IdbOrient::kFW_MX90: return 5;
-    case idb::IdbOrient::kFS_MX: return 6;
-    case idb::IdbOrient::kFE_MY90: return 7;
-    default: return -1;
-  }
-}
+using ecc_placeopt_native::PlacementStatus;
 
 bool is_flip_y_def_orient(int orient) { return orient == 2 || orient == 6; }
 
-bool has_regular_pg_pin_connection(idb::IdbPin* pin) {
-  if (!pin || !pin->get_net()) return false;
-  auto* term = pin->get_term();
-  return term && (term->is_power() || term->is_ground());
-}
-
-void sync_cell_placement_from_idb(db::Cell* cell, idb::IdbInstance* inst) {
-  if (!cell || !inst) return;
-  if (inst->is_unplaced()) {
+void sync_cell_placement_from_idb(db::Cell* cell, const ecc_placeopt_native::InstanceSnapshot& inst) {
+  if (!cell) return;
+  if (inst.status == PlacementStatus::kUnplaced) {
     cell->fixed(false);
     cell->unplace();
-  } else if (inst->is_fixed() || inst->is_cover()) {
-    auto* coord = inst->get_coordinate();
-    cell->fixed(false);
-    cell->place(coord->get_x(), coord->get_y(), to_def_orient(inst->get_orient()));
-    cell->fixed(true);
-  } else if (inst->is_placed() || inst->has_placed()) {
-    auto* coord = inst->get_coordinate();
-    cell->fixed(false);
-    cell->place(coord->get_x(), coord->get_y(), to_def_orient(inst->get_orient()));
-    const db::CellType* ctype = cell->ctype();
-    if (ctype && (ctype->cls == "CORE" || ctype->cls == "BLOCK")) {
-      cell->fixed(false);
-    } else {
-      cell->fixed(true);
+    return;
+  }
+  if (!inst.has_coordinate) return;
+  cell->fixed(false);
+  cell->place(inst.x, inst.y, inst.orient_def);
+  const db::CellType* ctype = cell->ctype();
+  const bool movable = inst.status == PlacementStatus::kPlaced && ctype &&
+                       (ctype->cls == "CORE" || ctype->cls == "BLOCK");
+  cell->fixed(!movable);
+}
+
+void sync_iopin_placement_from_idb(db::IOPin* iopin, const ecc_placeopt_native::IoPinSnapshot& pin) {
+  if (!iopin) return;
+  if (pin.is_port_exist || pin.is_special_or_pg) {
+    if (!pin.ports.empty() && pin.ports.front().placed && pin.ports.front().has_coordinate) {
+      const auto& port = pin.ports.front();
+      iopin->x = port.x;
+      iopin->y = port.y;
+      iopin->_orient = port.orient_def;
     }
+  } else if (pin.term_placed && pin.has_location) {
+    iopin->x = pin.loc_x;
+    iopin->y = pin.loc_y;
+    iopin->_orient = pin.orient_def;
   }
 }
 
-void sync_iopin_placement_from_idb(db::IOPin* iopin, idb::IdbPin* pin) {
-  if (!iopin || !pin || !pin->get_term()) return;
-  auto* term = pin->get_term();
-  if (term->is_port_exist() || pin->is_special_net_pin()) {
-    const auto& ports = term->get_port_list();
-    if (!ports.empty() && ports.front() && ports.front()->is_placed()) {
-      auto* coord = ports.front()->get_coordinate();
-      iopin->x = coord->get_x();
-      iopin->y = coord->get_y();
-      iopin->_orient = to_def_orient(ports.front()->get_orient());
-    }
-  } else if (term->is_placed() && pin->get_location()) {
-    iopin->x = pin->get_location()->get_x();
-    iopin->y = pin->get_location()->get_y();
-    iopin->_orient = to_def_orient(pin->get_orient());
+// Keep the same IO-first pin order for initial construction and structural checks.
+void collect_net_pins(db::Database& rawdb, const ecc_placeopt_native::RegularNetSnapshot& net,
+                      std::vector<db::Pin*>& pins, bool mark_connected) {
+  pins.clear();
+  for (const auto& name : net.io_pin_names) {
+    db::IOPin* iopin = rawdb.getIOPin(validate_token_str(name));
+    if (!iopin || !iopin->pin) continue;
+    if (mark_connected) iopin->is_connected = true;
+    pins.push_back(iopin->pin);
+  }
+  for (const auto& [inst_name, pin_name] : net.inst_pins) {
+    db::Cell* cell = rawdb.getCell(validate_token_str(inst_name));
+    if (!cell) continue;
+    db::Pin* pin = cell->pin(pin_name);
+    if (!pin) continue;
+    if (mark_connected) cell->is_connected = true;
+    pins.push_back(pin);
   }
 }
 
 }  // namespace
 
 bool has_active_idb_design() {
-  return dmInst != nullptr && dmInst->get_idb_design() != nullptr && dmInst->get_idb_layout() != nullptr;
+  return ecc_placeopt_native::hasActiveDesign();
 }
 
 namespace detail {
 
 void populate_xplace_db_from_idb(db::Database& rawdb) {
-  auto* design = dmInst->get_idb_design();
-  auto* layout = dmInst->get_idb_layout();
-  if (!design || !layout) {
+  const auto snapshot = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!snapshot.valid) {
     throw std::runtime_error("Cannot populate Xplace DB in memory: active iDB design/layout is null");
   }
 
-  uint32_t dbu = 0;
-  if (design->get_units()) dbu = design->get_units()->get_micron_dbu();
-  if (dbu == 0 && layout->get_units()) dbu = layout->get_units()->get_micron_dbu();
-  if (dbu > 0) rawdb.DBU_Micron = static_cast<double>(dbu);
-  rawdb.designName = design->get_design_name();
-
-  if (auto* die = layout->get_die()) {
-    rawdb.dieLX = die->get_llx();
-    rawdb.dieLY = die->get_lly();
-    rawdb.dieHX = die->get_urx();
-    rawdb.dieHY = die->get_ury();
+  if (snapshot.dbu_per_micron > 0) rawdb.DBU_Micron = static_cast<double>(snapshot.dbu_per_micron);
+  rawdb.designName = snapshot.design_name;
+  if (snapshot.has_die) {
+    rawdb.dieLX = snapshot.die.lx;
+    rawdb.dieLY = snapshot.die.ly;
+    rawdb.dieHX = snapshot.die.hx;
+    rawdb.dieHY = snapshot.die.hy;
   }
 
-  if (auto* rows = layout->get_rows()) {
-    for (idb::IdbRow* row : rows->get_row_list()) {
-      if (!row || !row->get_site() || !row->get_original_coordinate()) continue;
-      const int orient = to_def_orient(row->get_site()->get_orient());
-      rawdb.addRow(row->get_name(),
-                   row->get_site()->get_name(),
-                   row->get_original_coordinate()->get_x(),
-                   row->get_original_coordinate()->get_y(),
-                   row->get_row_num_x(),
-                   row->get_row_num_y(),
-                   orient,
-                   is_flip_y_def_orient(orient),
-                   row->get_step_x(),
-                   row->get_step_y());
-    }
+  for (const auto& row : snapshot.rows) {
+    rawdb.addRow(row.name, row.site_name, row.orig_x, row.orig_y, row.num_x, row.num_y,
+                 row.orient_def, is_flip_y_def_orient(row.orient_def), row.step_x, row.step_y);
   }
 
-  if (auto* track_list = layout->get_track_grid_list()) {
-    for (idb::IdbTrackGrid* track_grid : track_list->get_track_grid_list()) {
-      if (!track_grid || !track_grid->get_track()) continue;
-      auto* t = track_grid->get_track();
-      char direction = 'x';
-      if (t->get_direction() == idb::IdbTrackDirection::kDirectionX) {
-        direction = 'v';
-      } else if (t->get_direction() == idb::IdbTrackDirection::kDirectionY) {
-        direction = 'h';
-      }
-      db::Track* track = rawdb.addTrack(direction, t->get_start(), track_grid->get_track_num(), t->get_pitch());
-      for (idb::IdbLayer* idb_layer : track_grid->get_layer_list()) {
-        if (idb_layer) track->addLayer(idb_layer->get_name());
-      }
-      for (idb::IdbLayer* idb_layer : track_grid->get_layer_list()) {
-        if (!idb_layer) continue;
-        db::Layer* layer = rawdb.getLayer(idb_layer->get_name());
-        if (!layer) continue;
-        if (track->direction == 'x' || layer->direction == 'x' || layer->direction == track->direction) {
-          layer->tracks.push_back(*track);
-        } else {
-          layer->nonPreferDirTracks.push_back(*track);
-        }
-      }
-    }
-  }
-
-  if (auto* gcell_list = layout->get_gcell_grid_list()) {
-    for (idb::IdbGCellGrid* gg : gcell_list->get_gcell_grid_list()) {
-      if (!gg) continue;
-      if (gg->get_direction() == idb::IdbTrackDirection::kDirectionX) {
-        rawdb.gcellgrid->numX.emplace_back(gg->get_num());
-        rawdb.gcellgrid->stepX.emplace_back(gg->get_space());
-        rawdb.gcellgrid->startX.emplace_back(gg->get_start());
-      } else if (gg->get_direction() == idb::IdbTrackDirection::kDirectionY) {
-        rawdb.gcellgrid->numY.emplace_back(gg->get_num());
-        rawdb.gcellgrid->stepY.emplace_back(gg->get_space());
-        rawdb.gcellgrid->startY.emplace_back(gg->get_start());
-      }
-    }
-  }
-
-  if (auto* via_list = design->get_via_list()) {
-    for (idb::IdbVia* idb_via : via_list->get_via_list()) {
-      if (!idb_via || !idb_via->get_instance()) continue;
-      const std::string& vname = idb_via->get_name();
-      if (rawdb.getViaType(vname)) continue;
-      db::ViaType* via = rawdb.addViaType(vname, true);
-      auto* master = idb_via->get_instance();
-      if (master->is_generate()) {
-        auto* gen = master->get_master_generate();
-        if (gen) {
-          db::ViaRule& rule = via->rule;
-          rule.hasViaRule = true;
-          rule.name = gen->get_rule_name();
-          rule.cutSize = {gen->get_cut_size_x(), gen->get_cut_size_y()};
-          rule.cutSpacing = {gen->get_cut_spcing_x(), gen->get_cut_spcing_y()};
-          rule.botEnclosure = {gen->get_enclosure_bottom_x(), gen->get_enclosure_bottom_y()};
-          rule.topEnclosure = {gen->get_enclosure_top_x(), gen->get_enclosure_top_y()};
-          if (gen->get_layer_bottom()) rule.botLayer = rawdb.getLayer(gen->get_layer_bottom()->get_name());
-          if (gen->get_layer_cut()) rule.cutLayer = rawdb.getLayer(gen->get_layer_cut()->get_name());
-          if (gen->get_layer_top()) rule.topLayer = rawdb.getLayer(gen->get_layer_top()->get_name());
-          rule.numCutRows = gen->get_cut_rows();
-          rule.numCutCols = gen->get_cut_cols();
-        }
+  for (const auto& grid : snapshot.track_grids) {
+    db::Track* track = rawdb.addTrack(grid.direction, grid.start, grid.count, grid.step);
+    for (const auto& name : grid.layer_names) track->addLayer(name);
+    for (const auto& name : grid.layer_names) {
+      db::Layer* layer = rawdb.getLayer(name);
+      if (!layer) continue;
+      if (track->direction == 'x' || layer->direction == 'x' || layer->direction == track->direction) {
+        layer->tracks.push_back(*track);
       } else {
-        for (idb::IdbViaMasterFixed* mf : master->get_master_fixed_list()) {
-          if (!mf || !mf->get_layer()) continue;
-          db::Layer* layer = rawdb.getLayer(mf->get_layer()->get_name());
-          if (!layer) continue;
-          for (idb::IdbRect* rect : mf->get_rect_list()) {
-            if (!rect) continue;
-            via->addRect(*layer, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-          }
+        layer->nonPreferDirTracks.push_back(*track);
+      }
+    }
+  }
+
+  for (const auto& grid : snapshot.gcell_grids) {
+    auto& gc = *rawdb.gcellgrid;
+    (grid.is_x ? gc.numX : gc.numY).emplace_back(grid.num);
+    (grid.is_x ? gc.stepX : gc.stepY).emplace_back(grid.step);
+    (grid.is_x ? gc.startX : gc.startY).emplace_back(grid.start);
+  }
+
+  for (const auto& def : snapshot.vias) {
+    if (rawdb.getViaType(def.name)) continue;
+    db::ViaType* via = rawdb.addViaType(def.name, true);
+    if (def.is_generate) {
+      db::ViaRule& rule = via->rule;
+      rule.hasViaRule = true;
+      rule.name = def.rule_name;
+      rule.cutSize = {def.cut_size_x, def.cut_size_y};
+      rule.cutSpacing = {def.cut_spacing_x, def.cut_spacing_y};
+      rule.botEnclosure = {def.bot_enclosure_x, def.bot_enclosure_y};
+      rule.topEnclosure = {def.top_enclosure_x, def.top_enclosure_y};
+      if (!def.bot_layer.empty()) rule.botLayer = rawdb.getLayer(def.bot_layer);
+      if (!def.cut_layer.empty()) rule.cutLayer = rawdb.getLayer(def.cut_layer);
+      if (!def.top_layer.empty()) rule.topLayer = rawdb.getLayer(def.top_layer);
+      rule.numCutRows = def.cut_rows;
+      rule.numCutCols = def.cut_cols;
+    } else {
+      for (const auto& [layer_name, rect] : def.fixed_rects) {
+        if (auto* layer = rawdb.getLayer(layer_name)) {
+          via->addRect(*layer, rect.lx, rect.ly, rect.hx, rect.hy);
         }
       }
     }
   }
 
-  if (auto* region_list = design->get_region_list()) {
-    for (idb::IdbRegion* idb_reg : region_list->get_region_list()) {
-      if (!idb_reg) continue;
-      char type = 'f';
-      if (idb_reg->get_type() == idb::IdbRegionType::kGuide) type = 'g';
-      db::Region* region = rawdb.addRegion(validate_token_str(idb_reg->get_name()), type);
-      for (idb::IdbRect* rect : idb_reg->get_boundary()) {
-        if (!rect) continue;
-        region->addRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+  for (const auto& reg : snapshot.regions) {
+    db::Region* region = rawdb.addRegion(validate_token_str(reg.name), reg.is_guide ? 'g' : 'f');
+    for (const auto& rect : reg.rects) region->addRect(rect.lx, rect.ly, rect.hx, rect.hy);
+  }
+
+  rawdb.reserveCells(static_cast<int>(snapshot.instances.size()));
+  for (const auto& inst : snapshot.instances) {
+    db::CellType* ctype = rawdb.getCellType(inst.master_name);
+    if (!ctype) {
+      throw std::runtime_error("CellType missing from LEF in Xplace in-memory builder: " + inst.master_name);
+    }
+    const std::string cname = validate_token_str(inst.name);
+    sync_cell_placement_from_idb(rawdb.addCell(cname, ctype), inst);
+    if (!inst.region_name.empty()) {
+      if (auto* region = rawdb.getRegion(validate_token_str(inst.region_name))) {
+        region->members.emplace_back(cname);
       }
     }
   }
 
-  if (auto* inst_list = design->get_instance_list()) {
-    const auto& insts = inst_list->get_instance_list();
-    rawdb.reserveCells(static_cast<int>(insts.size()));
-    for (idb::IdbInstance* inst : insts) {
-      if (!inst || !inst->get_cell_master()) continue;
-      const std::string& master_name = inst->get_cell_master()->get_name();
-      db::CellType* ctype = rawdb.getCellType(master_name);
-      if (!ctype) {
-        throw std::runtime_error("CellType missing from LEF in Xplace in-memory builder: " + master_name);
-      }
-      const std::string cname = validate_token_str(inst->get_name());
-      db::Cell* cell = rawdb.addCell(cname, ctype);
-      sync_cell_placement_from_idb(cell, inst);
-      if (auto* idb_reg = inst->get_region()) {
-        if (db::Region* db_reg = rawdb.getRegion(validate_token_str(idb_reg->get_name()))) {
-          db_reg->members.emplace_back(cname);
+  for (const auto& pin : snapshot.io_pins) {
+    db::IOPin* iopin = rawdb.addIOPin(validate_token_str(pin.pin_name), validate_token_str(pin.net_name),
+                                     pin.xplace_direction);
+    sync_iopin_placement_from_idb(iopin, pin);
+    for (const auto& port : pin.ports) {
+      for (const auto& [layer_name, rect] : port.shapes) {
+        if (auto* layer = rawdb.getLayer(layer_name)) {
+          iopin->type->addShape(*layer, rect.lx, rect.ly, rect.hx, rect.hy);
         }
       }
+      if (pin.is_port_exist || pin.is_special_or_pg) break;
     }
   }
 
-  if (auto* io_pin_list = design->get_io_pin_list()) {
-    for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-      if (!pin || !pin->get_term()) continue;
-      auto* term = pin->get_term();
-      char direction = 'x';
-      if (term->get_direction() == idb::IdbConnectDirection::kInput) {
-        direction = 'o';
-      } else if (term->get_direction() == idb::IdbConnectDirection::kOutput) {
-        direction = 'i';
+  for (const auto& [layer_name, rect] : snapshot.routing_blockages) {
+    if (auto* layer = rawdb.getLayer(layer_name)) {
+      rawdb.routeBlockages.emplace_back(*layer, rect.lx, rect.ly, rect.hx, rect.hy);
+    }
+  }
+  for (const auto& rect : snapshot.placement_blockages) {
+    rawdb.placeBlockages.emplace_back(rect.lx, rect.ly, rect.hx, rect.hy);
+  }
+
+  for (const auto& special : snapshot.special_nets) {
+    db::SNet* snet = rawdb.addSNet(special.name);
+    snet->type = special.type;
+    for (const auto& shape : special.rects) {
+      auto* layer = rawdb.getLayer(shape.layer_name);
+      if (!layer) continue;
+      const auto& rect = shape.rect;
+      snet->addShape(*layer, rect.lx, rect.ly, rect.hx, rect.hy);
+      if ((layer->rIndex == 0 || layer->rIndex == 1) && shape.is_horizontal_rail) {
+        rawdb.powerNet->addRail(snet, rect.lx, rect.hx, shape.rail_y);
       }
-      const std::string net_name = validate_token_str(
-          pin->get_net_name().empty() && pin->get_net() ? pin->get_net()->get_net_name() : pin->get_net_name());
-      db::IOPin* iopin = rawdb.addIOPin(validate_token_str(pin->get_pin_name()), net_name, direction);
-      sync_iopin_placement_from_idb(iopin, pin);
-      if (term->is_port_exist() || pin->is_special_net_pin()) {
-        const auto& ports = term->get_port_list();
-        if (!ports.empty() && ports.front()) {
-          for (idb::IdbLayerShape* ls : ports.front()->get_layer_shape()) {
-            if (!ls || !ls->get_layer()) continue;
-            db::Layer* layer = rawdb.getLayer(ls->get_layer()->get_name());
-            if (!layer) continue;
-            for (idb::IdbRect* rect : ls->get_rect_list()) {
-              if (!rect) continue;
-              iopin->type->addShape(*layer, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-            }
-          }
-        }
-      } else {
-        for (idb::IdbPort* port : term->get_port_list()) {
-          if (!port) continue;
-          for (idb::IdbLayerShape* ls : port->get_layer_shape()) {
-            if (!ls || !ls->get_layer()) continue;
-            db::Layer* layer = rawdb.getLayer(ls->get_layer()->get_name());
-            if (!layer) continue;
-            for (idb::IdbRect* rect : ls->get_rect_list()) {
-              if (!rect) continue;
-              iopin->type->addShape(*layer, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-            }
-          }
-        }
-      }
+    }
+    for (const auto& via : special.vias) {
+      if (auto* vt = rawdb.getViaType(via.via_name)) snet->addVia(vt, via.x, via.y);
     }
   }
 
-  if (auto* blk_list = design->get_blockage_list()) {
-    for (idb::IdbBlockage* blk : blk_list->get_blockage_list()) {
-      if (!blk) continue;
-      if (blk->get_type() == idb::IdbBlockage::IdbBlockageType::kRoutingBlockage) {
-        auto* rblk = dynamic_cast<idb::IdbRoutingBlockage*>(blk);
-        if (!rblk) continue;
-        db::Layer* layer = rawdb.getLayer(rblk->get_layer_name());
-        if (!layer) continue;
-        for (idb::IdbRect* rect : rblk->get_rect_list()) {
-          if (!rect) continue;
-          rawdb.routeBlockages.emplace_back(*layer, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-        }
-      } else if (blk->get_type() == idb::IdbBlockage::IdbBlockageType::kPlacementBlockage) {
-        auto* pblk = dynamic_cast<idb::IdbPlacementBlockage*>(blk);
-        if (!pblk) continue;
-        for (idb::IdbRect* rect : pblk->get_rect_list()) {
-          if (!rect) continue;
-          rawdb.placeBlockages.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-        }
-      }
+  rawdb.reserveNets(static_cast<int>(snapshot.regular_nets.size()));
+  std::vector<db::Pin*> net_pins;
+  for (const auto& regular : snapshot.regular_nets) {
+    collect_net_pins(rawdb, regular, net_pins, /*mark_connected=*/true);
+    if (net_pins.empty()) continue;
+    const std::string net_name = validate_token_str(regular.name);
+    if (net_name == "VDD" || net_name == "VSS") continue;
+    db::Net* net = rawdb.addNet(net_name, nullptr);
+    net->_type = regular.connect_type;
+    for (db::Pin* pin : net_pins) {
+      pin->net = net;
+      pin->is_connected = true;
+      net->addPin(pin);
     }
-  }
-
-  if (auto* snet_list = design->get_special_net_list()) {
-    for (idb::IdbSpecialNet* idb_snet : snet_list->get_net_list()) {
-      if (!idb_snet) continue;
-      db::SNet* snet = rawdb.addSNet(idb_snet->get_net_name());
-      if (idb_snet->is_vdd()) {
-        snet->type = 'p';
-      } else if (idb_snet->is_vss()) {
-        snet->type = 'g';
-      }
-      if (!idb_snet->get_wire_list()) continue;
-      for (idb::IdbSpecialWire* wire : idb_snet->get_wire_list()->get_wire_list()) {
-        if (!wire) continue;
-        for (idb::IdbSpecialWireSegment* seg : wire->get_segment_list()) {
-          if (!seg) continue;
-          auto* idb_layer = seg->get_layer();
-          db::Layer* layer = idb_layer ? rawdb.getLayer(idb_layer->get_name()) : nullptr;
-          if (seg->is_rect()) {
-            if (auto* rect = seg->get_delta_rect(); layer && rect) {
-              snet->addShape(*layer, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-              if ((layer->rIndex == 0 || layer->rIndex == 1) && rect->get_low_y() == rect->get_high_y()) {
-                rawdb.powerNet->addRail(snet, rect->get_low_x(), rect->get_high_x(), rect->get_low_y());
-              }
-            }
-            continue;
-          }
-          const auto& pts = seg->get_point_list();
-          const int wirewidth = seg->get_route_width();
-          if (layer && pts.size() >= 2) {
-            for (size_t pi = 0; pi + 1 < pts.size(); ++pi) {
-              const int fx = pts[pi]->get_x();
-              const int fy = pts[pi]->get_y();
-              const int fz = seg->get_point_ext(pts[pi]).value_or(-1);
-              const int tx = pts[pi + 1]->get_x();
-              const int ty = pts[pi + 1]->get_y();
-              const int tz = seg->get_point_ext(pts[pi + 1]).value_or(-1);
-              const int ext = (fz == -1) ? 0 : fz;
-              const int next_ext = (tz == -1) ? 0 : tz;
-              int lx = 0, ly = 0, hx = 0, hy = 0;
-              if (fy == ty) {
-                lx = fx < tx ? fx - ext : tx - next_ext;
-                hx = fx < tx ? tx + next_ext : fx + ext;
-                ly = fy - wirewidth / 2;
-                hy = fy + wirewidth / 2;
-              } else if (fx == tx) {
-                lx = fx - wirewidth / 2;
-                hx = fx + wirewidth / 2;
-                ly = fy < ty ? fy - ext : ty - next_ext;
-                hy = fy < ty ? ty + next_ext : fy + ext;
-              } else {
-                continue;
-              }
-              snet->addShape(*layer, lx, ly, hx, hy);
-              if ((layer->rIndex == 0 || layer->rIndex == 1) && fy == ty) {
-                rawdb.powerNet->addRail(snet, lx, hx, fy);
-              }
-            }
-          }
-          if (seg->is_via() && seg->get_via() && !pts.empty()) {
-            db::ViaType* vt = rawdb.getViaType(seg->get_via()->get_name());
-            if (vt) {
-              auto* via_pt = pts.back();
-              snet->addVia(vt, via_pt->get_x(), via_pt->get_y());
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (auto* net_list = design->get_net_list()) {
-    const auto& nets = net_list->get_net_list();
-    rawdb.reserveNets(static_cast<int>(nets.size()));
-    for (idb::IdbNet* idb_net : nets) {
-      if (!idb_net) continue;
-      std::vector<db::Pin*> net_pins;
-      if (auto* io_pins = idb_net->get_io_pins()) {
-        for (idb::IdbPin* io_pin : io_pins->get_pin_list()) {
-          if (!io_pin) continue;
-          db::IOPin* iopin = rawdb.getIOPin(validate_token_str(io_pin->get_pin_name()));
-          if (!iopin || !iopin->pin) continue;
-          iopin->is_connected = true;
-          net_pins.push_back(iopin->pin);
-        }
-      }
-      if (auto* inst_pins = idb_net->get_instance_pin_list()) {
-        for (idb::IdbPin* inst_pin : inst_pins->get_pin_list()) {
-          if (!inst_pin || !inst_pin->get_instance()) continue;
-          if (has_regular_pg_pin_connection(inst_pin)) continue;
-          const std::string cname = validate_token_str(inst_pin->get_instance()->get_name());
-          db::Cell* cell = rawdb.getCell(cname);
-          if (!cell) continue;
-          db::Pin* pin = cell->pin(inst_pin->get_pin_name());
-          if (!pin) continue;
-          cell->is_connected = true;
-          net_pins.push_back(pin);
-        }
-      }
-      if (net_pins.empty()) continue;
-
-      const std::string net_name = validate_token_str(idb_net->get_net_name());
-      if (net_name == "VDD" || net_name == "VSS") continue;
-      db::Net* net = rawdb.addNet(net_name, nullptr);
-      switch (idb_net->get_connect_type()) {
-        case idb::IdbConnectType::kPower: net->_type = 'p'; break;
-        case idb::IdbConnectType::kGround: net->_type = 'g'; break;
-        case idb::IdbConnectType::kSignal: net->_type = 's'; break;
-        case idb::IdbConnectType::kClock: net->_type = 'c'; break;
-        default: break;
-      }
-      for (db::Pin* pin : net_pins) {
-        pin->net = net;
-        pin->is_connected = true;
-        net->addPin(pin);
-      }
-      if (auto* wlist = idb_net->get_wire_list()) {
-        for (idb::IdbRegularWire* wire : wlist->get_wire_list()) {
-          if (!wire) continue;
-          for (idb::IdbRegularWireSegment* seg : wire->get_segment_list()) {
-            if (!seg || !seg->get_layer()) continue;
-            const db::Layer* layer = rawdb.getLayer(seg->get_layer()->get_name());
-            const auto& pts = seg->get_point_list();
-            for (size_t pi = 0; pi + 1 < pts.size(); ++pi) {
-              const int fz = seg->get_point_ext(pts[pi]).value_or(0);
-              const int tz = seg->get_point_ext(pts[pi + 1]).value_or(-1);
-              net->addWire(layer, pts[pi]->get_x(), pts[pi]->get_y(), fz, pts[pi + 1]->get_x(), pts[pi + 1]->get_y(), tz);
-            }
-          }
-        }
-      }
+    for (const auto& wire : regular.wires) {
+      net->addWire(rawdb.getLayer(wire.layer_name), wire.fx, wire.fy, wire.fz, wire.tx, wire.ty, wire.tz);
     }
   }
 }
 
-bool xplace_db_matches_idb(db::Database& rawdb, bool require_same_masters) {
-  auto* design = dmInst->get_idb_design();
-  if (!design || !dmInst->get_idb_layout()) return false;
-  auto* inst_list = design->get_instance_list();
-  if (!inst_list || inst_list->get_instance_list().size() != rawdb.cells.size()) {
-    return false;
-  }
+static bool matches_snapshot(db::Database& rawdb, const ecc_placeopt_native::RoutingResourceSnapshot& snapshot,
+                             bool require_same_masters) {
+  if (!snapshot.valid || snapshot.instances.size() != rawdb.cells.size()) return false;
 
   // Verify instance existence and master-type compatibility before mutating rawdb.
-  for (idb::IdbInstance* inst : inst_list->get_instance_list()) {
-    if (!inst || !inst->get_cell_master()) return false;
-    db::Cell* cell = rawdb.getCell(validate_token_str(inst->get_name()));
+  for (const auto& inst : snapshot.instances) {
+    db::Cell* cell = rawdb.getCell(validate_token_str(inst.name));
     if (!cell) return false;
-    const std::string& master_name = inst->get_cell_master()->get_name();
+    const std::string& master_name = inst.master_name;
     if (!cell->ctype() || cell->ctype()->name != master_name) {
       if (require_same_masters) return false;
       db::CellType* new_ctype = rawdb.getCellType(master_name);
@@ -514,93 +277,42 @@ bool xplace_db_matches_idb(db::Database& rawdb, bool require_same_masters) {
     }
   }
 
-  // Verify IOPin count and names match.
-  size_t idb_iopin_count = 0;
-  if (auto* io_pins = design->get_io_pin_list()) {
-    for (idb::IdbPin* pin : io_pins->get_pin_list()) {
-      if (!pin || !pin->get_term()) continue;
-      ++idb_iopin_count;
-      if (!rawdb.getIOPin(validate_token_str(pin->get_pin_name()))) return false;
-    }
+  if (snapshot.io_pins.size() != rawdb.iopins.size()) return false;
+  for (const auto& pin : snapshot.io_pins) {
+    if (!rawdb.getIOPin(validate_token_str(pin.pin_name))) return false;
   }
-  if (idb_iopin_count != rawdb.iopins.size()) return false;
 
-  // Verify net count and pin-level connectivity match.
   size_t idb_net_count = 0;
-  if (auto* net_list = design->get_net_list()) {
-    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
-      if (!idb_net) continue;
-      const std::string net_name = validate_token_str(idb_net->get_net_name());
-      if (net_name == "VDD" || net_name == "VSS") continue;
-      size_t expected_pins = 0;
-      if (auto* io_pins = idb_net->get_io_pins()) {
-        for (idb::IdbPin* io_pin : io_pins->get_pin_list()) {
-          if (!io_pin) continue;
-          if (db::IOPin* iopin = rawdb.getIOPin(validate_token_str(io_pin->get_pin_name()));
-              iopin && iopin->pin) {
-            ++expected_pins;
-          }
-        }
-      }
-      if (auto* inst_pins = idb_net->get_instance_pin_list()) {
-        for (idb::IdbPin* inst_pin : inst_pins->get_pin_list()) {
-          if (!inst_pin || !inst_pin->get_instance()) continue;
-          if (has_regular_pg_pin_connection(inst_pin)) continue;
-          if (db::Cell* cell = rawdb.getCell(validate_token_str(inst_pin->get_instance()->get_name()))) {
-            if (cell->pin(inst_pin->get_pin_name())) ++expected_pins;
-          }
-        }
-      }
-      if (expected_pins == 0) continue;
-      ++idb_net_count;
-      db::Net* net = rawdb.getNet(net_name);
-      if (!net || net->pins.size() != expected_pins) return false;
-      size_t pin_idx = 0;
-      if (auto* io_pins = idb_net->get_io_pins()) {
-        for (idb::IdbPin* io_pin : io_pins->get_pin_list()) {
-          if (!io_pin) continue;
-          if (db::IOPin* iopin = rawdb.getIOPin(validate_token_str(io_pin->get_pin_name()));
-              iopin && iopin->pin) {
-            if (net->pins[pin_idx++] != iopin->pin) return false;
-          }
-        }
-      }
-      if (auto* inst_pins = idb_net->get_instance_pin_list()) {
-        for (idb::IdbPin* inst_pin : inst_pins->get_pin_list()) {
-          if (!inst_pin || !inst_pin->get_instance()) continue;
-          if (has_regular_pg_pin_connection(inst_pin)) continue;
-          db::Cell* cell = rawdb.getCell(validate_token_str(inst_pin->get_instance()->get_name()));
-          if (!cell) continue;
-          if (db::Pin* pin = cell->pin(inst_pin->get_pin_name())) {
-            if (net->pins[pin_idx++] != pin) return false;
-          }
-        }
-      }
-    }
+  std::vector<db::Pin*> expected_pins;
+  for (const auto& regular : snapshot.regular_nets) {
+    const std::string net_name = validate_token_str(regular.name);
+    if (net_name == "VDD" || net_name == "VSS") continue;
+    collect_net_pins(rawdb, regular, expected_pins, /*mark_connected=*/false);
+    if (expected_pins.empty()) continue;
+    ++idb_net_count;
+    db::Net* net = rawdb.getNet(net_name);
+    if (!net || net->pins != expected_pins) return false;
   }
   return idb_net_count == rawdb.nets.size();
 }
 
-bool sync_xplace_db_from_idb(db::Database& rawdb) {
-  if (!xplace_db_matches_idb(rawdb, /*require_same_masters=*/false)) return false;
-  auto* design = dmInst->get_idb_design();
-  auto* inst_list = design->get_instance_list();
+bool xplace_db_matches_idb(db::Database& rawdb, bool require_same_masters) {
+  return matches_snapshot(rawdb, ecc_placeopt_native::queryRoutingResourceSnapshot(), require_same_masters);
+}
 
-  for (idb::IdbInstance* inst : inst_list->get_instance_list()) {
-    db::Cell* cell = rawdb.getCell(validate_token_str(inst->get_name()));
-    const std::string& master_name = inst->get_cell_master()->get_name();
-    if (!cell->ctype() || cell->ctype()->name != master_name) {
-      cell->updateCellType(rawdb.getCellType(master_name));
+bool sync_xplace_db_from_idb(db::Database& rawdb) {
+  const auto snapshot = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!matches_snapshot(rawdb, snapshot, /*require_same_masters=*/false)) return false;
+
+  for (const auto& inst : snapshot.instances) {
+    db::Cell* cell = rawdb.getCell(validate_token_str(inst.name));
+    if (!cell->ctype() || cell->ctype()->name != inst.master_name) {
+      cell->updateCellType(rawdb.getCellType(inst.master_name));
     }
     sync_cell_placement_from_idb(cell, inst);
   }
-  if (auto* io_pins = design->get_io_pin_list()) {
-    for (idb::IdbPin* pin : io_pins->get_pin_list()) {
-      if (!pin) continue;
-      if (db::IOPin* iopin = rawdb.getIOPin(validate_token_str(pin->get_pin_name()))) {
-        sync_iopin_placement_from_idb(iopin, pin);
-      }
-    }
+  for (const auto& pin : snapshot.io_pins) {
+    sync_iopin_placement_from_idb(rawdb.getIOPin(validate_token_str(pin.pin_name)), pin);
   }
   return true;
 }
@@ -611,24 +323,20 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
                            torch::Tensor& pos, int pass_id,
                            const torch::Tensor& pin_slack) {
   ECC_PLACEOPT_PROFILE_SCOPE("gp.assign_placed_io_pins");
-  if (!dmInst || !dmInst->get_idb_design() || !dmInst->get_idb_layout()) return false;
-  auto* design = dmInst->get_idb_design();
-  auto* layout = dmInst->get_idb_layout();
-  auto* io_pin_list = design->get_io_pin_list();
-  if (!io_pin_list || !layout->get_die()) return false;
-
   const int64_t num_term_ni = placedb.num_terminal_NIs;
   const int64_t num_phys = placedb.num_physical_nodes;
   const int64_t num_mov = placedb.num_movable_nodes();
   const int64_t num_nodes = placedb.num_nodes();
   if (num_term_ni < 4 || num_mov <= 0 || !pos.defined() || pos.numel() < 2 * num_nodes) return false;
 
+  const auto snapshot = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!snapshot.valid || !snapshot.has_die || snapshot.io_pins.empty()) return false;
+
   const auto t0 = std::chrono::steady_clock::now();
-  auto* die = layout->get_die();
-  const double d_xl = static_cast<double>(die->get_llx());
-  const double d_yl = static_cast<double>(die->get_lly());
-  const double d_xh = static_cast<double>(die->get_urx());
-  const double d_yh = static_cast<double>(die->get_ury());
+  const double d_xl = snapshot.die.lx;
+  const double d_yl = snapshot.die.ly;
+  const double d_xh = snapshot.die.hx;
+  const double d_yh = snapshot.die.hy;
   const double die_w = std::max(1.0, d_xh - d_xl);
   const double die_h = std::max(1.0, d_yh - d_yl);
   const double boundary_tol = 0.05 * std::min(die_w, die_h);
@@ -679,28 +387,12 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
     }
   }
 
-  struct ShapeSnap {
-    idb::IdbLayer* layer = nullptr;
-    idb::IdbLayerShapeType type = idb::IdbLayerShapeType::kRect;
-    std::vector<idb::IdbRect> rects;
-  };
   struct IoPinSlot {
     int32_t x = 0, y = 0;
-    idb::IdbOrient orient = idb::IdbOrient::kN_R0;
-    int32_t term_avg_x = 0, term_avg_y = 0;
-    int32_t bbox_llx = 0, bbox_lly = 0, bbox_urx = 0, bbox_ury = 0;
-    bool has_term_bbox = false;
-    int32_t port_avg_x = 0, port_avg_y = 0;
-    bool has_port_avg = false;
-    int32_t pin_avg_x = 0, pin_avg_y = 0;
-    bool has_pin_avg = false;
-    std::vector<ShapeSnap> shapes;
     double perim_t = 0.0;
   };
   struct MovableIoPin {
-    idb::IdbPin* pin = nullptr;
     int64_t nid = -1;
-    bool is_port_exist = false;
     std::string name;
     double target_x = 0.0;
     double target_y = 0.0;
@@ -727,24 +419,18 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
   const int64_t n_flat_n2p = static_cast<int64_t>(placedb.flat_node2pin_start_map.size()) - 1;
   const int64_t n_nets = placedb.num_nets();
 
-  for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-    if (!pin || !pin->get_term()) continue;
-    auto* term = pin->get_term();
-    if (pin->is_special_net_pin() || term->is_special_net() || term->is_power() || term->is_ground() || term->is_pdn()) {
-      continue;
-    }
-    const bool port_exist = term->is_port_exist();
-    const auto& ports = term->get_port_list();
-    if (ports.size() != 1 || !ports[0]) continue;
-    auto* port = ports[0];
+  for (const auto& pin : snapshot.io_pins) {
+    if (pin.is_special_or_pg || pin.ports.size() != 1) continue;
+    const bool port_exist = pin.is_port_exist;
+    const auto& port = pin.ports.front();
     // Strictly require + PLACED (never move FIXED, COVER, or UNPLACED IO pins!)
     if (port_exist) {
-      if (port->get_placement_status() != idb::IdbPlacementStatus::kPlaced || !port->get_coordinate()) continue;
+      if (port.status != PlacementStatus::kPlaced || !port.has_coordinate) continue;
     } else {
-      if (term->get_placement_status() != idb::IdbPlacementStatus::kPlaced || !pin->get_location()) continue;
+      if (pin.term_status != PlacementStatus::kPlaced || !pin.has_location) continue;
     }
 
-    const std::string pname = pin->get_pin_name();
+    const std::string& pname = pin.pin_name;
     auto it_nid = name_to_nid.find(pname);
     if (it_nid == name_to_nid.end()) continue;
     const int64_t nid = it_nid->second;
@@ -784,16 +470,14 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
     }
     if (is_clk || cnt_cells == 0) continue;
 
-    const int32_t sx = port_exist ? port->get_coordinate()->get_x() : pin->get_location()->get_x();
-    const int32_t sy = port_exist ? port->get_coordinate()->get_y() : pin->get_location()->get_y();
+    const int32_t sx = port_exist ? port.x : pin.loc_x;
+    const int32_t sy = port_exist ? port.y : pin.loc_y;
     const double min_edge_dist = std::min({std::abs(sx - d_xl), std::abs(d_xh - sx),
                                            std::abs(sy - d_yl), std::abs(d_yh - sy)});
     if (min_edge_dist > boundary_tol) continue;
 
     MovableIoPin mp;
-    mp.pin = pin;
     mp.nid = nid;
-    mp.is_port_exist = port_exist;
     mp.name = pname;
     mp.target_x = std::clamp(sum_x / static_cast<double>(cnt_cells), d_xl, d_xh);
     mp.target_y = std::clamp(sum_y / static_cast<double>(cnt_cells), d_yl, d_yh);
@@ -806,36 +490,6 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
     auto& sl = mp.orig_slot;
     sl.x = sx;
     sl.y = sy;
-    sl.orient = port_exist ? port->get_orient() : pin->get_orient();
-    sl.term_avg_x = term->get_average_position().get_x();
-    sl.term_avg_y = term->get_average_position().get_y();
-    if (auto* tb = term->get_bounding_box()) {
-      sl.has_term_bbox = true;
-      sl.bbox_llx = tb->get_low_x();
-      sl.bbox_lly = tb->get_low_y();
-      sl.bbox_urx = tb->get_high_x();
-      sl.bbox_ury = tb->get_high_y();
-    }
-    if (auto* pa = port->get_io_average_coordinate()) {
-      sl.has_port_avg = true;
-      sl.port_avg_x = pa->get_x();
-      sl.port_avg_y = pa->get_y();
-    }
-    if (auto* pavg = pin->get_average_coordinate()) {
-      sl.has_pin_avg = true;
-      sl.pin_avg_x = pavg->get_x();
-      sl.pin_avg_y = pavg->get_y();
-    }
-    for (idb::IdbLayerShape* ls : port->get_layer_shape()) {
-      if (!ls) continue;
-      ShapeSnap sh;
-      sh.layer = ls->get_layer();
-      sh.type = ls->get_type();
-      for (idb::IdbRect* r : ls->get_rect_list()) {
-        if (r) sh.rects.emplace_back(r->get_low_x(), r->get_low_y(), r->get_high_x(), r->get_high_y());
-      }
-      sl.shapes.push_back(std::move(sh));
-    }
     sl.perim_t = perim_param(static_cast<double>(sx), static_cast<double>(sy));
     groups[port_exist ? 1 : 0].push_back(std::move(mp));
   }
@@ -960,54 +614,27 @@ bool assign_placed_io_pins(const PlaceOptConfig& cfg, MacroPlaceDB& placedb,
       continue;
     }
 
+    // The SDK copies the original slot geometry for the whole permutation at once.
+    std::vector<std::pair<std::string, std::string>> moves;
+    for (size_t i = 0; i < M; ++i) {
+      const size_t pi = pin_order[i];
+      const size_t si = assign_slot_for_rank[i];
+      if (pi != si) moves.emplace_back(g[pi].name, g[si].name);
+    }
+    if (moves.empty()) continue;
     auto pos_cpu_mut = pos.detach().to(torch::kCPU, pos.scalar_type()).clone().contiguous();
     const bool is_f64 = (pos_cpu_mut.scalar_type() == torch::kFloat64);
     float* p32 = is_f64 ? nullptr : pos_cpu_mut.data_ptr<float>();
     double* p64 = is_f64 ? pos_cpu_mut.data_ptr<double>() : nullptr;
 
+    if (ecc_placeopt_native::permutePlacedIoPinSlots(moves) != moves.size()) {
+      throw std::runtime_error("Could not apply the complete placed IO pin permutation");
+    }
     for (size_t i = 0; i < M; ++i) {
       const size_t pi = pin_order[i];
       const size_t si = assign_slot_for_rank[i];
       if (pi == si) continue;
-      auto* pin = g[pi].pin;
-      auto* term = pin->get_term();
-      auto* port = term->get_port_list()[0];
       const auto& sl = g[si].orig_slot;
-
-      pin->set_location(sl.x, sl.y);
-      pin->set_orient(sl.orient);
-      port->set_coordinate(sl.x, sl.y);
-      port->set_orient(sl.orient);
-      auto& cur_shapes = port->get_layer_shape();
-      if (cur_shapes.size() == sl.shapes.size()) {
-        for (size_t k = 0; k < sl.shapes.size(); ++k) {
-          if (!cur_shapes[k]) continue;
-          cur_shapes[k]->clear();
-          cur_shapes[k]->set_layer(sl.shapes[k].layer);
-          cur_shapes[k]->get_type() = sl.shapes[k].type;
-          for (const auto& r : sl.shapes[k].rects) cur_shapes[k]->add_rect(r);
-        }
-      } else {
-        for (auto* ls : cur_shapes) delete ls;
-        cur_shapes.clear();
-        for (const auto& sh : sl.shapes) {
-          auto* ls = port->add_layer_shape();
-          ls->set_layer(sh.layer);
-          ls->get_type() = sh.type;
-          for (const auto& r : sh.rects) ls->add_rect(r);
-        }
-      }
-      port->set_io_bounding_box();
-      if (sl.has_port_avg) port->set_io_average_coordinate(sl.port_avg_x, sl.port_avg_y);
-      term->set_average_position(sl.term_avg_x, sl.term_avg_y);
-      if (sl.has_term_bbox) term->set_bounding_box(sl.bbox_llx, sl.bbox_lly, sl.bbox_urx, sl.bbox_ury);
-      pin->set_bounding_box();
-      if (sl.has_pin_avg && pin->get_average_coordinate()) {
-        pin->get_average_coordinate()->set_xy(sl.pin_avg_x, sl.pin_avg_y);
-      } else {
-        pin->set_average_coordinate(sl.x + sl.term_avg_x, sl.y + sl.term_avg_y);
-      }
-
       const double gx = (static_cast<double>(sl.x) - shx) * scale;
       const double gy = (static_cast<double>(sl.y) - shy) * scale;
       const int64_t nid = g[pi].nid;

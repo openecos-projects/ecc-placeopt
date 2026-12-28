@@ -252,6 +252,18 @@ struct ParasiticEstimatorOptions {
   // use an O(P) depth-2 bounded star/lumped RC network instead of deep Steiner/GR chains
   // (0 = disabled). Nets at or below the threshold take the untouched original path.
   uint32_t max_detailed_rc_fanout = 4096;
+  bool strict_captbl = false;
+};
+
+struct RcProvenance {
+  std::string late_source = "tech_lef_or_default";
+  std::string early_source = "same_as_late";
+  bool late_captbl_requested = false;
+  bool late_captbl_loaded = false;
+  bool early_captbl_requested = false;
+  bool early_captbl_loaded = false;
+  bool fell_back_to_tech_lef = false;
+  std::string summary() const;
 };
 
 /// Pure geometry/track-occupancy lateral coupling capacitance multiplier for raw Tech LEF 3D GR
@@ -280,7 +292,8 @@ class ParasiticEstimator {
                      ParasiticEstimatorOptions opts = {});
 
   ParasiticsSrc source() const { return src_; }
-  void setSource(ParasiticsSrc src) { src_ = src; }
+  void setSource(ParasiticsSrc src);
+  const RcProvenance& rcProvenance() const { return rc_provenance_; }
   void setRoutingView(ieco::RoutingView* routing) {
     if (routing_ != routing) {
       trial_gr_cache_.clear();
@@ -426,6 +439,7 @@ class ParasiticEstimator {
   ieco::TimingView& timing_;
   ieco::RoutingView* routing_ = nullptr;
   ParasiticEstimatorOptions opts_;
+  RcProvenance rc_provenance_;
   ParasiticsSrc src_ = ParasiticsSrc::kNone;
 
   // Derived LEF + override layer RC table and scalar signal defaults

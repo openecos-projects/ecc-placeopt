@@ -161,6 +161,7 @@ FinalPPA PlacementEngine::run() {
   while (true) {
     try {
       placer = std::make_unique<NonLinearPlace>(cfg, placedb);
+      placer->cancel_requested_fn = cancel_requested_fn;
       placer->iteration_hook = iteration_hook;
       placer->stage_hook = stage_hook;
       placer->midplace_repair = midplace_repair.get();
@@ -172,6 +173,17 @@ FinalPPA PlacementEngine::run() {
       if (midplace_repair) midplace_repair->fail(err.what());
       if (direct_buffer_commit) direct_buffer_commit->fail(err.what());
       throw;
+    }
+    if (placer->gp_cancelled) {
+      result.status = "cancelled";
+      FinalPPA ppa;
+      ppa.status = result.status;
+      ppa.stop_reason = "cancelled_by_signal";
+      ppa.rsmt = result.rsmt_wl;
+      ppa.hpwl = result.hpwl;
+      ppa.congestion = ppa.density = std::numeric_limits<double>::infinity();
+      last_run_result = ppa.to_json();
+      return ppa;
     }
     if (result.outcome == flows::GpRunOutcome::kRestartRequired) {
       placer.reset();

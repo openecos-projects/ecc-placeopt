@@ -1227,7 +1227,7 @@ set_output_delay 0.005 -clock clk [get_ports dout]
     //    (d) Strict weak ordering quantized slack comparator never cycles on {0, 1.5, 3}ps
     {
       // (a) Compound Pin-Swap Atomic Replay & Exhaustive Truth-Table Check
-      {
+      if (ieco::TimingView::isOpenStaAvailable()) {
         const fs::path b01_dir = tmp / "b01_oai22";
         fs::create_directories(b01_dir);
         const fs::path b01_lef = b01_dir / "b01_cells.lef";
@@ -1664,6 +1664,9 @@ set_output_delay 0.010 -clock clk [get_ports out_aoi]
         };
         runNonBonnPinSwapE2e(/*use_polish_path=*/false);
         runNonBonnPinSwapE2e(/*use_polish_path=*/true);
+        std::cout << "[PASS] Compound pin-swap OAI22/AOI22 truth tables\n";
+      } else {
+        std::cout << "[SKIP] Compound pin-swap replay (OpenSTA not built)\n";
       }
 
       // (b) R05: Adaptive bisectTransactionalNetWave covers N=2365 nets within 24 trials
@@ -1726,8 +1729,7 @@ set_output_delay 0.010 -clock clk [get_ports out_aoi]
           }
         }
       }
-      std::cout << "[PASS] Compound pin-swap & ordering suite: OAI22_AOI22_16x_truth_table + "
-                   "R05_adaptive_2365_bisect + B10_B11_invariants\n";
+      std::cout << "[PASS] R05_adaptive_2365_bisect + B10_B11_invariants\n";
     }
 
     // -------------------------------------------------------------------------
@@ -1735,7 +1737,7 @@ set_output_delay 0.010 -clock clk [get_ports out_aoi]
     //          guard invalidation after applyBufferTree in risk-sorted mode) +
     //          Real negative hold tier-retry closure past 4 failing DLY tiers!
     // -------------------------------------------------------------------------
-    {
+    if (ieco::TimingView::isOpenStaAvailable()) {
       // (a) Upstream net `n_up` (strong driver max_cap=0.200pF, long wire) is
       // buffered FIRST in risk-sorted mode by weak buffer `BUF_WEAK` (max_cap=0.030pF),
       // moving `u_down/A` onto new buffer net `N1`. Downstream `u_down` (`INV_X1` ->
@@ -2457,6 +2459,8 @@ set_output_delay 0.010 [get_ports out0]
       }
       std::cout << "[PASS] RepairDesign live parent-guard suite: live_parent_guard + "
                    "neg_hold_tier_retry_closure + macro_obstructed_wire_progress_guard\n";
+    } else {
+      std::cout << "[SKIP] RepairDesign parent guard and hold tier retry (OpenSTA not built)\n";
     }
     ecc_placeopt_native::resetData();
     fs::remove_all(tmp);

@@ -42,6 +42,14 @@ target_link_libraries(test_cli_and_config_parity PRIVATE ecc_placeopt_core)
 set_target_properties(test_cli_and_config_parity PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME cli_and_config_parity COMMAND test_cli_and_config_parity $<TARGET_FILE:ecc-placeopt>)
 
+add_executable(test_placeopt_v2_contracts test_placeopt_v2_contracts.cpp)
+target_link_libraries(test_placeopt_v2_contracts PRIVATE ecc_placeopt_core)
+set_target_properties(test_placeopt_v2_contracts PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME placeopt_v2_contracts COMMAND test_placeopt_v2_contracts $<TARGET_FILE:ecc-placeopt>)
+add_test(NAME no_python_runtime_placeopt_v2_contracts
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_placeopt_v2_contracts>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 add_executable(test_resource_paths test_resource_paths.cpp)
 target_link_libraries(test_resource_paths PRIVATE ecc_placeopt_core)
 set_target_properties(test_resource_paths PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
@@ -83,6 +91,7 @@ add_executable(test_resyn_p0_contracts test_resyn_p0_contracts.cpp)
 target_link_libraries(test_resyn_p0_contracts PRIVATE ecc_opt EccTools::placeopt_native)
 set_target_properties(test_resyn_p0_contracts PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME resyn_p0_contracts COMMAND test_resyn_p0_contracts)
+set_tests_properties(resyn_p0_contracts PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME no_python_runtime_resyn_p0_contracts
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_resyn_p0_contracts>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
@@ -99,8 +108,10 @@ add_executable(test_module_a_bonnlogic test_module_a_bonnlogic.cpp)
 target_link_libraries(test_module_a_bonnlogic PRIVATE ecc_opt EccTools::placeopt_native)
 set_target_properties(test_module_a_bonnlogic PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME module_a_bonnlogic COMMAND test_module_a_bonnlogic)
+set_tests_properties(module_a_bonnlogic PROPERTIES SKIP_RETURN_CODE 77)
 foreach(fixture IN ITEMS aoi222 aoi221 pair rollback nor4bb nor4bb_decomp xnor20 xor3 receiver)
   add_test(NAME module_a_electrical_${fixture} COMMAND test_module_a_bonnlogic ${fixture})
+  set_tests_properties(module_a_electrical_${fixture} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 add_test(NAME no_python_runtime_module_a_bonnlogic
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_module_a_bonnlogic>
@@ -110,6 +121,7 @@ add_executable(test_module_a_windows test_module_a_windows.cpp)
 target_link_libraries(test_module_a_windows PRIVATE ecc_opt EccTools::placeopt_native)
 set_target_properties(test_module_a_windows PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME module_a_windows COMMAND test_module_a_windows)
+set_tests_properties(module_a_windows PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME no_python_runtime_module_a_windows
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_module_a_windows>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
@@ -118,6 +130,7 @@ add_executable(test_module_b_mincut_verifier test_module_b_mincut_verifier.cpp)
 target_link_libraries(test_module_b_mincut_verifier PRIVATE ecc_opt EccTools::placeopt_native)
 set_target_properties(test_module_b_mincut_verifier PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME module_b_mincut_verifier COMMAND test_module_b_mincut_verifier)
+set_tests_properties(module_b_mincut_verifier PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME no_python_runtime_module_b_mincut_verifier
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_module_b_mincut_verifier>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

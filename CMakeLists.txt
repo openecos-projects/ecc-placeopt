@@ -23,18 +23,22 @@ set(ECC_TOOLS_SOURCE_DIR "" CACHE PATH "Optional path to ecc-tools source tree f
 include(GNUInstallDirs)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-if(NOT ECC_PLACEOPT_GIT_COMMIT)
+function(_ecc_placeopt_git_commit source_dir output)
   execute_process(
-    COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+    COMMAND git -C "${source_dir}" rev-parse HEAD
     OUTPUT_VARIABLE _git_rev
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET
     RESULT_VARIABLE _git_rc)
   if(_git_rc EQUAL 0 AND _git_rev)
-    set(ECC_PLACEOPT_GIT_COMMIT "${_git_rev}")
+    set(${output} "${_git_rev}" PARENT_SCOPE)
   else()
-    set(ECC_PLACEOPT_GIT_COMMIT "unknown")
+    set(${output} "unknown" PARENT_SCOPE)
   endif()
+endfunction()
+
+if(NOT ECC_PLACEOPT_GIT_COMMIT)
+  _ecc_placeopt_git_commit("${CMAKE_CURRENT_SOURCE_DIR}" ECC_PLACEOPT_GIT_COMMIT)
 endif()
 find_program(PATCHELF_EXECUTABLE patchelf
   HINTS
@@ -82,6 +86,8 @@ pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
 # ECC-Tools native design I/O + iECO:
 #   Dev mode:     -DECC_TOOLS_SOURCE_DIR=/path/to/ecc-tools (joint add_subdirectory build, BUILD_PYTHON=OFF)
 #   Release mode: -DEccToolsPlaceopt_DIR=/path/to/ecc-tools/build-native/EccToolsPlaceopt
+set(ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT "unknown")
+set(ECC_PLACEOPT_OPENSTA_LINKED OFF)
 if(ECC_TOOLS_SOURCE_DIR AND EXISTS "${ECC_TOOLS_SOURCE_DIR}/CMakeLists.txt")
   set(BUILD_PYTHON OFF CACHE BOOL "Disable Python bindings in ecc-tools joint build" FORCE)
   add_subdirectory("${ECC_TOOLS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/ecc-tools" EXCLUDE_FROM_ALL)
@@ -91,9 +97,25 @@ if(ECC_TOOLS_SOURCE_DIR AND EXISTS "${ECC_TOOLS_SOURCE_DIR}/CMakeLists.txt")
   if(NOT TARGET EccTools::ieco AND TARGET ieco)
     add_library(EccTools::ieco ALIAS ieco)
   endif()
+  _ecc_placeopt_git_commit("${ECC_TOOLS_SOURCE_DIR}" ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT)
+  get_directory_property(_tools_opensta DIRECTORY "${ECC_TOOLS_SOURCE_DIR}" DEFINITION IECO_HAS_OPENSTA)
+  if(IECO_HAS_OPENSTA OR _tools_opensta)
+    set(ECC_PLACEOPT_OPENSTA_LINKED ON)
+  endif()
   message(STATUS "ECC-Tools joint source build enabled from ${ECC_TOOLS_SOURCE_DIR}")
 else()
   find_package(EccToolsPlaceopt REQUIRED)
+  if(DEFINED EccToolsPlaceopt_GIT_COMMIT AND NOT "${EccToolsPlaceopt_GIT_COMMIT}" STREQUAL "")
+    set(ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT "${EccToolsPlaceopt_GIT_COMMIT}")
+  endif()
+  if(EccToolsPlaceopt_OPENSTA_ENABLED)
+    set(ECC_PLACEOPT_OPENSTA_LINKED ON)
+  endif()
+endif()
+if(DEFINED EccToolsPlaceopt_API_VERSION)
+  set(ECC_PLACEOPT_ECCTOOLS_API_VERSION "${EccToolsPlaceopt_API_VERSION}")
+else()
+  set(ECC_PLACEOPT_ECCTOOLS_API_VERSION 2)
 endif()
 
 if(ECC_PLACEOPT_ENABLE_CUDA)
@@ -124,6 +146,9 @@ add_subdirectory(app)
 
 if(ECC_PLACEOPT_BUILD_TESTS)
   enable_testing()
+  add_test(NAME no_private_idb_includes
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/CheckNoPrivateIdbIncludes.cmake")
   add_subdirectory(tests)
 endif()
 
@@ -154,7 +179,28 @@ install(
 get_target_property(ECC_PLACEOPT_ECCTOOLS_LINK_LIBS EccTools::placeopt_native INTERFACE_LINK_LIBRARIES)
 if(NOT ECC_PLACEOPT_ECCTOOLS_LINK_LIBS)
   set(ECC_PLACEOPT_ECCTOOLS_LINK_LIBS "")
+elseif(ECC_PLACEOPT_ECCTOOLS_LINK_LIBS MATCHES "OpenSTA")
+  set(ECC_PLACEOPT_OPENSTA_LINKED ON)
 endif()
+
+# Use the same source selection as thirdparty, including the vendored fallback.
+get_directory_property(_abc_src_dir DIRECTORY thirdparty DEFINITION _abc_src_dir)
+set(ECC_PLACEOPT_ABC_COMMIT "none")
+if(_abc_src_dir AND EXISTS "${_abc_src_dir}/CMakeLists.txt")
+  set(ECC_PLACEOPT_ABC_COMMIT "unknown")
+  # Git would otherwise report the parent placeopt revision for a vendored copy.
+  if(EXISTS "${_abc_src_dir}/.git")
+    _ecc_placeopt_git_commit("${_abc_src_dir}" ECC_PLACEOPT_ABC_COMMIT)
+  endif()
+  if(ECC_PLACEOPT_ABC_COMMIT STREQUAL "unknown" AND EXISTS "${_abc_src_dir}/.gitcommit")
+    file(STRINGS "${_abc_src_dir}/.gitcommit" _abc_rev LIMIT_COUNT 1)
+    string(STRIP "${_abc_rev}" _abc_rev)
+    if(_abc_rev)
+      set(ECC_PLACEOPT_ABC_COMMIT "${_abc_rev}")
+    endif()
+  endif()
+endif()
+
 set(_install_pkg_cfg "${CMAKE_BINARY_DIR}/InstallPackageConfig.cmake")
 configure_file(
   "${PROJECT_SOURCE_DIR}/cmake/InstallPackageConfig.cmake.in"

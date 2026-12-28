@@ -50,9 +50,12 @@
           pkg-config
         ];
 
-        mkEccPlaceopt = {
+        mkEccPlaceopt = pkgs.lib.makeOverridable ({
           eccToolsPlaceoptDir ? null,
           eccToolsSourceDir ? null,
+          enableOpenSta ? false,
+          abcSource ? null,
+          cuddPkg ? null,
           torchPkg ? pkgs.python3Packages.torch,
           enableCuda ? false,
           cudaArchitectures ? "89",
@@ -89,6 +92,12 @@
             "-DEccToolsPlaceopt_DIR=${eccToolsPlaceoptDir}"
           ] ++ pkgs.lib.optionals (eccToolsSourceDir != null) [
             "-DECC_TOOLS_SOURCE_DIR=${eccToolsSourceDir}"
+          ] ++ pkgs.lib.optionals (abcSource != null) [
+            "-DECC_PLACEOPT_ABC_SOURCE_DIR=${abcSource}"
+          ] ++ pkgs.lib.optionals (enableOpenSta && eccToolsSourceDir != null) [
+            "-DIECO_ENABLE_OPENSTA=ON"
+          ] ++ pkgs.lib.optionals (enableOpenSta && eccToolsSourceDir != null && cuddPkg != null) [
+            "-DCUDD_DIR=${cuddPkg}"
           ];
 
           preConfigure = pkgs.lib.optionalString (eccToolsPlaceoptDir == null && eccToolsSourceDir == null) ''
@@ -109,7 +118,7 @@
             mainProgram = "ecc-placeopt";
             platforms = pkgs.lib.platforms.linux;
           };
-        };
+        });
       in {
         packages.default = mkEccPlaceopt {};
 

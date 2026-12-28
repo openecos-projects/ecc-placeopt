@@ -1814,7 +1814,7 @@ set_max_transition 0.100 [current_design]
   }
 }
 
-void testMacroHoldEndpointAndWideHaloDisp() {
+void testHoldDisplacementBudget() {
   using ecc_placeopt::opt::detail::computeEffectiveHoldBufDispDbu;
 
   // 1. Pure displacement budget policy (PO-T01): fixed-macro loads expand past wide halos in
@@ -1841,7 +1841,9 @@ void testMacroHoldEndpointAndWideHaloDisp() {
                                        /*cur_util=*/0.052, kBaseMaxDisp, kRowH,
                                        /*halo_anchor_dist_dbu=*/20 * kRowH) == 24 * kRowH,
         "PO-T01: halo-anchored fixed-macro cushion must allow halo_dist + 4 rows");
+}
 
+void testMacroHoldEndpointAndWideHaloDisp() {
   // 2. Full OpenSTA + IncrementalAbacus integration: CLASS BLOCK fixed macro with a 20-row
   //    (36 um > 16-row) halo gap to the nearest legal stdcell row at low utilization (~5%).
   namespace fs = std::filesystem;
@@ -2183,7 +2185,7 @@ set_input_delay 0.500 -clock clk [get_ports d_in]
   }
 }
 
-void testHighFanoutSiblingHoldAndPassR2rTol() {
+void testPostGrPassTolerance() {
   // (a) Pure helper check for post-GR refresh reg2reg setup jitter tolerance.
   using ecc_placeopt::opt::detail::computePostGrPassR2rTol;
   using ecc_placeopt::opt::detail::physHoldReg2RegViolated;
@@ -2217,7 +2219,9 @@ void testHighFanoutSiblingHoldAndPassR2rTol() {
             /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
             computePostGrPassR2rTol(12e-12f, 1.5e-12f)),
         "PO-T05: erosion on tight +12ps chip must still be rejected");
+}
 
+void testHighFanoutSiblingHoldAndPassR2rTol() {
   // (b) Live netlist regression: 1 launch FF driving 12 widely-spaced capture FFs (spanning >120um,
   //     so spatial clustering splits the net into multiple sibling HoldPlans) with ample setup
   //     headroom (+15ns) and strong hold violations on all 12 capture FFs. Partial buffering
@@ -2548,7 +2552,7 @@ END LIBRARY
   }
 }
 
-void testSharedUpstreamHoldMetEdgeNoDeadlock() {
+void testHoldUpstreamEdgeAndCushion() {
   using ecc_placeopt::opt::detail::holdCushionPinSetupFloor;
   using ecc_placeopt::opt::detail::isHoldUpstreamEdgeViolating;
 
@@ -2581,7 +2585,9 @@ void testSharedUpstreamHoldMetEdgeNoDeadlock() {
   check(std::abs(holdCushionPinSetupFloor(base_fl, 1980.0e-12f, g_wns, r2r_wns, false, extra) -
                  base_fl) < 1e-15f,
         "non-cushion (negative hold) mode must always return base floor");
+}
 
+void testSharedUpstreamHoldMetEdgeNoDeadlock() {
   // 2. End-to-end topology test: two combinational merge gates drive two separate Zone-1
   //    violating endpoints (`hold ~= -100ps`, ample setup headroom), while both merge gates
   //    share an upstream control net whose early hold slack is ALREADY MET in `[0, +2ps)`.
@@ -5294,16 +5300,23 @@ int main() {
     testC3GrWaveGuard();
     testC5UsefulSkew();
     testDaboulHeldEdgeWeightsAndRound2Options();
-    testV13Track4HfnClockAndAreaReserve();
-    testMacroHoldEndpointAndWideHaloDisp();
-    testHighFanoutSiblingHoldAndPassR2rTol();
-    testSharedUpstreamHoldMetEdgeNoDeadlock();
-    testPerTreeGrRtoIncrementalRcAndRollbackParity();
-    testPhase2EmptyCombinationalSelectionNoOp();
-    testHoldClosureFiveBugBundle();
-    testAnalyticalPreProbePinCapCacheReuse();
-    testCapTable3dRcIntegrityOnRoutingUpdatesAndRollbacks();
-    testPreCtsClockCombAndBufferRemovalProtection();
+    testHoldDisplacementBudget();
+    testPostGrPassTolerance();
+    testHoldUpstreamEdgeAndCushion();
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      testV13Track4HfnClockAndAreaReserve();
+      testMacroHoldEndpointAndWideHaloDisp();
+      testHighFanoutSiblingHoldAndPassR2rTol();
+      testSharedUpstreamHoldMetEdgeNoDeadlock();
+      testPerTreeGrRtoIncrementalRcAndRollbackParity();
+      testPhase2EmptyCombinationalSelectionNoOp();
+      testHoldClosureFiveBugBundle();
+      testAnalyticalPreProbePinCapCacheReuse();
+      testCapTable3dRcIntegrityOnRoutingUpdatesAndRollbacks();
+      testPreCtsClockCombAndBufferRemovalProtection();
+    } else {
+      std::cout << "[SKIP] Clock sync, live hold, GR rollback and Phase 2 fixtures (OpenSTA not built)\n";
+    }
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

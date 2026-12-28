@@ -37,6 +37,16 @@ enum class UnifiedStage : uint8_t {
 std::string unifiedStageName(UnifiedStage stage);
 UnifiedStage parseUnifiedStage(const std::string& name);
 
+enum class ClockPolicy : uint8_t {
+  kAuto = 0,
+  kIdeal,
+  kPropagated,
+  kNone,
+};
+
+std::string clockPolicyName(ClockPolicy policy);
+ClockPolicy parseClockPolicy(const std::string& raw);
+
 enum class DetailedRouteMode { kFresh, kResident, kVerifiedNativeGr };
 
 struct UnifiedFlowConfig {
@@ -172,6 +182,15 @@ struct UnifiedFlowConfig {
   /// Optional external GPU cache flush callback (bound by ecc_placeopt_core to
   /// c10::cuda::CUDACachingAllocator::emptyCache() after DP before VG/GOBI).
   std::function<void()> release_gpu_cache_fn;
+
+  ClockPolicy clock_policy = ClockPolicy::kAuto;
+  bool strict_captbl = false;
+  bool explicit_post_cts_opt = false;
+  std::filesystem::path clock_tree_out_dir;
+  std::filesystem::path geometry_snapshot_dir;
+  std::function<void(const std::string& stage, const std::string& event_kind,
+                     const std::string& detail)> progress_fn;
+  std::function<bool()> cancel_requested_fn;
 };
 
 struct StageTelemetry {
@@ -213,6 +232,18 @@ struct UnifiedFlowTelemetry {
   bool dr_drc_clean = false;
   uint64_t dr_total_violations = 0;
   std::vector<StageTelemetry> stages;
+  std::string terminal_stage;
+  bool executed_gp = false;
+  bool invoked_icts = false;
+  bool legal = true;
+  uint32_t legal_violations = 0;
+  std::string sta_backend;
+  std::string rc_provenance;
+  std::string metrics_stage;
+  bool min_corner_active = false;
+  bool cancelled = false;
+  bool clock_tree_exported = false;
+  std::string clock_tree_out_dir;
 
   std::string toJsonString(int indent = 2) const;
   bool writeJsonFile(const std::filesystem::path& path) const;
@@ -220,6 +251,17 @@ struct UnifiedFlowTelemetry {
 
 /// Emit the optional OpenSTA (GPLv3) runtime notice at most once per process.
 void emitOpenStaNoticeOnce();
+
+/// Poll only between operations, so cancellation cannot interrupt an ECO transaction.
+struct FlowStageProgress {
+  const UnifiedFlowConfig& cfg;
+  UnifiedFlowTelemetry& telemetry;
+  std::string stage;
+
+  bool start() const;
+  bool cancelled() const;
+  bool finish(const std::string& failure = {}) const;
+};
 
 /// Collect current design + timing + placement legality + routing metrics into
 /// a StageTelemetry record.

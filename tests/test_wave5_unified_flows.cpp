@@ -1135,7 +1135,6 @@ END DESIGN
 }
 
 void testJointVgReplay(bool use_backup) {
-  if (!ieco::TimingView::isOpenStaAvailable()) return;
   using namespace ecc_placeopt;
   const auto f = setupFixtures("vg_joint");
   std::string def = kUnifiedDef;
@@ -1229,7 +1228,6 @@ void testJointVgReplay(bool use_backup) {
 }
 
 void testCoupledVgOpenSta(bool split_edges) {
-  if (!ieco::TimingView::isOpenStaAvailable()) return;
   using namespace ecc_placeopt;
   const auto f = setupFixtures("vg_internal");
   std::string lef = kCellLef;
@@ -1329,7 +1327,6 @@ END DUALOUT
 }
 
 void testAdditionalSetupCorner(const TestFixtures& f) {
-  if (!ieco::TimingView::isOpenStaAvailable()) return;
   using ecc_placeopt::analysis::LocalConeEvaluator;
   using ecc_placeopt::analysis::ParasiticEstimator;
 
@@ -1572,10 +1569,6 @@ void testAdditionalSetupCorner(const TestFixtures& f) {
 }
 
 void testFullSingleProcessUnifiedFlowOpenSta(const TestFixtures& f) {
-  if (!ieco::TimingView::isOpenStaAvailable()) {
-    std::cout << "[SKIP] OpenSTA backend not compiled in (IECO_ENABLE_OPENSTA=OFF)\n";
-    return;
-  }
   // Load LEF/DEF ONLY (no iSTA preparePlaceTiming needed!) and drive the entire
   // unified flow on standalone OpenSTA!
   ecc_placeopt_native::resetData();
@@ -1829,7 +1822,7 @@ void testFullSingleProcessUnifiedFlowOpenSta(const TestFixtures& f) {
   ecc_placeopt_native::resetData();
 }
 
-void testRound2UsefulSkewUpgrades(const TestFixtures& f) {
+void testUsefulSkewPolicies() {
   // 1. Verify exact zero-centered convex blend (forward + reversed Bellman-Ford):
   //    Variables 1->2 require x2 - x1 >= 80ps (setup edge 2->1 weight -80ps),
   //    while variables 3..5 are unconstrained. The convex blend must place 3..5 at EXACT 0.0!
@@ -1871,6 +1864,33 @@ void testRound2UsefulSkewUpgrades(const TestFixtures& f) {
     }
   }
 
+  // Verify outgoing/launch-slack-aware repairable hold-debt borrowing contracts.
+  {
+    using ecc_placeopt::clock::detail::skewHoldLaunchRepairable;
+    // Fast launch with ample positive setup slack (> 2*deficit + 80ps) is repairable even when
+    // the capture endpoint itself is setup-critical.
+    check(skewHoldLaunchRepairable(40e-12f, -60e-12f, 300e-12f, 0.0f, 100e-12f),
+          "launch with >2*deficit+80ps late slack must allow repairable hold borrowing");
+    // Launch with insufficient setup slack (< 2*deficit + 80ps) must be rejected.
+    check(!skewHoldLaunchRepairable(40e-12f, -60e-12f, 180e-12f, 0.0f, 100e-12f),
+          "launch with <2*deficit+80ps late slack must reject hold borrowing");
+    // Exceeding max_deficit must always be rejected regardless of launch setup slack.
+    check(!skewHoldLaunchRepairable(40e-12f, -120e-12f, 900e-12f, 0.0f, 100e-12f),
+          "hold deficit exceeding max_deficit must be rejected");
+    // Non-regressing pre-existing hold violation must remain accepted.
+    check(skewHoldLaunchRepairable(-30e-12f, -30e-12f, -500e-12f, 0.0f, 0.0f),
+          "non-regressing pre-existing hold must be accepted");
+    // Non-finite inputs must be rejected.
+    check(!skewHoldLaunchRepairable(30e-12f, std::numeric_limits<float>::infinity(),
+                                    500e-12f, 0.0f, 100e-12f),
+          "non-finite post-push hold must be rejected");
+    ecc_placeopt::clock::PreCtsUsefulSkewOptions pre_defaults;
+    check(pre_defaults.max_repairable_hold_deficit_s == 0.0,
+          "PreCtsUsefulSkewOptions default max_repairable_hold_deficit_s must be 0.0");
+  }
+}
+
+void testRound2UsefulSkewOpenSta(const TestFixtures& f) {
   // 2. Verify Pre-CTS bidirectional planner + Post-GR physical multi-stage UsefulSkew on OpenSTA.
   ecc_placeopt_native::resetData();
   check(ecc_placeopt_native::initTechLef(f.tech_lef), "r2 uskew initTechLef");
@@ -1963,30 +1983,6 @@ void testRound2UsefulSkewUpgrades(const TestFixtures& f) {
     session.flushAllAndDetach();
   }
   ecc_placeopt_native::resetData();
-  // Verify outgoing/launch-slack-aware repairable hold-debt borrowing contracts.
-  {
-    using ecc_placeopt::clock::detail::skewHoldLaunchRepairable;
-    // Fast launch with ample positive setup slack (> 2*deficit + 80ps) is repairable even when
-    // the capture endpoint itself is setup-critical.
-    check(skewHoldLaunchRepairable(40e-12f, -60e-12f, 300e-12f, 0.0f, 100e-12f),
-          "launch with >2*deficit+80ps late slack must allow repairable hold borrowing");
-    // Launch with insufficient setup slack (< 2*deficit + 80ps) must be rejected.
-    check(!skewHoldLaunchRepairable(40e-12f, -60e-12f, 180e-12f, 0.0f, 100e-12f),
-          "launch with <2*deficit+80ps late slack must reject hold borrowing");
-    // Exceeding max_deficit must always be rejected regardless of launch setup slack.
-    check(!skewHoldLaunchRepairable(40e-12f, -120e-12f, 900e-12f, 0.0f, 100e-12f),
-          "hold deficit exceeding max_deficit must be rejected");
-    // Non-regressing pre-existing hold violation must remain accepted.
-    check(skewHoldLaunchRepairable(-30e-12f, -30e-12f, -500e-12f, 0.0f, 0.0f),
-          "non-regressing pre-existing hold must be accepted");
-    // Non-finite inputs must be rejected.
-    check(!skewHoldLaunchRepairable(30e-12f, std::numeric_limits<float>::infinity(),
-                                    500e-12f, 0.0f, 100e-12f),
-          "non-finite post-push hold must be rejected");
-    ecc_placeopt::clock::PreCtsUsefulSkewOptions pre_defaults;
-    check(pre_defaults.max_repairable_hold_deficit_s == 0.0,
-          "PreCtsUsefulSkewOptions default max_repairable_hold_deficit_s must be 0.0");
-  }
   // Verify auto-discovery of drive-matched CTS inverters & Phase-2 TNS fallback.
   {
     const fs::path r8_dir = f.tmp_dir / "r8_uskew_phase2";
@@ -2883,14 +2879,23 @@ int main() {
     testVgCudaBitExactParity();
     const auto f = setupFixtures("full");
     testUnitComponents(f);
-    testRound2UsefulSkewUpgrades(f);
+    testUsefulSkewPolicies();
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      testRound2UsefulSkewOpenSta(f);
+    } else {
+      std::cout << "[SKIP] Live useful skew and CTS (OpenSTA not built)\n";
+    }
     testFullSingleProcessUnifiedFlow(f);
-    testFullSingleProcessUnifiedFlowOpenSta(f);
-    testAdditionalSetupCorner(f);
-    testCoupledVgOpenSta(false);
-    testCoupledVgOpenSta(true);
-    testJointVgReplay(false);
-    testJointVgReplay(true);
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      testFullSingleProcessUnifiedFlowOpenSta(f);
+      testAdditionalSetupCorner(f);
+      testCoupledVgOpenSta(false);
+      testCoupledVgOpenSta(true);
+      testJointVgReplay(false);
+      testJointVgReplay(true);
+    } else {
+      std::cout << "[SKIP] OpenSTA flow, setup corner and VG replay (OpenSTA not built)\n";
+    }
     testDetailedRouteModes();
     fs::remove_all(f.tmp_dir);
     std::cout << "ALL WAVE 5 UNIFIED FLOW TESTS PASSED!\n";

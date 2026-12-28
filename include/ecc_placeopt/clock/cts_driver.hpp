@@ -3,7 +3,7 @@
 //   1. EcoSession::flushAllAndDetach() (compacts Tombstones, reconnects VDD/VSS)
 //   2. ecc_placeopt_native::runNativeCts(config_file, work_dir) (zero iCTS internal changes!)
 //   3. Re-attach DesignView + TimingView (+ optional min-corner Liberty)
-//   4. setPropagatedClock(true) + ParasiticEstimator::clearParasitics()
+//   4. Apply clock policy + ParasiticEstimator::clearParasitics()
 #pragma once
 
 #include <filesystem>
@@ -34,6 +34,7 @@ struct CtsDriverOptions {
   bool respect_dont_use = true;
   /// Auto-discover drive-matched core Liberty inverters when cts_config buffer_type has only BUFs.
   bool auto_discover_inverters = true;
+  bool propagate_clocks = true;
 };
 
 struct CtsDriverResult {
@@ -43,6 +44,7 @@ struct CtsDriverResult {
   uint32_t insts_after = 0;
   double elapsed_ms = 0.0;
   std::string message;
+  bool has_clock_tree = false;
 };
 
 /// Auto-discover drive-matched usable Liberty core inverters to pair with configured CTS buffers.

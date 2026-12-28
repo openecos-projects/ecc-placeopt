@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/local_cone_evaluator.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/clock/cts_driver.hpp"
@@ -56,6 +57,8 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
 
   // Stage 4: Thin iCTS invocation (Exclusive Writer Lifecycle Protocol)
   if (cfg.enable_cts && shouldRunStage(UnifiedStage::kCts, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "cts"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     std::filesystem::path pre_cts_latency_file;
     clock::PreCtsUsefulSkewResult pre_cts_plan;
@@ -125,9 +128,15 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
     cts_opts.opensta_config = cfg.opensta_config;
     cts_opts.allow_skip_when_no_config = !cfg.require_cts_config;
     cts_opts.respect_dont_use = cfg.respect_dont_use;
+    cts_opts.propagate_clocks = cfg.clock_policy != ClockPolicy::kIdeal &&
+                                cfg.clock_policy != ClockPolicy::kNone;
+    if (stage_progress.cancelled()) return res;
     const auto cts_res = clock::runCtsWithLifecycle(session, parasitics, cts_opts);
     res.invoked_icts = cts_res.invoked_icts;
+    telemetry.invoked_icts = telemetry.invoked_icts || cts_res.invoked_icts;
+    if (stage_progress.cancelled()) return res;
     if (!cts_res.ok) {
+      stage_progress.finish(cts_res.message.empty() ? "ccopt_unified_failed" : cts_res.message);
       return res;
     }
     if (!cfg.dont_use_patterns.empty()) {
@@ -159,6 +168,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       }
     }
 
+    if (stage_progress.cancelled()) return res;
     // Record post-CTS target-vs-realized arrival telemetry and total clock-tree capacitance
     // on propagated clocks.
     {
@@ -167,6 +177,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       double total_clk_cap_f = 0.0;
       uint32_t clk_nets = 0;
       for (uint32_t nid = 0; nid < dview.numNetSlots(); ++nid) {
+        if ((nid % 4096 == 0) && stage_progress.cancelled()) return res;
         if (!dview.isNetAlive(nid)) continue;
         if (!dview.isClockNet(nid) && !tview.isClockNet(nid)) continue;
         ++clk_nets;
@@ -179,6 +190,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
         std::vector<std::pair<double, double>> target_real_pairs;
         target_real_pairs.reserve(pre_cts_plan.pin_offsets_ns.size());
         for (uint32_t iid = 0; iid < dview.numInstSlots(); ++iid) {
+          if ((iid % 4096 == 0) && stage_progress.cancelled()) return res;
           if (!dview.isInstAlive(iid)) continue;
           const ieco::MasterId mid = dview.instMaster(iid);
           const bool is_icg = (mid != ieco::kInvalidId && tview.isMasterClockGating(mid));
@@ -278,25 +290,27 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
     auto st = captureStageTelemetry(session, "cts", ms);
     if (!cfg.checkpoint_dir.empty()) {
       if (!saveStageCheckpoint(session, cfg.checkpoint_dir, "cts", cfg.min_corner_lib_paths, &st)) {
+        stage_progress.finish("failed to write cts checkpoint");
         return res;
       }
     }
     telemetry.stages.push_back(std::move(st));
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kCts, cfg)) {
-      res.ok = true;
       res.stopped_early = true;
       telemetry.stopped_after = "cts";
-      return res;
     }
   }
 
-  // Stage 5: Optional standalone 2D-Steiner Post-CTS optimization (disabled by default when
-  // merged into Stage 6+7 3D-GR-RC unified closure; still runs for --mode ccopt_unified,
-  // --stop-after post_cts, or explicit --enable-post-cts-opt 1).
-  if ((cfg.enable_post_cts_opt || shouldStopAfter(UnifiedStage::kPostCts, cfg)) &&
-      shouldRunStage(UnifiedStage::kPostCts, cfg)) {
+  // A Post-CTS stop implies optimization only when the caller did not disable it.
+  const bool run_post_cts = cfg.enable_post_cts_opt ||
+                            (!cfg.explicit_post_cts_opt && shouldStopAfter(UnifiedStage::kPostCts, cfg));
+  if (!res.stopped_early && run_post_cts && shouldRunStage(UnifiedStage::kPostCts, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "post_cts"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     if (cfg.post_cts_coneopt_only && !legalizer::checkPlacement(session.design()).legal()) {
+      stage_progress.finish("post_cts requires legal input placement");
       std::cerr << "[iECO-POSTCTS-CONEOPT] Input placement must be legal\n";
       return res;
     }
@@ -353,6 +367,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       if (gr_active) early_gr->sync(/*max_ovf_iters=*/2);
     }
     const double wns_rd_ps = curWnsPs();
+    if (stage_progress.cancelled()) return res;
 
     // 5.1b Pre-ConeOpt redundant buffer-chain dissolve (remove stacked midplace/RD buffers
     //      BEFORE ConeOpt upsizes them!)
@@ -448,6 +463,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       if (gr_active) early_gr->sync(/*max_ovf_iters=*/2);
     }
     const double wns_co_ps = curWnsPs();
+    if (stage_progress.cancelled()) return res;
 
     // 5.2b Post-CTS RepeaterTreeOpt (dissolve redundant chains + optimize HFN trees;
     //      tier density guards smoothly at 84% and 88% so moderately dense dies keep
@@ -515,6 +531,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       }
     }
     const double wns_rto2_ps = curWnsPs();
+    if (stage_progress.cancelled()) return res;
 
     // 5.3b Post-CTS Area Recovery BEFORE Useful-Skew & RepairHold (reclaims off-critical cell
     //      area to free whitespace for Useful-Skew, Hold buffers, and GR without cannibalizing
@@ -538,6 +555,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       if (gr_active && res.area_recovery_edits > 0) early_gr->sync(/*max_ovf_iters=*/2);
     }
     const double wns_ar_ps = curWnsPs();
+    if (stage_progress.cancelled()) return res;
 
     // 5.3 Defer physical UsefulSkew to Post-GR Stage 7.4 (after 3D GR wire delays are known):
     //     inserting physical uskew_buf cells before final 3D global routing causes premature skew
@@ -578,6 +596,7 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
       }
     }
     const double wns_hold_ps = curWnsPs();
+    if (stage_progress.cancelled()) return res;
 
     std::clog << "[iECO-POSTCTS] rd_bufs=" << res.post_cts_drv_buffers
               << " cone[up=" << co_res.upsized_cells << " ff=" << co_res.endpoint_ff_swaps
@@ -652,15 +671,35 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
     auto st = captureStageTelemetry(session, "post_cts", ms);
     if (!cfg.checkpoint_dir.empty()) {
       if (!saveStageCheckpoint(session, cfg.checkpoint_dir, "post_cts", cfg.min_corner_lib_paths, &st)) {
+        stage_progress.finish("failed to write post_cts checkpoint");
         return res;
       }
     }
     telemetry.stages.push_back(std::move(st));
-    if (shouldStopAfter(UnifiedStage::kPostCts, cfg)) {
-      res.ok = true;
-      res.stopped_early = true;
-      telemetry.stopped_after = "post_cts";
-      return res;
+    if (!stage_progress.finish()) return res;
+  }
+  if (!res.stopped_early && shouldRunStage(UnifiedStage::kPostCts, cfg) &&
+      shouldStopAfter(UnifiedStage::kPostCts, cfg)) {
+    res.stopped_early = true;
+    telemetry.stopped_after = telemetry.stages.empty() ? "post_cts" : telemetry.stages.back().stage;
+  }
+
+  // Reconcile the captured iCTS topology only after the last legalizer and master swaps.
+  if (!cfg.clock_tree_out_dir.empty() && session.design().isAttached()) {
+    telemetry.clock_tree_out_dir = cfg.clock_tree_out_dir.string();
+    telemetry.clock_tree_exported = false;
+    std::string error;
+    if (!session.design().flushToIdb()) {
+      error = "failed to flush legalized design to iDB";
+    } else {
+      const auto ct_res = ecc_placeopt_native::saveClockTreeBinary(
+          cfg.clock_tree_out_dir, "cts", nullptr, /*reconcile_with_idb=*/true);
+      telemetry.clock_tree_exported = ct_res.ok;
+      error = ct_res.message;
+    }
+    if (!telemetry.clock_tree_exported) {
+      std::cerr << "[iECO-CTS] " << (res.invoked_icts ? "Error after native iCTS" : "Warning")
+                << ": clock tree export failed in " << cfg.clock_tree_out_dir << ": " << error << '\n';
     }
   }
 

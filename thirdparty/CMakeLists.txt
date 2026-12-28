@@ -1,8 +1,8 @@
 # Third-party code used by the kernels; see README.md for provenance.
 
 # FLUTE: Steiner tree lookup tables (Python-era CMake built it the same way).
-add_library(flute STATIC flute/flute.cpp)
-target_include_directories(flute PUBLIC flute)
+add_library(ecc_placeopt_flute STATIC flute/flute.cpp)
+target_include_directories(ecc_placeopt_flute PUBLIC flute)
 
 # munkres: Apache-2.0 linear assignment header for hungarian_cpu.h (independent_set_matching).
 add_library(munkres INTERFACE)
@@ -15,7 +15,7 @@ set(LEMON_VERSION 1.3.1)
 set(LEMON_HAVE_LONG_LONG 1)
 set(LEMON_USE_PTHREAD 1)
 configure_file(${LEMON_DIR}/lemon/config.h.in ${CMAKE_CURRENT_BINARY_DIR}/lemon_config/lemon/config.h)
-add_library(lemon STATIC
+add_library(ecc_placeopt_lemon STATIC
   ${LEMON_DIR}/lemon/arg_parser.cc
   ${LEMON_DIR}/lemon/base.cc
   ${LEMON_DIR}/lemon/color.cc
@@ -23,7 +23,7 @@ add_library(lemon STATIC
   ${LEMON_DIR}/lemon/lp_skeleton.cc
   ${LEMON_DIR}/lemon/random.cc
   ${LEMON_DIR}/lemon/bits/windows.cc)
-target_include_directories(lemon PUBLIC ${LEMON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lemon_config)
+target_include_directories(ecc_placeopt_lemon PUBLIC ${LEMON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lemon_config)
 
 # Limbo DualMinCostFlow (macro_legalize). Solvers.h still pulls in Limbo's LP
 # parser database, so the bison/flex parser is built as upstream does.
@@ -43,7 +43,7 @@ target_include_directories(lpparser
 
 add_library(limbo INTERFACE)
 target_include_directories(limbo INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/Limbo)
-target_link_libraries(limbo INTERFACE lemon lpparser)
+target_link_libraries(limbo INTERFACE ecc_placeopt_lemon lpparser)
 
 # nlohmann/json 3.10.3 (header only), copied from ECC-Tools src/third_party/json.
 add_library(nlohmann_json INTERFACE)
@@ -62,15 +62,28 @@ if(_abc_src_dir AND EXISTS "${_abc_src_dir}/CMakeLists.txt")
   set(ABC_USE_STDINT_H 1 CACHE STRING "Use stdint.h in ABC" FORCE)
   add_subdirectory("${_abc_src_dir}" "${CMAKE_CURRENT_BINARY_DIR}/abc" EXCLUDE_FROM_ALL)
   if(TARGET libabc-pic)
-    target_compile_options(libabc-pic PRIVATE -w)
-    add_library(ecc_abc INTERFACE)
-    target_link_libraries(ecc_abc INTERFACE libabc-pic)
-    target_include_directories(ecc_abc INTERFACE "${_abc_src_dir}/src")
-    target_compile_definitions(ecc_abc INTERFACE ABC_NAMESPACE=abc ABC_USE_STDINT_H=1)
+    set(_abc_target libabc-pic)
   elseif(TARGET libabc)
-    target_compile_options(libabc PRIVATE -w)
+    set(_abc_target libabc)
+  else()
+    set(_abc_target "")
+  endif()
+  if(_abc_target)
+    target_compile_options(${_abc_target} PRIVATE -w)
+    # Prevent upstream/Yosys ABC PUBLIC flags (e.g. -std=c++17, -fno-exceptions, -fpermissive)
+    # from leaking into C++20 ecc-placeopt targets while keeping macro definitions intact.
+    get_target_property(_abc_iface_opts ${_abc_target} INTERFACE_COMPILE_OPTIONS)
+    if(_abc_iface_opts)
+      set(_abc_clean_opts "")
+      foreach(_opt IN LISTS _abc_iface_opts)
+        if(_opt MATCHES "^-D")
+          list(APPEND _abc_clean_opts "${_opt}")
+        endif()
+      endforeach()
+      set_target_properties(${_abc_target} PROPERTIES INTERFACE_COMPILE_OPTIONS "${_abc_clean_opts}")
+    endif()
     add_library(ecc_abc INTERFACE)
-    target_link_libraries(ecc_abc INTERFACE libabc)
+    target_link_libraries(ecc_abc INTERFACE ${_abc_target})
     target_include_directories(ecc_abc INTERFACE "${_abc_src_dir}/src")
     target_compile_definitions(ecc_abc INTERFACE ABC_NAMESPACE=abc ABC_USE_STDINT_H=1)
   endif()

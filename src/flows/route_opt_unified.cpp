@@ -10,7 +10,9 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 #include "PlaceoptSession.h"
@@ -764,6 +766,16 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     return res;
   }
 
+  const bool spef_eco = parasitics.source() == analysis::ParasiticsSrc::kSpef &&
+                        cfg.enable_post_dr_zero_disp_eco;
+  if (spef_eco && cfg.enable_detailed_route) {
+    telemetry.ok = false;
+    telemetry.completed = false;
+    telemetry.terminal_stage = "detailed_route_failed";
+    telemetry.failure_reason = "post_dr_spef_eco_conflicts_with_enable_detailed_route";
+    return res;
+  }
+
   const bool extra_setup = !cfg.post_gr_setup_sdc_file.empty();
   if (cfg.post_gr_setup_passes == 0) {
     throw std::invalid_argument("additional Post-GR setup needs at least one pass");
@@ -795,7 +807,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
   // When authoritative extracted SPEF parasitics are loaded (`kSpef`), preserve
   // exact SPEF RC and run strictly LEF-pin-identical same-drive VT-only setup/DRV/hold ECO
   // with zero cell displacement and zero DRC risk!
-  if (parasitics.source() == analysis::ParasiticsSrc::kSpef && cfg.enable_post_dr_zero_disp_eco) {
+  if (spef_eco) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "post_dr_spef_eco"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     opt::CellCandidates candidates;
     candidates.build(session.design(), session.timing(), cfg.respect_dont_use);
@@ -807,6 +821,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     const auto zp = opt::runZeroDispSameFootprintPolish(
         eval, candidates, 0.0f, 1024, over_target_s,
         /*vt_only_pin_identical=*/true, /*enforce_local_hold_floor=*/true);
+    if (stage_progress.cancelled()) return res;
     const uint32_t hold_vt = cfg.enable_hold_repair
         ? runZeroDispVtHoldPolish(session, eval, candidates, cfg.hold_margin_s, scale.d_fo4, 256)
         : 0;
@@ -821,12 +836,15 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                           std::chrono::steady_clock::now() - t0)
                           .count();
     telemetry.stages.push_back(captureStageTelemetry(session, "post_dr_spef_eco", ms));
+    if (!stage_progress.finish()) return res;
     res.ok = true;
     return res;
   }
 
   // Stage 6: Attach resident irt_inc 3D Global Router & extract 3D GR RC
   if (cfg.enable_global_route && shouldRunStage(UnifiedStage::kGlobalRoute, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "global_route"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     const ieco::RoutingConfig rcfg =
         buildRoutingConfig(cfg, session.timing().isPropagatedClock(), parasitics);
@@ -857,6 +875,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                           &st);
     }
     telemetry.stages.push_back(std::move(st));
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kGlobalRoute, cfg)) {
       res.ok = true;
       res.stopped_early = true;
@@ -867,6 +886,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
 
   // Stage 7: Post-GR Optimization
   if (cfg.enable_post_gr_opt && shouldRunStage(UnifiedStage::kPostGr, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "post_gr"};
+    if (!stage_progress.start()) return res;
     if (!cfg.test_sdc_file.empty() || !cfg.test_min_sdc_file.empty()) {
       if (cfg.test_sdc_file.empty() || cfg.test_min_sdc_file.empty() ||
           cfg.timing_backend != ieco::TimingBackendKind::kOpenSta ||
@@ -1398,6 +1419,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         uint32_t kept_passes = 0, attempts = 0, total_hold = 0, total_sized = 0, total_buffers = 0;
         uint32_t total_splits = 0, total_isolations = 0;
         for (uint32_t n = 0; n < opts.max_passes && progress.commits < opts.max_commits; ++n) {
+          if (stage_progress.cancelled()) return;
           const auto slots = design.numNetSlots();
           ++attempts;
           const bool accepted = attempt("setup_checkpoint", segment);
@@ -1475,6 +1497,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
       bool kept = attempt("setup_corner", search);
       while (!kept && legal && search.max_passes > 1) {
+        if (stage_progress.cancelled()) return;
         // In worst-TNS mode a late resize can break Hold in both functional
         // views. Allow a shorter attempt even if the target itself failed
         // that check. The retry still has to pass every original guard.
@@ -1533,9 +1556,11 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
 
     if (cfg.post_gr_setup_only) {
       polishAdditionalSetup();
+      if (stage_progress.cancelled()) return res;
       session.design().reconnectSupplies();
       finalizeGr();
       publishPostGr();
+      if (!stage_progress.finish()) return res;
       res.ok = true;
       res.stopped_early = true;
       telemetry.stopped_after = "post_gr";
@@ -1617,6 +1642,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
     }
 
+    if (stage_progress.cancelled()) return res;
     // 7.2 Post-GR DRV repair on 3D GR trees (transactional guard + culprit wave bisection)
     {
       const auto pre_72_m = session.timing().globalMetrics();
@@ -1823,6 +1849,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       return (util_now >= opt_limit - 0.015) || (ovf_now >= 50.0) || (hold_wns_now < -10e-12f);
     };
 
+    if (stage_progress.cancelled()) return res;
     // 7.2b Pre-ConeOpt AreaRecovery: interleaved whitespace & side-load reclamation BEFORE
     //      ConeOpt on failing designs OR passing designs with real physical demand (util,
     //      congestion, or hold headroom). On severely overflowing dies (ovf >= 2000), keep
@@ -1988,6 +2015,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     };
     const auto co1_guard = makePreHoldGuard(co1_live_ovf);
 
+    if (stage_progress.cancelled()) return res;
     // 7.3a Post-GR Pass-1 Multi-Operator Setup ConeOpt (congestion & local-feasibility aware:
     //      severely congested dies avoid expanding edits; dense dies keep single-buffer low-Cin
     //      load/logic isolation gated by local free-site + congestion feasibility rather than a
@@ -2080,6 +2108,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     const double wns_co1_ps = curWnsPs();
     post_gr_util = computePostGrUtil();
 
+    if (stage_progress.cancelled()) return res;
     // 7.3b Mid-Pass AreaRecovery (interleaved whitespace & side-load reclamation!) +
     //      Per-Tree GR-Verified RepeaterTreeOpt (dissolve stacked chains & buffer heavy tails!)
     opt::RepeaterTreeOptResult rto_gr;
@@ -2173,6 +2202,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     syncDirtyGr();
     const double wns_gr1_ps = curWnsPs();
 
+    if (stage_progress.cancelled()) return res;
     // 7.3c The second pass normally polishes gates plus locally-feasible load/logic isolation.
     // Retry pure gate polish on the restored design if the TNS or isolation pass loses quality.
     opt::ConeOptResult co2;
@@ -2292,6 +2322,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               << " pre_rto_ms=" << pre_rto_gr.elapsed_ms
               << " rto_ms=" << rto_gr.elapsed_ms << std::endl;
 
+    if (stage_progress.cancelled()) return res;
     // 7.4-7.5 Physical skew may borrow hold slack only within this transaction.
     // If repair cannot return it to the same endpoints, run Two-Phase Hold:
     //   Phase A (`hold_safe_z1`): zero-setup-damage Shared-Upstream-Cut + Zone-1 + Upstream-Iso
@@ -2592,6 +2623,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                        ? post_75_m_det.raw_hold_wns
                                        : post_75_m_det.metrics.hold_wns;
 
+    if (stage_progress.cancelled()) return res;
     // 7.6 Post-GR Zero-displacement Area Recovery polish + interleaved Post-AR2 WNS micro-pass!
     //     Demand-driven on WNS >= 0 chips so clean passing designs never lose positive cushion.
     const double wns_pre_ar2_ps = curWnsPs();
@@ -2696,6 +2728,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       extractAllGrParasitics(session, parasitics);
     }
 
+    if (stage_progress.cancelled()) return res;
     // 7.7 Final DRV cleanup pass (protected by Hold non-regression guard!):
     //   (a) Run ZERO-buffer upsize-only headroom pass FIRST inside an EcoTransaction so
     //       speculative headroom upsizes roll back cleanly if they re-open Hold violations!
@@ -3436,6 +3469,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
     }
 
+    if (stage_progress.cancelled()) return res;
     // 7.8 Pre-DR strictly LEF-pin-identical same-drive VT-only polish (0 displacement,
     //     0 routing perturbation): harvests any remaining setup/DRV/hold VT swaps after
     //     UsefulSkew + RepairHold + final DRV cleanup!
@@ -3470,7 +3504,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       auto test_cfg = cfg.opensta_config;
       test_cfg.sdc_path = cfg.test_sdc_file.string();
       test_cfg.min_sdc_path = cfg.test_min_sdc_file.string();
-      test_cfg.propagate_all_clocks = true;
+      test_cfg.propagate_all_clocks = session.timing().isPropagatedClock();
       ieco::TimingView test_sta(session.design(), session.eventBus());
       if (!test_sta.attachFromOpenSta(test_cfg)) {
         throw std::runtime_error("could not initialize test-mode STA");
@@ -3480,7 +3514,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                             parasitics.options());
       auto refresh_test = [&] {
         test_rc.estimateAllGlobalRouteRc();
-        test_sta.setPropagatedClock(true);
+        if (test_cfg.propagate_all_clocks) test_sta.setPropagatedClock(true);
         test_sta.updateIncremental();
         return test_sta.globalMetricsDetailed();
       };
@@ -3538,7 +3572,11 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   << " checks=" << expected.hold.size() << '\n';
       }
     }
-    if (extra_setup) polishAdditionalSetup();
+    if (stage_progress.cancelled()) return res;
+    if (extra_setup) {
+      polishAdditionalSetup();
+      if (stage_progress.cancelled()) return res;
+    }
     // The final VT passes can invalidate routing even without cell displacement.
     // Capture timing and export the DEF only after draining those edits. Rebuild
     // the estimator cache even if a nested repair already consumed the queue.
@@ -3555,6 +3593,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               << " final=" << computePostGrUtil() << " limit=" << cfg.max_utilization << '\n';
 
     publishPostGr();
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kPostGr, cfg)) {
       res.ok = true;
       res.stopped_early = true;
@@ -3566,6 +3605,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
   // Stage 8: keep incremental routing through Post-GR, then start iRT from DEF (fresh),
   // resident native iRT GR (resident), or Pre-TA verified native iRT GR barrier (verified-native-gr).
   if (shouldRunStage(UnifiedStage::kDetailedRoute, cfg)) {
+    const bool route = cfg.enable_detailed_route;
+    const FlowStageProgress stage_progress{
+        cfg, telemetry, route ? "detailed_route" : "detailed_route_handoff"};
+    if (!stage_progress.start()) return res;
+    // Native routing detaches timing. Record the corner used for these pre-DR metrics.
+    telemetry.min_corner_active = session.timing().hasDualCorner();
     const auto t0 = std::chrono::steady_clock::now();
     field_port.attachRoutingView(nullptr);
     parasitics.setRoutingView(nullptr);
@@ -3575,7 +3620,6 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     session.design().reconnectSupplies();
     auto st = captureStageTelemetry(session, "detailed_route_handoff", 0.0);
     st.gr_overflow = res.final_gr_overflow;
-    const bool route = cfg.enable_detailed_route;
     const bool resident = cfg.dr_mode == DetailedRouteMode::kResident;
     const bool verified_native_gr = cfg.dr_mode == DetailedRouteMode::kVerifiedNativeGr;
     if (route) {
@@ -3614,6 +3658,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   << ", among=" << among_v << ")" << std::endl;
       }
     };
+    std::string route_failure;
     try {
       if (cfg.resume_from == UnifiedStage::kDetailedRoute && !route) {
         throw std::invalid_argument(
@@ -3710,6 +3755,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                  cfg.min_corner_lib_paths, &st)) {
           throw std::runtime_error("failed to write checkpoint in " + cfg.checkpoint_dir.string());
         }
+        if (stage_progress.cancelled()) return res;
         parasitics.setRoutingView(nullptr);
         std::clog << "[iECO-DR] mode=verified_native_gr" << std::endl;
         session.timing().detach();
@@ -3737,6 +3783,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                  cfg.min_corner_lib_paths, &st)) {
           throw std::runtime_error("failed to write checkpoint in " + cfg.checkpoint_dir.string());
         }
+        if (stage_progress.cancelled()) return res;
         if (resident) {
           if (!session.routing().isUsingNativeIrt() || session.routing().isUsingExactEgr()) {
             throw std::runtime_error("--dr-mode resident requires an active native iRT global route");
@@ -3770,7 +3817,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
     } catch (const std::exception& ex) {
       parasitics.setRoutingView(nullptr);
-      telemetry.failure_reason = ex.what();
+      route_failure = ex.what();
+      if (route_failure.empty()) route_failure = "detailed_route_failed";
       std::cerr << "[iECO-DR] " << ex.what() << std::endl;
       st.stage = "detailed_route_failed";
     }
@@ -3784,8 +3832,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 << " dr_wl_um=" << st.dr_wirelength_um
                 << " dr_vias=" << st.dr_via_count << std::endl;
     }
+    telemetry.metrics_stage = "pre_dr";
     telemetry.stages.push_back(std::move(st));
-    if (!telemetry.failure_reason.empty()) return res;
+    if (!stage_progress.finish(route_failure)) return res;
   }
 
   res.ok = true;
@@ -3798,7 +3847,43 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
   const auto t_start = std::chrono::steady_clock::now();
   UnifiedFlowTelemetry telemetry;
   telemetry.design_name = cfg.design_name;
+  telemetry.rc_provenance = "not_initialized";
+  telemetry.sta_backend = cfg.timing_backend == ieco::TimingBackendKind::kOpenSta
+                              ? "opensta" : "ista_inc";
+  std::optional<analysis::ParasiticEstimator> estimator;
+  auto finish = [&](bool ok, bool completed, const std::string& reason = {}) {
+    telemetry.ok = ok && !telemetry.cancelled;
+    telemetry.completed = telemetry.ok && completed;
+    if (!telemetry.ok && telemetry.failure_reason.empty()) telemetry.failure_reason = reason;
+    if (estimator) telemetry.rc_provenance = estimator->rcProvenance().summary();
+    if (session.timing().isAttached()) {
+      telemetry.min_corner_active = session.timing().hasDualCorner();
+    }
+    if (!telemetry.stages.empty()) {
+      const auto& last = telemetry.stages.back();
+      if (telemetry.terminal_stage.empty()) telemetry.terminal_stage = last.stage;
+      telemetry.legal = last.legal;
+      telemetry.legal_violations = last.legal_violations;
+      if (telemetry.metrics_stage.empty()) {
+        telemetry.metrics_stage = last.dr_mode.empty() ? last.stage : "pre_dr";
+      }
+    } else if (telemetry.terminal_stage.empty()) {
+      telemetry.terminal_stage = "init";
+    }
+    if (cfg.enable_detailed_route && telemetry.terminal_stage != "detailed_route" &&
+        telemetry.stopped_after.empty() && telemetry.ok) {
+      telemetry.ok = false;
+      telemetry.completed = false;
+      telemetry.failure_reason = "detailed_route_not_executed";
+    }
+    telemetry.total_wall_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_start).count();
+    if (!cfg.telemetry_json_path.empty()) telemetry.writeJsonFile(cfg.telemetry_json_path);
+    return telemetry;
+  };
 
+  const FlowStageProgress init{cfg, telemetry, "init"};
+  if (init.cancelled()) return finish(false, false);
   // Apply PDK dont_use patterns and max_fanout constraint before any optimization.
   if (session.design().isAttached() && !cfg.dont_use_patterns.empty()) {
     applyDontUsePatterns(session.design(), cfg.dont_use_patterns);
@@ -3807,21 +3892,25 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
     session.timing().setDesignMaxFanout(cfg.max_fanout);
   }
 
-  // Load min-corner Liberty into TimingView if specified.
-  if (session.timing().isAttached() && !cfg.min_corner_lib_paths.empty() &&
-      !session.timing().hasDualCorner()) {
-    session.timing().loadMinCornerLiberty(cfg.min_corner_lib_paths);
-  }
-
-  // Propagate clocks immediately if resuming at post-CTS or later on an already-CTS'd design.
-  if (session.timing().isAttached() &&
-      static_cast<uint8_t>(cfg.resume_from) >= static_cast<uint8_t>(UnifiedStage::kPostCts)) {
-    session.timing().setPropagatedClock(true);
+  if (session.timing().isAttached()) {
+    auto& timing = session.timing();
+    if (!cfg.min_corner_lib_paths.empty() && !timing.hasDualCorner() &&
+        (!timing.loadMinCornerLiberty(cfg.min_corner_lib_paths) || !timing.hasDualCorner())) {
+      return finish(false, false, "min_corner_liberty_load_failed");
+    }
+    if (cfg.clock_policy == ClockPolicy::kPropagated) {
+      timing.setPropagatedClock(true);
+    } else if (cfg.clock_policy == ClockPolicy::kIdeal || cfg.clock_policy == ClockPolicy::kNone) {
+      timing.setPropagatedClock(false);
+    } else if (static_cast<uint8_t>(cfg.resume_from) >= static_cast<uint8_t>(UnifiedStage::kPostCts)) {
+      timing.setPropagatedClock(true);
+    }
   }
 
   analysis::ParasiticEstimatorOptions pe_opts;
   pe_opts.layer_rc_override = cfg.setup_layer_rc;
   pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
+  pe_opts.strict_captbl = cfg.strict_captbl;
   pe_opts.captbl_file = cfg.captbl_file;
   pe_opts.early_captbl_file = cfg.early_captbl_file;
   pe_opts.early_captbl_resistance_only = cfg.early_captbl_resistance_only;
@@ -3832,7 +3921,14 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
   pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
   pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
   pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
-  analysis::ParasiticEstimator parasitics(session.design(), session.timing(), nullptr, pe_opts);
+  try {
+    estimator.emplace(session.design(), session.timing(), nullptr, pe_opts);
+  } catch (const std::exception& ex) {
+    if (!cfg.strict_captbl || std::string_view(ex.what()).find("strict_captbl:") != 0) throw;
+    telemetry.rc_provenance = "captbl_load_failed";
+    return finish(false, false, ex.what());
+  }
+  auto& parasitics = *estimator;
   if (!cfg.min_spef_file.empty() &&
       (cfg.spef_file.empty() || !session.timing().hasDualCorner())) {
     throw std::invalid_argument("Hold SPEF requires a setup SPEF and two timing corners");
@@ -3853,6 +3949,7 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
       // Report model coverage separately from the SPEF annotation count.
       uint32_t estimated = 0, estimated_clocks = 0, estimated_icg = 0;
       for (uint32_t nid = 0; nid < session.design().numNetSlots(); ++nid) {
+        if (nid % 4096 == 0 && init.cancelled()) return finish(false, false);
         if (session.design().isNetAlive(nid) && !parasitics.isSpefNet(nid)) {
           if (session.timing().isPropagatedClock() || !session.design().isClockNet(nid)) {
             if (parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/false)) {
@@ -3891,42 +3988,20 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
 
   // Phase A: PlaceOpt Unified
   const auto po = runPlaceOptUnified(session, parasitics, scale, field_port, cfg, telemetry);
-  if (!po.ok || po.stopped_early) {
-    telemetry.ok = po.ok;
-    if (!po.ok) telemetry.failure_reason = "place_opt_unified_failed";
-    telemetry.completed = po.ok && !po.stopped_early;
-    telemetry.total_wall_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t_start)
-                                  .count();
-    if (!cfg.telemetry_json_path.empty()) telemetry.writeJsonFile(cfg.telemetry_json_path);
-    return telemetry;
-  }
+  if (!po.ok || po.stopped_early) return finish(po.ok, false, "place_opt_unified_failed");
 
   // Phase B: CCOPT Unified
   const auto cc = runCcoptUnified(session, parasitics, scale, field_port, cfg, telemetry);
-  if (!cc.ok || cc.stopped_early) {
-    telemetry.ok = cc.ok;
-    if (!cc.ok) telemetry.failure_reason = "ccopt_unified_failed";
-    telemetry.completed = cc.ok && !cc.stopped_early;
-    telemetry.total_wall_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t_start)
-                                  .count();
-    if (!cfg.telemetry_json_path.empty()) telemetry.writeJsonFile(cfg.telemetry_json_path);
-    return telemetry;
-  }
+  if (!cc.ok || cc.stopped_early) return finish(cc.ok, false, "ccopt_unified_failed");
 
-  // Phase C: RouteOpt Unified
+  // Phase C: RouteOpt Unified. A handoff completes a flow with DR disabled.
   const auto ro = runRouteOptUnified(session, parasitics, scale, field_port, cfg, telemetry);
-  telemetry.ok = ro.ok;
-  if (!ro.ok && telemetry.failure_reason.empty()) telemetry.failure_reason = "route_opt_unified_failed";
-  telemetry.completed = ro.ok && !ro.stopped_early;
-  telemetry.total_wall_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t_start)
-                                .count();
-  if (!cfg.telemetry_json_path.empty()) {
-    telemetry.writeJsonFile(cfg.telemetry_json_path);
+  if (ro.ok && !ro.stopped_early && cfg.enable_detailed_route &&
+      (!ro.handed_off_to_dr || telemetry.terminal_stage != "detailed_route")) {
+    telemetry.terminal_stage = "detailed_route_failed";
+    return finish(false, false, "detailed_route_not_executed");
   }
-  return telemetry;
+  return finish(ro.ok, !ro.stopped_early, "route_opt_unified_failed");
 }
 
 }  // namespace ecc_placeopt::flows

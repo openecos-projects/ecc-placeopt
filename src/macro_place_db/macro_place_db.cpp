@@ -19,10 +19,6 @@
 
 #include "PlaceDB.h"
 #include "PlaceoptSession.h"
-#include "IdbEnum.h"
-#include "IdbLayout.h"
-#include "IdbRow.h"
-#include "idm.h"
 
 #include <algorithm>
 #include <cctype>
@@ -84,30 +80,33 @@ void MacroPlaceDB::populate_row_and_node_parity_from_rawdb(const python_interfac
 
   row_is_fs.clear();
   if (db.row_height <= 0 || db.yh <= db.yl || db.rows.empty()) return;
-  if (dmInst == nullptr || dmInst->get_idb_layout() == nullptr || dmInst->get_idb_layout()->get_rows() == nullptr) {
+  if (!ecc_placeopt_native::hasActiveDesign()) {
     return;
   }
-  const auto& idb_rows = dmInst->get_idb_layout()->get_rows()->get_row_list();
-  if (idb_rows.size() != db.rows.size()) return;
+  const auto snap = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!snap.valid || snap.rows.size() != db.rows.size()) return;
 
   // Verify the active iDB row list matches rawdb.rows geometry so synthetic non-iDB
   // unit-test PlaceDBs never inherit stale global DataManager rows.
   std::vector<std::pair<int32_t, uint8_t>> sorted_rows;
-  sorted_rows.reserve(idb_rows.size());
-  for (std::size_t i = 0; i < idb_rows.size(); ++i) {
-    auto* idb_row = idb_rows[i];
-    if (idb_row == nullptr) return;
-    auto* rect = idb_row->get_bounding_box();
-    auto* orig = idb_row->get_original_coordinate();
-    if (rect == nullptr || orig == nullptr) return;
+  sorted_rows.reserve(snap.rows.size());
+  for (std::size_t i = 0; i < snap.rows.size(); ++i) {
+    const auto& snap_row = snap.rows[i];
     const auto& r = db.rows[i];
-    if (std::abs(rect->get_low_x() - r[0]) > 1 || std::abs(rect->get_low_y() - r[1]) > 1
-        || std::abs(rect->get_high_x() - r[2]) > 1 || std::abs(rect->get_high_y() - r[3]) > 1) {
+    if (std::abs(snap_row.orig_x - r[0]) > 1 || std::abs(snap_row.orig_y - r[1]) > 1) {
       return;
     }
-    const auto orient = idb_row->get_orient();
-    const uint8_t flip_y = (orient == idb::IdbOrient::kFS_MX || orient == idb::IdbOrient::kS_R180) ? 1 : 0;
-    sorted_rows.emplace_back(orig->get_y(), flip_y);
+    if (snap_row.num_y == 1 && std::abs((r[3] - r[1]) - db.row_height) > 1) {
+      return;
+    }
+    if (snap_row.num_x > 1 && snap_row.step_x > 0) {
+      const int64_t min_hx =
+          static_cast<int64_t>(snap_row.orig_x) + static_cast<int64_t>(snap_row.num_x - 1) * snap_row.step_x;
+      if (r[2] < min_hx - 1) return;
+    }
+    // RowSnapshot::orient_def uses DEF encoding: 0=N,1=W,2=S,3=E,4=FN,5=FW,6=FS,7=FE,-1=unknown.
+    const uint8_t flip_y = (snap_row.orient_def == 6 || snap_row.orient_def == 2) ? 1 : 0;
+    sorted_rows.emplace_back(snap_row.orig_y, flip_y);
   }
   if (sorted_rows.empty()) return;
 

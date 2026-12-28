@@ -64,7 +64,7 @@ class NonLinearPlace : public BasicPlace {
   struct Result {
     double rsmt_wl, hpwl;  ///< inf when placement failed
     ProcessedMetrics processed_metrics;
-    std::string status;  ///< last_placement_debug_summary status: ok | failed
+    std::string status;  ///< last_placement_debug_summary status: ok | failed | cancelled
     flows::GpRunOutcome outcome = flows::GpRunOutcome::kCompleted;
   };
 
@@ -85,6 +85,8 @@ class NonLinearPlace : public BasicPlace {
   void legalize_and_detailed_place(PlaceOptConfig& cfg, MacroPlaceDB& placedb,
                                    std::vector<std::shared_ptr<EvalMetrics>>& all_metrics, int64_t& iteration);
 
+  std::function<bool()> cancel_requested_fn;
+  bool gp_cancelled = false;
   IterationHook iteration_hook;
   StageHook stage_hook;
   std::unique_ptr<PlaceObj> model;

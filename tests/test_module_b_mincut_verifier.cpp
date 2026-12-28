@@ -440,6 +440,10 @@ int main() {
   try {
     testAnchoredNetBoundaryDinic();
 
+    if (!ieco::TimingView::isOpenStaAvailable()) {
+      std::cout << "[SKIP] OpenSTA backend not built (IECO_ENABLE_OPENSTA=OFF)\n";
+      return 77;
+    }
     const fs::path tmp =
         fs::temp_directory_path() / ("ecc_mod_b_test_" + std::to_string(getpid()));
     fs::remove_all(tmp);

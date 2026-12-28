@@ -1584,8 +1584,8 @@ PlaceOptConfig load_cli_placeopt_config(const CliConfigLoadRequest& request) {
     params.set("macro_place_flag", 1);
     params.set("legalize_flag", 1);
     params.set("two_stage_flag", 0);
-    params.set("macro_halo_x", 2000);
-    params.set("macro_halo_y", 2000);
+    if (!params.isExplicit("macro_halo_x")) params.set("macro_halo_x", 2000);
+    if (!params.isExplicit("macro_halo_y")) params.set("macro_halo_y", 2000);
     params.set("routability_opt_flag", 0);
     params.set("get_congestion_map", 0);
     params.set("egr_padding_flag", 0);

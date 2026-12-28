@@ -496,8 +496,19 @@ file(SHA256 "${_pkg_datadir}/xplace/flute/POST9.dat" _xp_post_sha256)
 
 if(ECC_PLACEOPT_ENABLE_CUDA)
   set(_cuda_json "true")
+  set(_device "cuda")
 else()
   set(_cuda_json "false")
+  set(_device "cpu")
+endif()
+if(ECC_PLACEOPT_OPENSTA_LINKED)
+  set(_opensta_json "true")
+  set(_timing_backends_json "[\"ista_inc\", \"opensta\"]")
+  set(_profile "${_device}-opensta")
+else()
+  set(_opensta_json "false")
+  set(_timing_backends_json "[\"ista_inc\"]")
+  set(_profile "${_device}-ista")
 endif()
 if(ECC_PLACEOPT_BUNDLE_RUNTIME)
   set(_bundle_json "true")
@@ -516,6 +527,13 @@ file(WRITE "${_manifest_path}"
 "  \"schema_version\": 1,\n"
 "  \"version\": \"${ECC_PLACEOPT_VERSION}\",\n"
 "  \"git_commit\": \"${ECC_PLACEOPT_GIT_COMMIT}\",\n"
+"  \"placeopt_commit\": \"${ECC_PLACEOPT_GIT_COMMIT}\",\n"
+"  \"ecc_tools_commit\": \"${ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT}\",\n"
+"  \"ecc_tools_placeopt_api_version\": ${ECC_PLACEOPT_ECCTOOLS_API_VERSION},\n"
+"  \"opensta_linked\": ${_opensta_json},\n"
+"  \"timing_backend_capabilities\": ${_timing_backends_json},\n"
+"  \"abc_commit\": \"${ECC_PLACEOPT_ABC_COMMIT}\",\n"
+"  \"profile\": \"${_profile}\",\n"
 "  \"torch_version\": \"${ECC_PLACEOPT_TORCH_VERSION}\",\n"
 "  \"cuda_enabled\": ${_cuda_json},\n"
 "  \"cuda_architectures\": \"${ECC_PLACEOPT_CUDA_ARCHITECTURES}\",\n"

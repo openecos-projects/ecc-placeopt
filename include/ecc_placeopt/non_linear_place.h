@@ -20,6 +20,7 @@
 #include <ecc_placeopt/flows/timing_placement.h>
 #include <ecc_placeopt/ops/gate_projection/gate_projection.h>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -172,5 +173,24 @@ class NonLinearPlace : public BasicPlace {
   /// op_collections.detailed_place_op (ABCDPlace)
   torch::Tensor detailed_place(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb, const torch::Tensor& pos);
 };
+
+enum class GpDivergenceReason {
+  kNone,
+  kOverflowIncrease,
+  kOverflowPlateau,
+  kOverflowFluctuate,
+};
+
+/// Check trailing GP (hpwl, overflow) history against the best recorded metric.
+/// Returns kNone when the history is shorter than window or when the current
+/// iterate is still at/near best overflow and HPWL (e.g. monotonic rapid descent).
+GpDivergenceReason detect_gp_divergence(
+    const std::vector<std::array<double, 2>>& history,
+    std::size_t window,
+    double threshold,
+    double best_hpwl,
+    double best_overflow,
+    double stop_overflow,
+    bool routability);
 
 }  // namespace ecc_placeopt

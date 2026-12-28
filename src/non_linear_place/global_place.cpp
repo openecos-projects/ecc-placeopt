@@ -139,6 +139,63 @@ MetricPtr last_metric(const LgammaMetrics& metrics) {
 
 }  // namespace
 
+GpDivergenceReason detect_gp_divergence(
+    const std::vector<std::array<double, 2>>& history,
+    std::size_t window,
+    double threshold,
+    double best_hpwl,
+    double best_overflow,
+    double stop_overflow,
+    bool routability) {
+  if (window < 2 || history.size() < window || !(best_hpwl > 0.0) || !(best_overflow > 0.0)) {
+    return GpDivergenceReason::kNone;
+  }
+  std::vector<double> wl(window), of(window);
+  for (std::size_t i = 0; i < window; ++i) {
+    wl[i] = history[history.size() - window + i][0];
+    of[i] = history[history.size() - window + i][1];
+  }
+  // If the current iterate is at or below both best overflow and best HPWL
+  // (e.g. rapid monotonic descent after a topology/pin move), do not mistake
+  // higher historical iterates in the trailing window for divergence.
+  const double overflow_floor = std::max(stop_overflow, best_overflow);
+  const double cur_hpwl = wl.back();
+  const double cur_overflow = of.back();
+  if (cur_overflow <= overflow_floor && cur_hpwl <= best_hpwl * (1.0 + threshold * 1.2)) {
+    return GpDivergenceReason::kNone;
+  }
+  // x[:, 1] is a strided view; numpy reduces non-contiguous 1-D input
+  // with the same pairwise sum over the elements.
+  const double overflow_mean = np_mean(of);
+  std::vector<float> overflow_diff(window - 1);
+  for (std::size_t i = 0; i + 1 < window; ++i) {
+    const double diff = of[i + 1] - of[i];
+    overflow_diff[i] = std::max(0.0, static_cast<double>((diff > 0) - (diff < 0)));
+  }
+  // np.float32 sum / int stays float32 and is compared with 0.6 as
+  // float32 (NumPy 2 promotion of Python scalars).
+  const float overflow_diff_ratio =
+      numpy::pairwise_sum(overflow_diff) / static_cast<float>(overflow_diff.size());
+  const auto [mn, mx] = std::minmax_element(of.begin(), of.end());
+  const double overflow_range = *mx - *mn;
+  const double wl_mean = np_mean(wl);
+  const double wl_ratio = (wl_mean - best_hpwl) / best_hpwl;
+  const double overflow_ratio = (overflow_mean - overflow_floor) / best_overflow;
+  if (wl_ratio > threshold * 1.2) {
+    // this condition is not suitable for routability-driven opt with cell inflation
+    if (!routability && overflow_ratio > threshold && cur_overflow > overflow_floor) {
+      return GpDivergenceReason::kOverflowIncrease;
+    }
+    if (overflow_range / overflow_mean < threshold) {
+      return GpDivergenceReason::kOverflowPlateau;
+    }
+    if (overflow_diff_ratio > 0.6f) {
+      return GpDivergenceReason::kOverflowFluctuate;
+    }
+  }
+  return GpDivergenceReason::kNone;
+}
+
 NonLinearPlace::NonLinearPlace(const PlaceOptConfig& cfg, MacroPlaceDB& placedb) : BasicPlace(cfg, placedb) {
   build_legality_check(placedb);
 }
@@ -365,6 +422,10 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
     const bool allow_io_pin_assign = !is_midplace_restart_stage && !size_only
                                      && (cur_stage + 1 == stages.size())
                                      && placedb.num_terminal_NIs >= 4;
+    // preparation for self-adaptive divergence check (declared before one_descent_step
+    // so mid-GP objective discontinuities such as IO pin assignment can reset history)
+    std::vector<double> overflow_list = {1};
+    std::vector<std::array<double, 2>> divergence_list;
     const int64_t min_restart_settle_iters =
         (is_midplace_restart_stage && !cfg.gp.coarse_gp_only_flag && cfg.timing.with_sta) ? 25 : 0;
     const int64_t stage_start_iteration = iteration;
@@ -392,7 +453,7 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
         }
       }
       // a heuristic to detect divergence and stop early
-      if (metrics.size() > 50) {
+      if (metrics.size() > 50 && best_metric) {
         const auto& cur = *metrics.back().back().back();
         const auto& prev = *metrics[metrics.size() - 50].back().back();
         if ((cur.overflow[-1] > prev.overflow[-1]).item<bool>() && (cur.hpwl > best_metric->hpwl * 2).item<bool>()) {
@@ -514,13 +575,15 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
                     .copy_(pos.detach().slice(0, n_nodes + n_mov, 2 * n_nodes));
               }
               if (optimizer.a_k.defined()) optimizer.a_k.fill_(1.0);
-              if (best_pos.defined() && n_mov < n_nodes && best_pos.numel() >= 2 * n_nodes) {
-                best_pos.slice(0, n_mov, n_nodes).copy_(pos.detach().slice(0, n_mov, n_nodes));
-                best_pos.slice(0, n_nodes + n_mov, 2 * n_nodes)
-                    .copy_(pos.detach().slice(0, n_nodes + n_mov, 2 * n_nodes));
-              }
             }
             if (!sizing_optimizer) optimizer.refresh_objective_state("io_pin_assign");
+            // IO pin assignment discontinuously changes the wirelength objective landscape.
+            // Reset best-metric snapshot and rolling divergence/plateau history so rapid
+            // post-assignment convergence is not misclassified as divergence against pre-move history.
+            best_metric.reset();
+            best_pos = torch::Tensor();
+            divergence_list.clear();
+            overflow_list.clear();
             cur_metric->evaluate(eval_ops, eval_overflow, pos, movable_area());
             model->overflow = cur_metric->overflow.detach().clone();
           }
@@ -646,45 +709,22 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
     };
 
     auto check_divergence = [&](const std::vector<std::array<double, 2>>& x, std::size_t window, double threshold) {
-      if (x.size() < window || !best_metric) return false;
-      std::vector<double> wl(window), of(window);
-      for (std::size_t i = 0; i < window; ++i) {
-        wl[i] = x[x.size() - window + i][0];
-        of[i] = x[x.size() - window + i][1];
-      }
-      // x[:, 1] is a strided view; numpy reduces non-contiguous 1-D input
-      // with the same pairwise sum over the elements.
-      const double overflow_mean = np_mean(of);
-      std::vector<float> overflow_diff(window - 1);
-      for (std::size_t i = 0; i + 1 < window; ++i) {
-        const double diff = of[i + 1] - of[i];
-        overflow_diff[i] = std::max(0.0, static_cast<double>((diff > 0) - (diff < 0)));
-      }
-      // np.float32 sum / int stays float32 and is compared with 0.6 as
-      // float32 (NumPy 2 promotion of Python scalars).
-      const float overflow_diff_ratio =
-          numpy::pairwise_sum(overflow_diff) / static_cast<float>(overflow_diff.size());
-      const auto [mn, mx] = std::minmax_element(of.begin(), of.end());
-      const double overflow_range = *mx - *mn;
-      const double wl_mean = np_mean(wl);
+      if (!best_metric) return false;
       const double best_hpwl = best_metric->hpwl.item<double>();
       const double best_overflow = best_metric->overflow.item<double>();
-      const double wl_ratio = (wl_mean - best_hpwl) / best_hpwl;
-      const double overflow_ratio = (overflow_mean - std::max(stop_overflow, best_overflow)) / best_overflow;
-      if (wl_ratio > threshold * 1.2) {
-        // this condition is not suitable for routability-driven opt with cell inflation
-        if (!routability && overflow_ratio > threshold) {
+      const auto reason = detect_gp_divergence(x, window, threshold, best_hpwl, best_overflow, stop_overflow, routability);
+      switch (reason) {
+        case GpDivergenceReason::kOverflowIncrease:
           std::clog << "WARNING: Divergence detected: overflow increases too much than best overflow\n";
           return true;
-        }
-        if (overflow_range / overflow_mean < threshold) {
+        case GpDivergenceReason::kOverflowPlateau:
           std::clog << "WARNING: Divergence detected: overflow plateau\n";
           return true;
-        }
-        if (overflow_diff_ratio > 0.6f) {
+        case GpDivergenceReason::kOverflowFluctuate:
           std::clog << "WARNING: Divergence detected: overflow fluctuate too frequently\n";
           return true;
-        }
+        case GpDivergenceReason::kNone:
+          return false;
       }
       return false;
     };
@@ -795,9 +835,6 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
       this->llambda_flat_iteration = Llambda_flat_iteration;
     }
 
-    // preparation for self-adaptive divergence check
-    std::vector<double> overflow_list = {1};
-    std::vector<std::array<double, 2>> divergence_list;
     const int64_t min_perturb_interval = 50;
     int stop_placement = 0;
     int64_t last_perturb_iter = -min_perturb_interval;
@@ -1152,9 +1189,10 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
               initialize_learning_rate(pos);
               // increase iterations of the sub problem to slow down the search
               model->Lsub_iteration = model->routability_Lsub_iteration;
-              // reset best metric
+              // reset best metric and divergence history
               best_metric.reset();
               best_pos = torch::Tensor();
+              divergence_list.clear();
               model->inflation_auto_act_state.reset();
               break;
             }

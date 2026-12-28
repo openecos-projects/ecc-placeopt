@@ -5,6 +5,7 @@
 // objective-state lease usable for topology-changing flows.
 
 #include <ecc_placeopt/nesterov_accelerated_gradient_optimizer.h>
+#include <ecc_placeopt/non_linear_place.h>
 
 #include <cstdio>
 
@@ -106,6 +107,66 @@ int check_rebase_and_refresh(bool use_bb) {
   return 0;
 }
 
+int check_gp_divergence_guard() {
+  using ecc_placeopt::GpDivergenceReason;
+  using ecc_placeopt::detect_gp_divergence;
+
+  // 1. Post-IO-PinAssign reset window shorter than window (50 iters): never diverges.
+  {
+    std::vector<std::array<double, 2>> short_hist = {
+        {5.4e7, 0.348}, {4.9e7, 0.296}, {4.3e7, 0.246}, {4.1e7, 0.238}};
+    TORCH_CHECK(detect_gp_divergence(short_hist, 50, 0.238, 4.1e7, 0.238, 0.1, false) == GpDivergenceReason::kNone,
+                "post-reset history shorter than window must not trigger divergence");
+  }
+
+  // 2. Rapid monotonic descent across a full 50-iter window: trailing mean exceeds the
+  //    brand-new best (hpwl, overflow), yet the current iterate IS the best.
+  {
+    std::vector<std::array<double, 2>> rapid_descent;
+    for (int i = 0; i < 46; ++i) {
+      rapid_descent.push_back({5.4e7, 0.38 - 0.0005 * i});
+    }
+    rapid_descent.push_back({5.0e7, 0.30});
+    rapid_descent.push_back({4.6e7, 0.27});
+    rapid_descent.push_back({4.3e7, 0.25});
+    rapid_descent.push_back({4.1e7, 0.238});
+    TORCH_CHECK(detect_gp_divergence(rapid_descent, 50, 0.238, 4.1e7, 0.238, 0.1, false) == GpDivergenceReason::kNone,
+                "monotonic descent reaching a new best (hpwl, overflow) must not trigger false divergence");
+  }
+
+  // 3. Genuine divergence: both HPWL and overflow rise substantially above best_metric.
+  {
+    std::vector<std::array<double, 2>> diverging;
+    for (int i = 0; i < 50; ++i) {
+      diverging.push_back({6.5e7 + 1e5 * i, 0.35 + 0.002 * i});
+    }
+    TORCH_CHECK(detect_gp_divergence(diverging, 50, 0.25, 4.0e7, 0.20, 0.1, false)
+                    == GpDivergenceReason::kOverflowIncrease,
+                "genuine overflow + HPWL increase above best_metric must trigger kOverflowIncrease");
+  }
+
+  // 4. Genuine plateau with elevated HPWL (under routability mode where kOverflowIncrease is skipped).
+  {
+    std::vector<std::array<double, 2>> plateau(50, {6.5e7, 0.35});
+    TORCH_CHECK(detect_gp_divergence(plateau, 50, 0.25, 4.0e7, 0.20, 0.1, true)
+                    == GpDivergenceReason::kOverflowPlateau,
+                "genuine overflow plateau with elevated HPWL must trigger kOverflowPlateau");
+  }
+
+  // 5. Genuine oscillation with elevated HPWL.
+  {
+    std::vector<std::array<double, 2>> oscillating;
+    for (int i = 0; i < 50; ++i) {
+      oscillating.push_back({6.5e7, (i % 3 == 0) ? 0.22 : (0.30 + 0.05 * (i % 3))});
+    }
+    TORCH_CHECK(detect_gp_divergence(oscillating, 50, 0.25, 4.0e7, 0.20, 0.1, true)
+                    == GpDivergenceReason::kOverflowFluctuate,
+                "genuine overflow fluctuation with elevated HPWL must trigger kOverflowFluctuate");
+  }
+
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -118,6 +179,12 @@ int main() {
       std::fprintf(stderr, "use_bb=%d: rebase/refresh failure: %s\n", use_bb, error.what());
       ++failures;
     }
+  }
+  try {
+    failures += check_gp_divergence_guard();
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "gp divergence guard failure: %s\n", error.what());
+    ++failures;
   }
   return failures != 0;
 }

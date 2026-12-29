@@ -421,6 +421,9 @@ ParasiticEstimator::ParasiticEstimator(ieco::DesignView& design, ieco::TimingVie
                                        ieco::RoutingView* routing,
                                        ParasiticEstimatorOptions opts)
     : design_(design), timing_(timing), routing_(routing), opts_(std::move(opts)) {
+  if (routing_) {
+    routing_->setSkipTimingRcExtract(true);
+  }
   discoverFluteLuts(opts_.flute_post_lut, opts_.flute_powv_lut, resolved_post_lut_,
                     resolved_powv_lut_);
   refreshTechnologyAndObstacles();
@@ -1372,6 +1375,7 @@ uint32_t ParasiticEstimator::estimateAllPlacementRc(bool include_clocks) {
 void ParasiticEstimator::configureRoutingRc(ieco::RoutingConfig& config) const {
   config.late_layer_rc_override = resolved_gr_layer_rc_;
   config.early_layer_rc_override = resolved_early_gr_layer_rc_;
+  config.skip_timing_rc_extract = true;
 }
 
 ieco::NetRcTree ParasiticEstimator::extractRouteTreeRc(const ieco::RouteTree3D& gr_tree,
@@ -1548,6 +1552,36 @@ bool ParasiticEstimator::estimateNetGlobalRouteRc(ieco::NetId net) {
     }
   }
   return estimateNetPlacementRc(net, /*apply_spef_scale=*/true);
+}
+
+uint32_t ParasiticEstimator::refreshGlobalRouteNetsRc(std::span<const ieco::NetId> nets,
+                                                      bool include_clocks,
+                                                      bool* refreshed_clock_out) {
+  if (refreshed_clock_out) *refreshed_clock_out = false;
+  if (!design_.isAttached() || !timing_.isAttached() || nets.empty()) return 0;
+  if (resolved_gr_layer_rc_.empty()) {
+    refreshTechnologyAndObstacles();
+  }
+  std::vector<ieco::NetId> uniq(nets.begin(), nets.end());
+  std::sort(uniq.begin(), uniq.end());
+  uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+  const bool do_clocks = include_clocks || timing_.isPropagatedClock();
+  bool any_clk = false;
+  uint32_t refreshed = 0;
+  for (ieco::NetId nid : uniq) {
+    if (nid == ieco::kInvalidId || !design_.isNetAlive(nid)) continue;
+    const bool is_clk = design_.isClockNet(nid);
+    if (is_clk && !do_clocks) continue;
+    any_clk |= is_clk;
+    estimateNetGlobalRouteRc(nid);
+    timing_.markDirtyNet(nid);
+    ++refreshed;
+  }
+  if (any_clk && do_clocks) {
+    timing_.setPropagatedClock(true);
+  }
+  if (refreshed_clock_out) *refreshed_clock_out = any_clk;
+  return refreshed;
 }
 
 bool ParasiticEstimator::buildCurrentNetPinSigs(

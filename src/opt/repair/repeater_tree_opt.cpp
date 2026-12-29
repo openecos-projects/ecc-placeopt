@@ -1218,6 +1218,141 @@ bool isClimbableRepeater(const ieco::DesignView& design, const ieco::TimingView&
 /// (1-stage polarity-aware express lane), and Variant 2 (2-stage INV->INV express highway)
 /// at both `root_net` and the strongest `depth-1` trunk net, strictly via `DesignView`
 /// transactions + `WaveDrvTracker` 100% pin DRV verification + apples-to-apples Steiner baseline!
+/// Transactional per-edit 3D GR + CapTable3D RC commit guard shared by Phase 0 bypass/isolation,
+/// Strategy 1b per-buffer dissolve, and Direct critical-path dissolve when `per_tree_gr_mode` is
+/// active. Ensures zero 2D->3D out-of-transaction dirty-net leaks into subsequent trees and
+/// preserves exact 3D CapTable RC across every touched and collateral net on commit or rollback.
+template <typename ApplyFn>
+bool commitPerEditWithGrGuard(analysis::LocalConeEvaluator& eval,
+                              const RepeaterTreeOptOptions& opts,
+                              const std::vector<ieco::NetId>& seed_nets,
+                              ApplyFn&& apply_fn) {
+  auto& design = eval.design();
+  auto& timing = eval.timing();
+  auto& routing = eval.routing();
+  eval.parasitics().setRoutingView(&routing);
+
+  if (routing.dirtyNetCount() > 0) {
+    std::vector<ieco::NetId> pre_refresh = routing.dirtyNets();
+    std::vector<ieco::NetId> pre_touched;
+    routing.updateDirtyNets(0, &pre_touched);
+    pre_refresh.insert(pre_refresh.end(), pre_touched.begin(), pre_touched.end());
+    eval.parasitics().refreshGlobalRouteNetsRc(pre_refresh);
+    timing.updateIncremental();
+  }
+
+  const uint32_t pre_slots = design.numNetSlots();
+  const auto gr_before = timing.globalMetrics();
+  const double gr_ovf_before = routing.totalOverflow();
+  const bool use_exact_egr = routing.isUsingExactEgr();
+  ieco::RouteSnapshot gr_snap;
+  if (use_exact_egr) {
+    gr_snap = routing.snapshotRoutes(seed_nets);
+    gr_snap.saved_trees.clear();
+  }
+
+  ieco::EcoTransaction edit_tx(design);
+  if (eval.abacus()) eval.abacus()->beginTx();
+  std::unordered_set<ieco::NetId> dirty_nets(seed_nets.begin(), seed_nets.end());
+  bool ok = apply_fn(dirty_nets);
+  if (ok && eval.abacus()) {
+    std::vector<ieco::InstId> moved;
+    eval.abacus()->applyPendingToDb(&moved);
+    for (ieco::InstId mi : moved) {
+      if (!design.isInstAlive(mi)) continue;
+      for (ieco::PinId p : design.instPins(mi)) {
+        const ieco::NetId nn = design.pinNet(p);
+        if (nn != ieco::kInvalidId && design.isNetAlive(nn) && !design.isClockNet(nn) &&
+            !timing.isClockNet(nn)) {
+          dirty_nets.insert(nn);
+        }
+      }
+    }
+    if (!eval.abacus()->verifyTouchedSubrows()) ok = false;
+  }
+
+  std::unordered_set<ieco::NetId> all_trial_dirty = dirty_nets;
+  for (ieco::NetId rn : routing.dirtyNets()) {
+    if (rn != ieco::kInvalidId) all_trial_dirty.insert(rn);
+  }
+  std::vector<ieco::NetId> trial_dirty_nets(all_trial_dirty.begin(), all_trial_dirty.end());
+  std::sort(trial_dirty_nets.begin(), trial_dirty_nets.end());
+  std::vector<ieco::NetId> restore_nets;
+  restore_nets.reserve(trial_dirty_nets.size());
+  for (ieco::NetId dn : trial_dirty_nets) {
+    if (dn < pre_slots) restore_nets.push_back(dn);
+  }
+  if (!use_exact_egr && !restore_nets.empty()) {
+    gr_snap = routing.snapshotRoutes(restore_nets);
+    gr_snap.saved_trees.clear();
+  }
+
+  bool gr_accepted = false;
+  if (ok) {
+    for (ieco::NetId dn : dirty_nets) {
+      if (dn != ieco::kInvalidId) routing.markDirtyNet(dn);
+    }
+    std::vector<ieco::NetId> gr_touched;
+    routing.updateDirtyNets(0, &gr_touched);
+    std::vector<ieco::NetId> fwd_refresh = trial_dirty_nets;
+    fwd_refresh.insert(fwd_refresh.end(), gr_touched.begin(), gr_touched.end());
+    eval.parasitics().refreshGlobalRouteNetsRc(fwd_refresh);
+    timing.updateIncremental();
+
+    const auto gr_after = timing.globalMetrics();
+    const double gr_ovf_after = routing.totalOverflow();
+    const float tns_tol_s = std::max(5e-12f, 0.002f * std::abs(gr_before.setup_tns));
+    const bool gr_wns_ok = gr_after.setup_wns >= gr_before.setup_wns - 1.5e-12f;
+    const bool gr_tns_ok = gr_after.setup_tns >= gr_before.setup_tns - tns_tol_s;
+    const bool gr_progress =
+        (gr_after.setup_wns > gr_before.setup_wns + 0.5e-12f) ||
+        (gr_after.setup_tns > gr_before.setup_tns + 2.0e-12f) ||
+        (gr_after.slew_violations + gr_after.cap_violations + gr_after.fanout_violations <
+         gr_before.slew_violations + gr_before.cap_violations + gr_before.fanout_violations);
+    const bool gr_hold_ok =
+        !opts.check_hold ||
+        gr_after.hold_wns >= std::min(gr_before.hold_wns, opts.hold_margin_s) - 1.5e-12f;
+    const bool gr_drv_ok =
+        gr_after.slew_violations <= gr_before.slew_violations &&
+        gr_after.cap_violations <= gr_before.cap_violations &&
+        gr_after.fanout_violations <= gr_before.fanout_violations;
+    const bool gr_ovf_ok =
+        gr_ovf_after <= std::max(gr_ovf_before + 12.0, gr_ovf_before * 1.03);
+    gr_accepted = gr_wns_ok && gr_tns_ok && gr_progress && gr_hold_ok && gr_drv_ok && gr_ovf_ok;
+  }
+
+  if (gr_accepted) {
+    edit_tx.commit();
+    if (eval.abacus()) eval.abacus()->commitTx();
+    if (gr_snap.snapshot_id) routing.releaseSnapshot(gr_snap);
+    return true;
+  }
+
+  const uint32_t post_slots = design.numNetSlots();
+  eval.parasitics().eraseNetsFrom(pre_slots);
+  for (ieco::NetId net = pre_slots; net < post_slots; ++net) {
+    if (design.isNetAlive(net)) timing.clearNetParasitics(net);
+  }
+  if (eval.abacus()) eval.abacus()->rollbackTx();
+  edit_tx.rollback();
+  std::vector<ieco::NetId> post_rb_refresh = restore_nets;
+  if (gr_snap.snapshot_id) {
+    std::vector<ieco::NetId> gr_restored;
+    routing.restoreRoutes(gr_snap, &gr_restored);
+    for (ieco::NetId net = pre_slots; net < post_slots; ++net) routing.markDirtyNet(net);
+    const std::vector<ieco::NetId> leftover = routing.dirtyNets();
+    std::vector<ieco::NetId> gr_cleanup;
+    routing.updateDirtyNets(0, &gr_cleanup);
+    routing.releaseSnapshot(gr_snap);
+    post_rb_refresh.insert(post_rb_refresh.end(), leftover.begin(), leftover.end());
+    post_rb_refresh.insert(post_rb_refresh.end(), gr_restored.begin(), gr_restored.end());
+    post_rb_refresh.insert(post_rb_refresh.end(), gr_cleanup.begin(), gr_cleanup.end());
+  }
+  eval.parasitics().refreshGlobalRouteNetsRc(post_rb_refresh);
+  timing.updateIncremental();
+  return false;
+}
+
 void runCriticalBranchBypassPass(analysis::LocalConeEvaluator& eval,
                                  const analysis::TechDesignScale& scale,
                                  const CellCandidates& candidates,
@@ -1226,6 +1361,8 @@ void runCriticalBranchBypassPass(analysis::LocalConeEvaluator& eval,
   auto& design = eval.design();
   auto& timing = eval.timing();
   const ieco::RoutingView* rv = eval.routing().isAttached() ? &eval.routing() : nullptr;
+  const bool per_tree_gr_mode =
+      opts.use_gr_routes && opts.verify_per_tree_gr && eval.routing().isAttached();
 
   const float d_fo4 = std::max(scale.d_fo4, 20e-12f);
   const int32_t dbu = std::max(1, design.dbuPerMicron());
@@ -1721,112 +1858,145 @@ void runCriticalBranchBypassPass(analysis::LocalConeEvaluator& eval,
                                  ? eval.measureSteinerBaseline(ctx.seeds, ctx.watched, ctx.orig_nets)
                                  : eval.measureCone(ctx.watched, ctx.orig_nets);
 
-      analysis::LocalConeEvaluator::TrialScope trial(eval, ctx.seeds, ctx.orig_nets);
-      std::vector<ieco::NetId> eval_nets = ctx.orig_nets;
-      std::vector<ieco::NetId> new_nets;
       uint32_t inserted_cnt = 0;
-      if (!applyBypassInTrial(tap, leaves, plan, is_direct, trial, eval_nets, new_nets,
-                              inserted_cnt)) {
-        return false;
-      }
-
-      const auto after = trial.evaluateTrial(ctx.watched, eval_nets);
-      // 100% complete DRV verification across ALL pins on tap.net, old leaf nets, ripple & new nets!
-      const auto drv_res = drv_tracker.analyzeCulprits(design, timing, /*existing_ratio_tol=*/0.005f);
-      if (!drv_res.culprits.empty()) return false;
-      for (ieco::NetId nn : new_nets) {
-        if (!design.isNetAlive(nn)) continue;
-        const NetDrvState nd = measureNetDrv(design, timing, nn);
-        if (nd.cap_vios > 0 || nd.slew_vios > 0 || nd.worst_slew_ratio > 0.96f ||
-            nd.worst_cap_ratio > 0.97f) {
+      bool passed_2d = false;
+      {
+        analysis::LocalConeEvaluator::TrialScope trial(eval, ctx.seeds, ctx.orig_nets);
+        std::vector<ieco::NetId> eval_nets = ctx.orig_nets;
+        std::vector<ieco::NetId> new_nets;
+        if (!applyBypassInTrial(tap, leaves, plan, is_direct, trial, eval_nets, new_nets,
+                                inserted_cnt)) {
           return false;
         }
-      }
-      const bool global_hold_ok =
-          !opts.check_hold ||
-          after.global_hold_wns >=
-              std::min(eval_base.global_hold_wns, opts.hold_margin_s) - 1e-12f;
-      const bool drv_ratio_ok =
-          after.local_fanout_vios <= eval_base.local_fanout_vios &&
-          after.worst_slew_ratio <= std::max(eval_base.worst_slew_ratio + 0.03f, 0.96f) &&
-          after.worst_cap_ratio <= std::max(eval_base.worst_cap_ratio + 0.03f, 0.97f);
-      if (!global_hold_ok || !drv_ratio_ok || after.totalLocalDrv() > eval_base.totalLocalDrv()) {
-        return false;
-      }
 
-      // Per-pin Early Hold Floor guard (eliminates masked hold regression where a worse
-      // unrelated endpoint hides a newly created hold violation on a bypassed leaf!).
-      if (opts.check_hold) {
-        for (size_t i = 0; i < ctx.leaf_pins.size(); ++i) {
-          const float hb = leaf_base_hold[i];
-          const float ha = timing.pinWorstSlack(ctx.leaf_pins[i], ieco::CornerMode::kEarly);
-          if (std::isfinite(hb) && std::isfinite(ha) &&
-              ha < std::min(hb, opts.hold_margin_s) - 1e-12f) {
+        const auto after = trial.evaluateTrial(ctx.watched, eval_nets);
+        // 100% complete DRV verification across ALL pins on tap.net, old leaf nets, ripple & new nets!
+        const auto drv_res = drv_tracker.analyzeCulprits(design, timing, /*existing_ratio_tol=*/0.005f);
+        if (!drv_res.culprits.empty()) return false;
+        for (ieco::NetId nn : new_nets) {
+          if (!design.isNetAlive(nn)) continue;
+          const NetDrvState nd = measureNetDrv(design, timing, nn);
+          if (nd.cap_vios > 0 || nd.slew_vios > 0 || nd.worst_slew_ratio > 0.96f ||
+              nd.worst_cap_ratio > 0.97f) {
             return false;
           }
         }
+        const bool global_hold_ok =
+            !opts.check_hold ||
+            after.global_hold_wns >=
+                std::min(eval_base.global_hold_wns, opts.hold_margin_s) - 1e-12f;
+        const bool drv_ratio_ok =
+            after.local_fanout_vios <= eval_base.local_fanout_vios &&
+            after.worst_slew_ratio <= std::max(eval_base.worst_slew_ratio + 0.03f, 0.96f) &&
+            after.worst_cap_ratio <= std::max(eval_base.worst_cap_ratio + 0.03f, 0.97f);
+        if (!global_hold_ok || !drv_ratio_ok || after.totalLocalDrv() > eval_base.totalLocalDrv()) {
+          return false;
+        }
+
+        // Per-pin Early Hold Floor guard (eliminates masked hold regression where a worse
+        // unrelated endpoint hides a newly created hold violation on a bypassed leaf!).
+        if (opts.check_hold) {
+          for (size_t i = 0; i < ctx.leaf_pins.size(); ++i) {
+            const float hb = leaf_base_hold[i];
+            const float ha = timing.pinWorstSlack(ctx.leaf_pins[i], ieco::CornerMode::kEarly);
+            if (std::isfinite(hb) && std::isfinite(ha) &&
+                ha < std::min(hb, opts.hold_margin_s) - 1e-12f) {
+              return false;
+            }
+          }
+          for (size_t i = 0; i < ctx.sibling_pins.size(); ++i) {
+            const float hb = sib_base_hold[i];
+            const float ha = timing.pinWorstSlack(ctx.sibling_pins[i], ieco::CornerMode::kEarly);
+            if (std::isfinite(hb) && std::isfinite(ha) &&
+                ha < std::min(hb, opts.hold_margin_s) - 1e-12f) {
+              return false;
+            }
+          }
+        }
+
+        // Exact bypassed-leaf gain + non-ancestor sibling protection + ancestor arrival guard.
+        float leaf_after_worst = std::numeric_limits<float>::infinity();
+        for (ieco::PinId lp : ctx.leaf_pins) {
+          const float s = timing.pinWorstSlack(lp, ieco::CornerMode::kLate);
+          if (std::isfinite(s)) leaf_after_worst = std::min(leaf_after_worst, s);
+        }
+        const float leaf_gain = (std::isfinite(leaf_base_worst) && std::isfinite(leaf_after_worst))
+                                    ? (leaf_after_worst - leaf_base_worst)
+                                    : 0.0f;
         for (size_t i = 0; i < ctx.sibling_pins.size(); ++i) {
-          const float hb = sib_base_hold[i];
-          const float ha = timing.pinWorstSlack(ctx.sibling_pins[i], ieco::CornerMode::kEarly);
-          if (std::isfinite(hb) && std::isfinite(ha) &&
-              ha < std::min(hb, opts.hold_margin_s) - 1e-12f) {
+          const float sb = sib_base_slk[i];
+          const float sa = timing.pinWorstSlack(ctx.sibling_pins[i], ieco::CornerMode::kLate);
+          if (!std::isfinite(sb) || !std::isfinite(sa)) continue;
+          if (sa < std::min(sb, eval_base.global_wns) - 1e-12f) return false;
+          if (sa < 0.0f && sb >= 0.0f) return false;
+          if (sb < 0.0f && sa < sb - std::max(0.15f * std::max(0.0f, leaf_gain), 5e-12f)) {
             return false;
           }
         }
-      }
+        float max_anc_delta = 0.0f;
+        for (size_t i = 0; i < ctx.ancestor_tap_pins.size(); ++i) {
+          if (!std::isfinite(anc_base_arr[i])) continue;
+          const ieco::PinId ap = ctx.ancestor_tap_pins[i];
+          const float ar = timing.pinArrival(ap, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          const float af = timing.pinArrival(ap, ieco::CornerMode::kLate, ieco::RiseFall::kFall);
+          float mx = -std::numeric_limits<float>::infinity();
+          if (std::isfinite(ar)) mx = std::max(mx, ar);
+          if (std::isfinite(af)) mx = std::max(mx, af);
+          if (std::isfinite(mx)) max_anc_delta = std::max(max_anc_delta, mx - anc_base_arr[i]);
+        }
+        if (max_anc_delta > std::max(0.45f * std::max(0.0f, leaf_gain), 0.35f * d_fo4)) return false;
 
-      // Exact bypassed-leaf gain + non-ancestor sibling protection + ancestor arrival guard.
-      float leaf_after_worst = std::numeric_limits<float>::infinity();
-      for (ieco::PinId lp : ctx.leaf_pins) {
-        const float s = timing.pinWorstSlack(lp, ieco::CornerMode::kLate);
-        if (std::isfinite(s)) leaf_after_worst = std::min(leaf_after_worst, s);
-      }
-      const float leaf_gain = (std::isfinite(leaf_base_worst) && std::isfinite(leaf_after_worst))
-                                  ? (leaf_after_worst - leaf_base_worst)
-                                  : 0.0f;
-      for (size_t i = 0; i < ctx.sibling_pins.size(); ++i) {
-        const float sb = sib_base_slk[i];
-        const float sa = timing.pinWorstSlack(ctx.sibling_pins[i], ieco::CornerMode::kLate);
-        if (!std::isfinite(sb) || !std::isfinite(sa)) continue;
-        if (sa < std::min(sb, eval_base.global_wns) - 1e-12f) return false;
-        if (sa < 0.0f && sb >= 0.0f) return false;
-        if (sb < 0.0f && sa < sb - std::max(0.15f * std::max(0.0f, leaf_gain), 5e-12f)) {
-          return false;
+        const float cone_g = after.cone_worst_slack - eval_base.cone_worst_slack;
+        const float wns_g = after.global_wns - eval_base.global_wns;
+        if (wns_g < -1e-12f) return false;
+
+        const float base_hurdle =
+            opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f)
+                               : std::max(opts.min_gain_s, 3e-12f);
+        const float req_gain =
+            base_hurdle + static_cast<float>(inserted_cnt) * std::max(3e-12f, 0.04f * d_fo4);
+        if (cone_g <= req_gain && wns_g <= req_gain) return false;
+
+        out_score = std::max(static_cast<double>(cone_g), static_cast<double>(wns_g)) -
+                    0.02 * static_cast<double>(inserted_cnt) * static_cast<double>(d_fo4);
+        out_inserted = inserted_cnt;
+        passed_2d = true;
+        if (do_commit && !per_tree_gr_mode) {
+          trial.commit();
+          remaining_dbu2 -= bypass_area;
+          timing.updateIncremental();
         }
       }
-      float max_anc_delta = 0.0f;
-      for (size_t i = 0; i < ctx.ancestor_tap_pins.size(); ++i) {
-        if (!std::isfinite(anc_base_arr[i])) continue;
-        const ieco::PinId ap = ctx.ancestor_tap_pins[i];
-        const float ar = timing.pinArrival(ap, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
-        const float af = timing.pinArrival(ap, ieco::CornerMode::kLate, ieco::RiseFall::kFall);
-        float mx = -std::numeric_limits<float>::infinity();
-        if (std::isfinite(ar)) mx = std::max(mx, ar);
-        if (std::isfinite(af)) mx = std::max(mx, af);
-        if (std::isfinite(mx)) max_anc_delta = std::max(max_anc_delta, mx - anc_base_arr[i]);
-      }
-      if (max_anc_delta > std::max(0.45f * std::max(0.0f, leaf_gain), 0.35f * d_fo4)) return false;
-
-      const float cone_g = after.cone_worst_slack - eval_base.cone_worst_slack;
-      const float wns_g = after.global_wns - eval_base.global_wns;
-      if (wns_g < -1e-12f) return false;
-
-      const float base_hurdle =
-          opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f)
-                             : std::max(opts.min_gain_s, 3e-12f);
-      const float req_gain =
-          base_hurdle + static_cast<float>(inserted_cnt) * std::max(3e-12f, 0.04f * d_fo4);
-      if (cone_g <= req_gain && wns_g <= req_gain) return false;
-
-      out_score = std::max(static_cast<double>(cone_g), static_cast<double>(wns_g)) -
-                  0.02 * static_cast<double>(inserted_cnt) * static_cast<double>(d_fo4);
-      out_inserted = inserted_cnt;
-      if (do_commit) {
-        trial.commit();
+      if (passed_2d && do_commit && per_tree_gr_mode) {
+        uint32_t gr_inserted = 0;
+        const bool ok_gr = commitPerEditWithGrGuard(
+            eval, opts, ctx.orig_nets, [&](std::unordered_set<ieco::NetId>& dirty_nets) -> bool {
+              for (const auto& lf : leaves) {
+                if (!design.isPinAlive(lf.pin)) return false;
+                if (!design.disconnectPin(lf.pin)) return false;
+                if (!design.connectPin(lf.pin, tap.net)) return false;
+              }
+              if (is_direct) return true;
+              ieco::BufferInsertionOptions bio;
+              bio.buffer_name_prefix = "rto_byp";
+              bio.net_name_prefix = "rto_bnet";
+              const auto edits = design.applyBufferTree(plan, bio);
+              if (!edits.ok || edits.insertions.empty()) return false;
+              for (const auto& ins : edits.insertions) {
+                if (ins.output_net != ieco::kInvalidId) dirty_nets.insert(ins.output_net);
+                if (eval.abacus() && ins.buffer != ieco::kInvalidId) {
+                  const auto loc = design.instLocation(ins.buffer);
+                  eval.abacus()->insertCell(ins.buffer, loc.x, loc.y);
+                }
+              }
+              gr_inserted = static_cast<uint32_t>(edits.insertions.size());
+              return true;
+            });
+        if (!ok_gr) return false;
+        out_inserted = gr_inserted;
         remaining_dbu2 -= bypass_area;
-        timing.updateIncremental();
       }
-      return true;
+      return passed_2d;
     };
 
     auto evalBypassCandidate = [&](const TapPoint& tap, const std::vector<BuriedLeaf>& leaves,
@@ -2220,94 +2390,125 @@ void runCriticalBranchBypassPass(analysis::LocalConeEvaluator& eval,
         const auto eval_base = (opts.use_gr_routes && rv != nullptr)
                                    ? eval.measureSteinerBaseline(seeds, watched, orig_nets)
                                    : eval.measureCone(watched, orig_nets);
-        analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, orig_nets);
-        ieco::BufferInsertionOptions bio;
-        bio.buffer_name_prefix = "rto_iso";
-        bio.net_name_prefix = "rto_inet";
-        const auto edits = design.applyBufferTree(plan, bio);
-        if (!edits.ok || edits.insertions.empty()) continue;
-        std::vector<ieco::NetId> eval_nets = orig_nets;
-        std::vector<ieco::NetId> new_nets;
-        for (const auto& ins : edits.insertions) {
-          if (ins.output_net != ieco::kInvalidId) {
-            trial.trackCreatedNet(ins.output_net);
-            eval_nets.push_back(ins.output_net);
-            new_nets.push_back(ins.output_net);
+        bool passed_2d = false;
+        uint32_t ins_cnt = 0;
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, orig_nets);
+          ieco::BufferInsertionOptions bio;
+          bio.buffer_name_prefix = "rto_iso";
+          bio.net_name_prefix = "rto_inet";
+          const auto edits = design.applyBufferTree(plan, bio);
+          if (!edits.ok || edits.insertions.empty()) continue;
+          std::vector<ieco::NetId> eval_nets = orig_nets;
+          std::vector<ieco::NetId> new_nets;
+          for (const auto& ins : edits.insertions) {
+            if (ins.output_net != ieco::kInvalidId) {
+              trial.trackCreatedNet(ins.output_net);
+              eval_nets.push_back(ins.output_net);
+              new_nets.push_back(ins.output_net);
+            }
+            if (eval.abacus() && ins.buffer != ieco::kInvalidId) {
+              const auto iloc = design.instLocation(ins.buffer);
+              eval.abacus()->insertCell(ins.buffer, iloc.x, iloc.y);
+            }
           }
-          if (eval.abacus() && ins.buffer != ieco::kInvalidId) {
-            const auto iloc = design.instLocation(ins.buffer);
-            eval.abacus()->insertCell(ins.buffer, iloc.x, iloc.y);
-          }
-        }
-        if (eval.abacus() && !trial.flushAbacusMoves()) continue;
-        const auto after = trial.evaluateTrial(watched, eval_nets);
-        if (!drv_tracker.analyzeCulprits(design, timing, 0.005f).culprits.empty()) continue;
-        bool new_drv_ok = true;
-        for (ieco::NetId nn : new_nets) {
-          if (!design.isNetAlive(nn)) continue;
-          const NetDrvState nd = measureNetDrv(design, timing, nn);
-          if (nd.cap_vios > 0 || nd.slew_vios > 0 || nd.worst_slew_ratio > 0.96f ||
-              nd.worst_cap_ratio > 0.97f) {
-            new_drv_ok = false;
-            break;
-          }
-        }
-        if (!new_drv_ok || after.totalLocalDrv() > eval_base.totalLocalDrv()) continue;
-        if (opts.check_hold &&
-            after.global_hold_wns < std::min(eval_base.global_hold_wns, opts.hold_margin_s) - 1e-12f) {
-          continue;
-        }
-        bool pins_safe = true;
-        float crit_before_w = std::numeric_limits<float>::infinity();
-        float crit_after_w = std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < alive_crit.size(); ++i) {
-          const float sa = timing.pinWorstSlack(alive_crit[i], ieco::CornerMode::kLate);
-          if (std::isfinite(crit_base_slk[i])) crit_before_w = std::min(crit_before_w, crit_base_slk[i]);
-          if (std::isfinite(sa)) crit_after_w = std::min(crit_after_w, sa);
-          if (opts.check_hold) {
-            const float ha = timing.pinWorstSlack(alive_crit[i], ieco::CornerMode::kEarly);
-            if (std::isfinite(crit_base_hold[i]) && std::isfinite(ha) &&
-                ha < std::min(crit_base_hold[i], opts.hold_margin_s) - 1e-12f) {
-              pins_safe = false;
+          if (eval.abacus() && !trial.flushAbacusMoves()) continue;
+          const auto after = trial.evaluateTrial(watched, eval_nets);
+          if (!drv_tracker.analyzeCulprits(design, timing, 0.005f).culprits.empty()) continue;
+          bool new_drv_ok = true;
+          for (ieco::NetId nn : new_nets) {
+            if (!design.isNetAlive(nn)) continue;
+            const NetDrvState nd = measureNetDrv(design, timing, nn);
+            if (nd.cap_vios > 0 || nd.slew_vios > 0 || nd.worst_slew_ratio > 0.96f ||
+                nd.worst_cap_ratio > 0.97f) {
+              new_drv_ok = false;
               break;
             }
           }
-        }
-        const float crit_gain = (std::isfinite(crit_before_w) && std::isfinite(crit_after_w))
-                                    ? (crit_after_w - crit_before_w)
-                                    : 0.0f;
-        if (pins_safe) {
-          for (size_t i = 0; i < alive_side.size(); ++i) {
-            const float sb = side_base_slk[i];
-            const float sa = timing.pinWorstSlack(alive_side[i], ieco::CornerMode::kLate);
-            if (std::isfinite(sb) && std::isfinite(sa)) {
-              if (sa < 0.0f && sb >= 0.0f) { pins_safe = false; break; }
-              if (sa < std::min(sb, crit_after_w) - 1e-12f) { pins_safe = false; break; }
-            }
+          if (!new_drv_ok || after.totalLocalDrv() > eval_base.totalLocalDrv()) continue;
+          if (opts.check_hold &&
+              after.global_hold_wns < std::min(eval_base.global_hold_wns, opts.hold_margin_s) - 1e-12f) {
+            continue;
+          }
+          bool pins_safe = true;
+          float crit_before_w = std::numeric_limits<float>::infinity();
+          float crit_after_w = std::numeric_limits<float>::infinity();
+          for (size_t i = 0; i < alive_crit.size(); ++i) {
+            const float sa = timing.pinWorstSlack(alive_crit[i], ieco::CornerMode::kLate);
+            if (std::isfinite(crit_base_slk[i])) crit_before_w = std::min(crit_before_w, crit_base_slk[i]);
+            if (std::isfinite(sa)) crit_after_w = std::min(crit_after_w, sa);
             if (opts.check_hold) {
-              const float ha = timing.pinWorstSlack(alive_side[i], ieco::CornerMode::kEarly);
-              if (std::isfinite(side_base_hold[i]) && std::isfinite(ha) &&
-                  ha < std::min(side_base_hold[i], opts.hold_margin_s) - 1e-12f) {
+              const float ha = timing.pinWorstSlack(alive_crit[i], ieco::CornerMode::kEarly);
+              if (std::isfinite(crit_base_hold[i]) && std::isfinite(ha) &&
+                  ha < std::min(crit_base_hold[i], opts.hold_margin_s) - 1e-12f) {
                 pins_safe = false;
                 break;
               }
             }
           }
+          const float crit_gain = (std::isfinite(crit_before_w) && std::isfinite(crit_after_w))
+                                      ? (crit_after_w - crit_before_w)
+                                      : 0.0f;
+          if (pins_safe) {
+            for (size_t i = 0; i < alive_side.size(); ++i) {
+              const float sb = side_base_slk[i];
+              const float sa = timing.pinWorstSlack(alive_side[i], ieco::CornerMode::kLate);
+              if (std::isfinite(sb) && std::isfinite(sa)) {
+                if (sa < 0.0f && sb >= 0.0f) { pins_safe = false; break; }
+                if (sa < std::min(sb, crit_after_w) - 1e-12f) { pins_safe = false; break; }
+              }
+              if (opts.check_hold) {
+                const float ha = timing.pinWorstSlack(alive_side[i], ieco::CornerMode::kEarly);
+                if (std::isfinite(side_base_hold[i]) && std::isfinite(ha) &&
+                    ha < std::min(side_base_hold[i], opts.hold_margin_s) - 1e-12f) {
+                  pins_safe = false;
+                  break;
+                }
+              }
+            }
+          }
+          const float wns_g = after.global_wns - eval_base.global_wns;
+          const float req_gain =
+              std::max(opts.min_gain_s, opts.use_gr_routes ? 10e-12f : 4e-12f) +
+              std::max(3e-12f, 0.04f * d_fo4);
+          if (!pins_safe || wns_g < -1e-12f || (crit_gain <= req_gain && wns_g <= req_gain)) {
+            continue;
+          }
+          ins_cnt = static_cast<uint32_t>(edits.insertions.size());
+          passed_2d = true;
+          if (!per_tree_gr_mode) {
+            trial.commit();
+            timing.updateIncremental();
+          }
         }
-        const float wns_g = after.global_wns - eval_base.global_wns;
-        const float req_gain =
-            std::max(opts.min_gain_s, opts.use_gr_routes ? 10e-12f : 4e-12f) +
-            std::max(3e-12f, 0.04f * d_fo4);
-        if (!pins_safe || wns_g < -1e-12f || (crit_gain <= req_gain && wns_g <= req_gain)) {
-          continue;
+        if (!passed_2d) continue;
+        if (per_tree_gr_mode) {
+          uint32_t gr_ins = 0;
+          const bool ok_gr = commitPerEditWithGrGuard(
+              eval, opts, orig_nets, [&](std::unordered_set<ieco::NetId>& dirty_nets) -> bool {
+                ieco::BufferInsertionOptions bio;
+                bio.buffer_name_prefix = "rto_iso";
+                bio.net_name_prefix = "rto_inet";
+                const auto edits = design.applyBufferTree(plan, bio);
+                if (!edits.ok || edits.insertions.empty()) return false;
+                for (const auto& ins : edits.insertions) {
+                  if (ins.output_net != ieco::kInvalidId) dirty_nets.insert(ins.output_net);
+                  if (eval.abacus() && ins.buffer != ieco::kInvalidId) {
+                    const auto iloc = design.instLocation(ins.buffer);
+                    eval.abacus()->insertCell(ins.buffer, iloc.x, iloc.y);
+                  }
+                }
+                gr_ins = static_cast<uint32_t>(edits.insertions.size());
+                return true;
+              });
+          if (!ok_gr) continue;
+          ins_cnt = gr_ins;
         }
-        trial.commit();
         remaining_dbu2 -= buf_area;
-        timing.updateIncremental();
         ++res.trees_attempted;
         ++res.trees_committed;
         ++res.critical_bypass_wins;
-        res.inserted_repeaters += static_cast<uint32_t>(edits.insertions.size());
+        res.inserted_repeaters += ins_cnt;
         committed_this = true;
       }
     }
@@ -3448,13 +3649,10 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
     }
 
     // Per-tree GR-verified commit helper when 3D GR is attached:
-    // Applies the winning tree inside an EcoTransaction + IncrementalAbacus tx + GR RouteSnapshot,
-    // reroutes dirty nets on the live GR grid, re-extracts 3D GR RC, and verifies global WNS/TNS/
-    // Hold/DRV/Overflow before accepting — so 1 bad tree NEVER rolls back an entire wave!
-    const bool do_per_tree_gr =
-        per_tree_gr_mode &&
-        (best.drv_cleared || best.score >= std::max<double>(opts.min_gain_s, 15e-12) ||
-         best.kind != WinKind::kDissolve);
+    // Applies EVERY winning tree (including kDissolve) inside an EcoTransaction + IncrementalAbacus
+    // tx + GR RouteSnapshot, reroutes dirty nets on the live GR grid, re-extracts 3D GR RC on the
+    // full touched set, and verifies global WNS/TNS/Hold/DRV/Overflow before accepting.
+    const bool do_per_tree_gr = per_tree_gr_mode;
     bool committed_this = false;
     if (best.kind != WinKind::kNone && do_per_tree_gr) {
       ++per_tree_gr_checks;
@@ -3462,23 +3660,18 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
       auto refreshGrNetsRc = [&](const std::vector<ieco::NetId>& nets,
                                  bool force_prop_clock = false) {
         eval.parasitics().setRoutingView(&routing);
-        const bool prop_clk = timing.isPropagatedClock();
-        bool any_clk = force_prop_clock && prop_clk;
-        for (ieco::NetId nid : nets) {
-          if (nid == ieco::kInvalidId || !design.isNetAlive(nid)) continue;
-          if (design.isClockNet(nid)) {
-            if (!prop_clk) continue;
-            any_clk = true;
-          }
-          eval.parasitics().estimateNetGlobalRouteRc(nid);
-          timing.markDirtyNet(nid);
+        bool refreshed_clk = false;
+        eval.parasitics().refreshGlobalRouteNetsRc(nets, /*include_clocks=*/false, &refreshed_clk);
+        if (force_prop_clock && !refreshed_clk && timing.isPropagatedClock()) {
+          timing.setPropagatedClock(true);
         }
-        if (any_clk) timing.setPropagatedClock(true);
       };
 
       if (routing.dirtyNetCount() > 0) {
-        const std::vector<ieco::NetId> pre_dirty = routing.dirtyNets();
-        routing.updateDirtyNets(0);
+        std::vector<ieco::NetId> pre_dirty = routing.dirtyNets();
+        std::vector<ieco::NetId> pre_touched;
+        routing.updateDirtyNets(0, &pre_touched);
+        pre_dirty.insert(pre_dirty.end(), pre_touched.begin(), pre_touched.end());
         refreshGrNetsRc(pre_dirty);
         timing.updateIncremental();
       }
@@ -3607,8 +3800,11 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
         for (ieco::NetId dn : dirty_nets) {
           if (dn != ieco::kInvalidId) routing.markDirtyNet(dn);
         }
-        routing.updateDirtyNets(0);
-        refreshGrNetsRc(trial_dirty_nets, root_clock_cap_changed);
+        std::vector<ieco::NetId> gr_touched;
+        routing.updateDirtyNets(0, &gr_touched);
+        std::vector<ieco::NetId> fwd_refresh = trial_dirty_nets;
+        fwd_refresh.insert(fwd_refresh.end(), gr_touched.begin(), gr_touched.end());
+        refreshGrNetsRc(fwd_refresh, root_clock_cap_changed);
         timing.updateIncremental();
 
         const auto gr_after = timing.globalMetrics();
@@ -3664,15 +3860,16 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
         tree_tx.rollback();
         std::vector<ieco::NetId> post_rb_refresh = restore_nets;
         if (gr_snap.snapshot_id) {
-          routing.restoreRoutes(gr_snap);
+          std::vector<ieco::NetId> gr_restored;
+          routing.restoreRoutes(gr_snap, &gr_restored);
           for (ieco::NetId net = pre_slots; net < post_slots; ++net) routing.markDirtyNet(net);
           const std::vector<ieco::NetId> leftover = routing.dirtyNets();
-          routing.updateDirtyNets(0);
+          std::vector<ieco::NetId> gr_cleanup;
+          routing.updateDirtyNets(0, &gr_cleanup);
           routing.releaseSnapshot(gr_snap);
           post_rb_refresh.insert(post_rb_refresh.end(), leftover.begin(), leftover.end());
-          std::sort(post_rb_refresh.begin(), post_rb_refresh.end());
-          post_rb_refresh.erase(std::unique(post_rb_refresh.begin(), post_rb_refresh.end()),
-                                post_rb_refresh.end());
+          post_rb_refresh.insert(post_rb_refresh.end(), gr_restored.begin(), gr_restored.end());
+          post_rb_refresh.insert(post_rb_refresh.end(), gr_cleanup.begin(), gr_cleanup.end());
         }
         refreshGrNetsRc(post_rb_refresh, root_clock_cap_changed);
         timing.updateIncremental();
@@ -3842,26 +4039,45 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
             (opts.use_gr_routes && eval.routing().isAttached())
                 ? eval.measureSteinerBaseline(pair_seeds, pair_watched, pair_nets)
                 : eval.measureCone(pair_watched, pair_nets);
-        analysis::LocalConeEvaluator::TrialScope trial(eval, pair_seeds, pair_nets);
         const double released_dbu2 = design.masterSize(design.instMaster(ri)).area();
-        if (design.removeBuffer(ri)) {
-          if (eval.abacus()) eval.abacus()->removeCell(ri);
-          const auto after = trial.evaluateTrial(pair_watched, pair_nets);
-          const float req_dissolve_gain =
-              opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f) : opts.min_gain_s;
-          const bool hold_ok =
-              !opts.check_hold ||
-              after.global_hold_wns >=
-                  std::min(cur_base.global_hold_wns, opts.hold_margin_s) - 1e-12f;
-          const bool drv_ok =
-              after.totalLocalDrv() <= cur_base.totalLocalDrv() &&
-              after.worst_slew_ratio <= std::max(cur_base.worst_slew_ratio + 0.03f, 0.96f) &&
-              after.worst_cap_ratio <= std::max(cur_base.worst_cap_ratio + 0.03f, 0.97f);
-          if (hold_ok && drv_ok &&
-              after.cone_worst_slack > cur_base.cone_worst_slack + req_dissolve_gain &&
-              after.global_wns >= cur_base.global_wns - 1e-12f) {
-            trial.commit();
-            timing.updateIncremental();
+        bool passed_2d = false;
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, pair_seeds, pair_nets);
+          if (design.removeBuffer(ri)) {
+            if (eval.abacus()) eval.abacus()->removeCell(ri);
+            const auto after = trial.evaluateTrial(pair_watched, pair_nets);
+            const float req_dissolve_gain =
+                opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f) : opts.min_gain_s;
+            const bool hold_ok =
+                !opts.check_hold ||
+                after.global_hold_wns >=
+                    std::min(cur_base.global_hold_wns, opts.hold_margin_s) - 1e-12f;
+            const bool drv_ok =
+                after.totalLocalDrv() <= cur_base.totalLocalDrv() &&
+                after.worst_slew_ratio <= std::max(cur_base.worst_slew_ratio + 0.03f, 0.96f) &&
+                after.worst_cap_ratio <= std::max(cur_base.worst_cap_ratio + 0.03f, 0.97f);
+            if (hold_ok && drv_ok &&
+                after.cone_worst_slack > cur_base.cone_worst_slack + req_dissolve_gain &&
+                after.global_wns >= cur_base.global_wns - 1e-12f) {
+              passed_2d = true;
+              if (!per_tree_gr_mode) {
+                trial.commit();
+                timing.updateIncremental();
+              }
+            }
+          }
+        }
+        if (passed_2d) {
+          bool committed_1b = true;
+          if (per_tree_gr_mode) {
+            committed_1b = commitPerEditWithGrGuard(
+                eval, opts, pair_nets, [&](std::unordered_set<ieco::NetId>&) -> bool {
+                  if (!design.removeBuffer(ri)) return false;
+                  if (eval.abacus()) eval.abacus()->removeCell(ri);
+                  return true;
+                });
+          }
+          if (committed_1b) {
             remaining_dbu2 += released_dbu2;
             ++single_removed;
             ++res.removed_repeaters;
@@ -3945,25 +4161,44 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
             (opts.use_gr_routes && eval.routing().isAttached())
                 ? eval.measureSteinerBaseline(pair_seeds, watched, pair_nets)
                 : eval.measureCone(watched, pair_nets);
-        analysis::LocalConeEvaluator::TrialScope trial(eval, pair_seeds, pair_nets);
-        if (design.removeBuffer(bi)) {
-          if (eval.abacus()) eval.abacus()->removeCell(bi);
-          const auto after_m = trial.evaluateTrial(watched, pair_nets);
-          const float req_dissolve_gain =
-              opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f) : opts.min_gain_s;
-          const bool hold_ok =
-              !opts.check_hold ||
-              after_m.global_hold_wns >=
-                  std::min(base_m.global_hold_wns, opts.hold_margin_s) - 1e-12f;
-          const bool drv_ok =
-              after_m.totalLocalDrv() <= base_m.totalLocalDrv() &&
-              after_m.worst_slew_ratio <= std::max(base_m.worst_slew_ratio + 0.03f, 0.96f) &&
-              after_m.worst_cap_ratio <= std::max(base_m.worst_cap_ratio + 0.03f, 0.97f);
-          if (hold_ok && drv_ok &&
-              after_m.cone_worst_slack > base_m.cone_worst_slack + req_dissolve_gain &&
-              after_m.global_wns >= base_m.global_wns - 1e-12f) {
-            trial.commit();
-            timing.updateIncremental();
+        bool passed_2d = false;
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, pair_seeds, pair_nets);
+          if (design.removeBuffer(bi)) {
+            if (eval.abacus()) eval.abacus()->removeCell(bi);
+            const auto after_m = trial.evaluateTrial(watched, pair_nets);
+            const float req_dissolve_gain =
+                opts.use_gr_routes ? std::max(opts.min_gain_s, 10e-12f) : opts.min_gain_s;
+            const bool hold_ok =
+                !opts.check_hold ||
+                after_m.global_hold_wns >=
+                    std::min(base_m.global_hold_wns, opts.hold_margin_s) - 1e-12f;
+            const bool drv_ok =
+                after_m.totalLocalDrv() <= base_m.totalLocalDrv() &&
+                after_m.worst_slew_ratio <= std::max(base_m.worst_slew_ratio + 0.03f, 0.96f) &&
+                after_m.worst_cap_ratio <= std::max(base_m.worst_cap_ratio + 0.03f, 0.97f);
+            if (hold_ok && drv_ok &&
+                after_m.cone_worst_slack > base_m.cone_worst_slack + req_dissolve_gain &&
+                after_m.global_wns >= base_m.global_wns - 1e-12f) {
+              passed_2d = true;
+              if (!per_tree_gr_mode) {
+                trial.commit();
+                timing.updateIncremental();
+              }
+            }
+          }
+        }
+        if (passed_2d) {
+          bool committed_dp = true;
+          if (per_tree_gr_mode) {
+            committed_dp = commitPerEditWithGrGuard(
+                eval, opts, pair_nets, [&](std::unordered_set<ieco::NetId>&) -> bool {
+                  if (!design.removeBuffer(bi)) return false;
+                  if (eval.abacus()) eval.abacus()->removeCell(bi);
+                  return true;
+                });
+          }
+          if (committed_dp) {
             ++res.trees_committed;
             ++res.dissolved_wins;
             ++res.removed_repeaters;

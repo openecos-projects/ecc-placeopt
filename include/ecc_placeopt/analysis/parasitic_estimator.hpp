@@ -283,6 +283,9 @@ class ParasiticEstimator {
       ++routing_session_epoch_;
     }
     routing_ = routing;
+    if (routing_) {
+      routing_->setSkipTimingRcExtract(true);
+    }
   }
 
   /// Recompute derived H/V layer RC and fixed-macro obstacle list from DesignView.
@@ -304,6 +307,13 @@ class ParasiticEstimator {
 
   /// Extract 3D GR parasitics from attached RoutingView for a single net or all nets.
   bool estimateNetGlobalRouteRc(ieco::NetId net);
+  /// Refresh 3D GR parasitics in TimingView and estimator caches for a batch of nets
+  /// (typically caller dirty nets unioned with RoutingView::lastTouchedNets()).
+  /// Skips unpropagated clock nets unless `include_clocks` is true, marks updated nets
+  /// dirty in TimingView, and re-propagates clocks if any clock net was refreshed.
+  uint32_t refreshGlobalRouteNetsRc(std::span<const ieco::NetId> nets,
+                                    bool include_clocks = false,
+                                    bool* refreshed_clock_out = nullptr);
   /// Extract 3D trial-routed parasitics on the live congestion grid without mutating grid demand.
   /// Uses RoutingView::trialRouteNet() when ExactEgr is attached; falls back to placement RC.
   bool estimateNetTrialGlobalRouteRc(ieco::NetId net);

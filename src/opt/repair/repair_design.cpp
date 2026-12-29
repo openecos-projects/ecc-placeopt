@@ -2103,17 +2103,12 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         gr_dirty_nets.insert(net);
       }
       if (!gr_dirty_nets.empty()) {
-        session.routing().updateDirtyNets(/*max_overflow_iters=*/1);
         parasitics.setRoutingView(&session.routing());
-        bool refresh_clocks = false;
-        for (ieco::NetId dnid : gr_dirty_nets) {
-          if (dv.isNetAlive(dnid) && (!dv.isClockNet(dnid) || tv.isPropagatedClock())) {
-            refresh_clocks |= dv.isClockNet(dnid);
-            parasitics.estimateNetGlobalRouteRc(dnid);
-            tv.markDirtyNet(dnid);
-          }
-        }
-        if (refresh_clocks) tv.setPropagatedClock(true);
+        std::vector<ieco::NetId> gr_touched;
+        session.routing().updateDirtyNets(/*max_overflow_iters=*/1, &gr_touched);
+        std::vector<ieco::NetId> refresh_nets(gr_dirty_nets.begin(), gr_dirty_nets.end());
+        refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+        parasitics.refreshGlobalRouteNetsRc(refresh_nets);
         gr_dirty_nets.clear();
       }
     }
@@ -2122,19 +2117,15 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
 
   dv.reconnectSupplies();
   if (session.routing().isAttached() && !opts.pre_placement) {
-    // Abacus can move neighbors outside the repair list, including clock sinks.
-    for (const auto net : session.routing().dirtyNets()) gr_dirty_nets.insert(net);
-    session.routing().updateDirtyNets();
+    // Abacus can move neighbors outside the repair list, including clock sinks, and overflow
+    // repair can touch collateral neighbor nets; refresh the complete touched set with 3D GR RC.
     parasitics.setRoutingView(&session.routing());
-    bool refresh_clocks = false;
-    for (ieco::NetId nid : gr_dirty_nets) {
-      if (dv.isNetAlive(nid) && (!dv.isClockNet(nid) || tv.isPropagatedClock())) {
-        refresh_clocks |= dv.isClockNet(nid);
-        parasitics.estimateNetGlobalRouteRc(nid);
-        tv.markDirtyNet(nid);
-      }
-    }
-    if (refresh_clocks) tv.setPropagatedClock(true);
+    for (const auto net : session.routing().dirtyNets()) gr_dirty_nets.insert(net);
+    std::vector<ieco::NetId> gr_touched;
+    session.routing().updateDirtyNets(/*max_overflow_iters=*/10, &gr_touched);
+    std::vector<ieco::NetId> refresh_nets(gr_dirty_nets.begin(), gr_dirty_nets.end());
+    refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+    parasitics.refreshGlobalRouteNetsRc(refresh_nets);
   }
   tv.updateIncremental();
 

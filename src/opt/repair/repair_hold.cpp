@@ -924,19 +924,11 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     dv.reconnectSupplies();
     if (session.routing().isAttached() && session.routing().dirtyNetCount() > 0) {
       parasitics.setRoutingView(&session.routing());
-      const auto dirty = session.routing().dirtyNets();
-      session.routing().updateDirtyNets(2);
-      bool any_clk = false;
-      for (ieco::NetId nid : dirty) {
-        if (!dv.isNetAlive(nid)) continue;
-        if (dv.isClockNet(nid)) {
-          if (!tv.isPropagatedClock()) continue;
-          any_clk = true;
-        }
-        parasitics.estimateNetGlobalRouteRc(nid);
-        tv.markDirtyNet(nid);
-      }
-      if (any_clk) tv.setPropagatedClock(true);
+      std::vector<ieco::NetId> refresh_nets = session.routing().dirtyNets();
+      std::vector<ieco::NetId> gr_touched;
+      session.routing().updateDirtyNets(2, &gr_touched);
+      refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+      parasitics.refreshGlobalRouteNetsRc(refresh_nets);
     }
     tv.updateIncremental();
   }
@@ -3232,20 +3224,18 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       if (pass_inserted && !pass_snap_nets.empty()) {
         pass_route_snap = session.routing().snapshotRoutes(pass_snap_nets);
       }
-      session.routing().updateDirtyNets();
-      // Keep ParasiticEstimator::cached_net_rc_ 100% synced with newly rerouted 3D GR nets!
-      bool any_pass_clk = false;
-      for (ieco::NetId dnid : pass_dirty_gr_nets) {
-        if (dv.isNetAlive(dnid)) {
-          if (dv.isClockNet(dnid)) {
-            if (!tv.isPropagatedClock()) continue;
-            any_pass_clk = true;
-          }
-          parasitics.estimateNetGlobalRouteRc(dnid);
-          tv.markDirtyNet(dnid);
-        }
-      }
-      if (any_pass_clk) tv.setPropagatedClock(true);
+      // On non-ExactEgr backends (no collateral route journaling), keep speculative
+      // pass routing at max_overflow_iters=0 so un-snapshotted neighbor nets cannot
+      // be mutated and leaked across a failed hold-pass rollback.
+      const uint32_t pass_ovf_iters =
+          (pass_inserted && !session.routing().isUsingExactEgr()) ? 0u : 10u;
+      std::vector<ieco::NetId> gr_touched;
+      session.routing().updateDirtyNets(pass_ovf_iters, &gr_touched);
+      // Keep ParasiticEstimator::cached_net_rc_ and TimingView 100% synced across ALL
+      // dirty AND collateral overflow-rerouted 3D GR nets!
+      std::vector<ieco::NetId> refresh_nets(pass_dirty_gr_nets.begin(), pass_dirty_gr_nets.end());
+      refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+      parasitics.refreshGlobalRouteNetsRc(refresh_nets);
     } else {
       parasitics.estimateAllPlacementRc();
     }
@@ -3368,13 +3358,11 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             for (ieco::NetId nid : upgraded_nets) {
               if (dv.isNetAlive(nid)) session.routing().markDirtyNet(nid);
             }
-            session.routing().updateDirtyNets(0);
-            for (ieco::NetId nid : upgraded_nets) {
-              if (dv.isNetAlive(nid)) {
-                parasitics.estimateNetGlobalRouteRc(nid);
-                tv.markDirtyNet(nid);
-              }
-            }
+            std::vector<ieco::NetId> gr_touched;
+            session.routing().updateDirtyNets(0, &gr_touched);
+            std::vector<ieco::NetId> refresh_nets(upgraded_nets.begin(), upgraded_nets.end());
+            refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+            parasitics.refreshGlobalRouteNetsRc(refresh_nets);
           } else {
             for (ieco::NetId nid : upgraded_nets) {
               if (dv.isNetAlive(nid)) {
@@ -3432,8 +3420,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       if (abacus && abacus->active()) abacus->rollbackTx();
       pass_tx.rollback();
       if (has_gr) {
+        std::vector<ieco::NetId> gr_restored;
         if (!pass_snap_nets.empty()) {
-          if (!session.routing().restoreRoutes(pass_route_snap)) {
+          if (!session.routing().restoreRoutes(pass_route_snap, &gr_restored)) {
             throw std::runtime_error("missing GR snapshot during hold rollback");
           }
           session.routing().releaseSnapshot(pass_route_snap);
@@ -3441,17 +3430,12 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         for (ieco::NetId nid = pass_pre_net_slots; nid < post_net_slots; ++nid) {
           session.routing().markDirtyNet(nid);
         }
-        session.routing().updateDirtyNets(0);
-        bool restored_clocks = false;
-        for (ieco::NetId sn : pass_snap_nets) {
-          if (dv.isNetAlive(sn)) {
-            if (dv.isClockNet(sn) && !tv.isPropagatedClock()) continue;
-            restored_clocks |= dv.isClockNet(sn);
-            parasitics.estimateNetGlobalRouteRc(sn);
-            tv.markDirtyNet(sn);
-          }
-        }
-        if (restored_clocks) tv.setPropagatedClock(true);
+        std::vector<ieco::NetId> gr_cleanup;
+        session.routing().updateDirtyNets(0, &gr_cleanup);
+        std::vector<ieco::NetId> refresh_nets = pass_snap_nets;
+        refresh_nets.insert(refresh_nets.end(), gr_restored.begin(), gr_restored.end());
+        refresh_nets.insert(refresh_nets.end(), gr_cleanup.begin(), gr_cleanup.end());
+        parasitics.refreshGlobalRouteNetsRc(refresh_nets);
       } else {
         parasitics.estimateAllPlacementRc();
       }

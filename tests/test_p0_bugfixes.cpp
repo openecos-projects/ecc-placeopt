@@ -4338,6 +4338,623 @@ set_output_delay 0.050 -clock clk [get_ports d_out]
   }
 }
 
+void testCapTable3dRcIntegrityOnRoutingUpdatesAndRollbacks() {
+  namespace fs = std::filesystem;
+  using namespace ecc_placeopt::analysis;
+  using namespace ecc_placeopt::clock;
+  using namespace ecc_placeopt::legalizer;
+  using namespace ecc_placeopt::opt;
+
+  const fs::path tmp =
+      fs::temp_directory_path() / ("test_po_t03_captbl_rc_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  auto writeText = [](const fs::path& p, const std::string& s) {
+    std::ofstream out(p);
+    check(static_cast<bool>(out), "po_t03 cannot write " + p.string());
+    out << s;
+  };
+  auto rcTreesExactEqual = [](const ieco::NetRcTree& a, const ieco::NetRcTree& b) -> bool {
+    if (a.net != b.net || a.node_pins != b.node_pins ||
+        a.node_cap_f.size() != b.node_cap_f.size() ||
+        a.segments.size() != b.segments.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.node_cap_f.size(); ++i) {
+      if (a.node_cap_f[i] != b.node_cap_f[i]) return false;
+    }
+    for (size_t i = 0; i < a.segments.size(); ++i) {
+      if (a.segments[i].u != b.segments[i].u ||
+          a.segments[i].v != b.segments[i].v ||
+          a.segments[i].resistance_ohm != b.segments[i].resistance_ohm ||
+          a.segments[i].capacitance_f != b.segments[i].capacitance_f) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  try {
+    const fs::path tlef = tmp / "tech.lef";
+    const fs::path clef = tmp / "cells.lef";
+    const fs::path lib = tmp / "cells.lib";
+    const fs::path captab = tmp / "model.captab";
+    const fs::path sdc_tight = tmp / "tight.sdc";
+    const fs::path sdc_hold = tmp / "hold.sdc";
+    const fs::path def_p = tmp / "design.def";
+    const fs::path cfg_p = tmp / "db.json";
+
+    // Low raw-LEF wire cap (~0.02 fF/um) vs high OPEN_CAPTAB wire cap (~0.24 fF/um) so any
+    // accidental 1D raw-LEF clobbering by RoutingView::updateDirtyNets / restoreRoutes is
+    // unmistakably caught by Elmore delay and SavedNetRc parity checks.
+    writeText(tlef, R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SIZE 1.000 BY 10.000 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.00001 ;
+END M1
+LAYER V12
+  TYPE CUT ;
+END V12
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.08 ;
+  CAPACITANCE CPERSQDIST 0.00001 ;
+END M2
+LAYER V23
+  TYPE CUT ;
+END V23
+LAYER M3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  RESISTANCE RPERSQ 0.06 ;
+  CAPACITANCE CPERSQDIST 0.00001 ;
+END M3
+END LIBRARY
+)");
+
+    writeText(clef, R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO DFF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.000 BY 10.000 ;
+  SITE core ;
+  PIN CK
+    DIRECTION INPUT ; USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 2.0 1.8 3.0 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 3.2 2.0 3.8 3.0 ; END
+  END Q
+END DFF_X1
+MACRO BUF_X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.000 BY 10.000 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.2 2.0 1.8 3.0 ; END
+  END Y
+END BUF_X1
+MACRO BUF_X4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.000 BY 10.000 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.2 2.0 0.8 3.0 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ; USE SIGNAL ;
+    PORT LAYER M1 ; RECT 3.2 2.0 3.8 3.0 ; END
+  END Y
+END BUF_X4
+END LIBRARY
+)");
+
+    writeText(lib, R"LIB(library(po_t03_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  pulling_resistance_unit : "1kohm";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.0;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.001, 0.2");
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition;
+    variable_2 : related_pin_transition;
+    index_1 ("0.01, 0.5");
+    index_2 ("0.01, 0.5");
+  }
+  cell(DFF_X1) {
+    area : 40.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.005; }
+    pin(D) {
+      direction : input;
+      capacitance : 0.004;
+      timing() {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+        fall_constraint(c2x2) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint(c2x2) { values("0.18, 0.18", "0.18, 0.18"); }
+        fall_constraint(c2x2) { values("0.18, 0.18", "0.18, 0.18"); }
+      }
+    }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 0.5;
+      timing() {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise(t2x2) { values("0.06, 0.50", "0.08, 0.60"); }
+        cell_fall(t2x2) { values("0.06, 0.50", "0.08, 0.60"); }
+        rise_transition(t2x2) { values("0.02, 0.20", "0.03, 0.25"); }
+        fall_transition(t2x2) { values("0.02, 0.20", "0.03, 0.25"); }
+      }
+    }
+  }
+  cell(BUF_X1) {
+    area : 20.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.025;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.14, 0.65", "0.18, 0.75"); }
+        cell_fall(t2x2) { values("0.14, 0.65", "0.18, 0.75"); }
+        rise_transition(t2x2) { values("0.03, 0.28", "0.04, 0.34"); }
+        fall_transition(t2x2) { values("0.03, 0.28", "0.04, 0.34"); }
+      }
+    }
+  }
+  cell(BUF_X4) {
+    area : 40.0;
+    pin(A) { direction : input; capacitance : 0.006; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.8;
+      timing() {
+        related_pin : "A";
+        cell_rise(t2x2) { values("0.04, 0.14", "0.05, 0.18"); }
+        cell_fall(t2x2) { values("0.04, 0.14", "0.05, 0.18"); }
+        rise_transition(t2x2) { values("0.01, 0.06", "0.02, 0.08"); }
+        fall_transition(t2x2) { values("0.01, 0.06", "0.02, 0.08"); }
+      }
+    }
+  }
+}
+)LIB");
+
+    writeText(captab, R"(FORMAT OPEN_CAPTAB 1.0
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1  0.200  0.200  0.30000  0.30000  0.35000  0.0000e+00  0.0000e+00
+  METAL M2  0.200  0.200  0.30000  0.35000  0.28000  0.0000e+00  0.0000e+00
+  METAL M3  0.200  0.200  0.35000     open  0.22000  0.0000e+00  0.0000e+00
+  VIA VIA12 M1 M2 4.00000 0.02000 0.0000e+00 0.0000e+00
+  VIA VIA23 M2 M3 3.50000 0.02000 0.0000e+00 0.0000e+00
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open   0.200  0.200  0.040000  0.000000  0.000000  0.180000
+    open   0.200    inf  0.110000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.080000  0.000000  0.160000
+    below  0.200    inf  0.000000  0.130000  0.000000  0.000000
+    above  0.200  0.200  0.020000  0.000000  0.080000  0.150000
+    above  0.200    inf  0.030000  0.000000  0.110000  0.000000
+    both   0.200  0.200  0.000000  0.070000  0.080000  0.130000
+    both   0.200    inf  0.000000  0.085000  0.095000  0.000000
+  END LAYER
+  LAYER M2
+    open   0.200  0.200  0.035000  0.000000  0.000000  0.175000
+    open   0.200    inf  0.105000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.075000  0.000000  0.155000
+    below  0.200    inf  0.000000  0.125000  0.000000  0.000000
+    above  0.200  0.200  0.015000  0.000000  0.080000  0.145000
+    above  0.200    inf  0.025000  0.000000  0.110000  0.000000
+    both   0.200  0.200  0.000000  0.070000  0.075000  0.125000
+    both   0.200    inf  0.000000  0.085000  0.090000  0.000000
+  END LAYER
+  LAYER M3
+    open   0.200  0.200  0.030000  0.000000  0.000000  0.170000
+    open   0.200    inf  0.100000  0.000000  0.000000  0.000000
+    below  0.200  0.200  0.000000  0.070000  0.000000  0.150000
+    below  0.200    inf  0.000000  0.120000  0.000000  0.000000
+  END LAYER
+END PREROUTE_CAP_TABLE
+)");
+
+    writeText(sdc_tight,
+              "create_clock -name clk -period 0.45 [get_ports clk]\n"
+              "set_input_delay 0.05 -clock clk [get_ports in_d]\n"
+              "set_output_delay 0.05 -clock clk [get_ports out_q]\n");
+    writeText(sdc_hold,
+              "create_clock -name clk -period 0.65 [get_ports clk]\n"
+              "set_input_delay 0.05 -clock clk [get_ports in_d]\n"
+              "set_output_delay 0.05 -clock clk [get_ports out_q]\n");
+
+    // Design with:
+    //  - setup path ff_l -> b1 -> b2 -> ff_c (long wire, stacked buffers, cap DRV on b2)
+    //  - direct short hold-violating path ff_h0 -> ff_h1
+    //  - parallel collateral nets col_0..col_5 sharing horizontal channel rows with n_leaf
+    writeText(def_p, R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN po_t03_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 200000 100000 ) ;
+ROW r0 core 0 0 N DO 200 BY 1 STEP 1000 0 ;
+ROW r1 core 0 10000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r2 core 0 20000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r3 core 0 30000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r4 core 0 40000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r5 core 0 50000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r6 core 0 60000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r7 core 0 70000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r8 core 0 80000 N DO 200 BY 1 STEP 1000 0 ;
+ROW r9 core 0 90000 N DO 200 BY 1 STEP 1000 0 ;
+PINS 3 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 50000 ) N ;
+  - in_d + NET in_d + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 1000 10000 ) N ;
+  - out_q + NET out_q + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 200 200 ) + FIXED ( 199000 10000 ) N ;
+END PINS
+COMPONENTS 18 ;
+  - ff_l DFF_X1 + PLACED ( 10000 10000 ) N ;
+  - b1 BUF_X1 + PLACED ( 20000 10000 ) N ;
+  - b2 BUF_X1 + PLACED ( 30000 10000 ) N ;
+  - ff_c DFF_X1 + PLACED ( 180000 10000 ) N ;
+  - ff_h0 DFF_X1 + PLACED ( 20000 80000 ) N ;
+  - ff_h1 DFF_X1 + PLACED ( 26000 80000 ) N ;
+  - c_s0 DFF_X1 + PLACED ( 10000 20000 ) N ;
+  - c_d0 DFF_X1 + PLACED ( 180000 20000 ) N ;
+  - c_s1 DFF_X1 + PLACED ( 10000 20000 ) N ;
+  - c_d1 DFF_X1 + PLACED ( 180000 20000 ) N ;
+  - c_s2 DFF_X1 + PLACED ( 10000 30000 ) N ;
+  - c_d2 DFF_X1 + PLACED ( 180000 30000 ) N ;
+  - c_s3 DFF_X1 + PLACED ( 10000 30000 ) N ;
+  - c_d3 DFF_X1 + PLACED ( 180000 30000 ) N ;
+  - c_s4 DFF_X1 + PLACED ( 10000 40000 ) N ;
+  - c_d4 DFF_X1 + PLACED ( 180000 40000 ) N ;
+  - c_s5 DFF_X1 + PLACED ( 10000 50000 ) N ;
+  - c_d5 DFF_X1 + PLACED ( 180000 50000 ) N ;
+END COMPONENTS
+NETS 13 ;
+  - clk ( PIN clk ) ( ff_l CK ) ( ff_c CK ) ( ff_h0 CK ) ( ff_h1 CK )
+        ( c_s0 CK ) ( c_d0 CK ) ( c_s1 CK ) ( c_d1 CK )
+        ( c_s2 CK ) ( c_d2 CK ) ( c_s3 CK ) ( c_d3 CK )
+        ( c_s4 CK ) ( c_d4 CK ) ( c_s5 CK ) ( c_d5 CK ) ;
+  - in_d ( PIN in_d ) ( ff_l D ) ( ff_h0 D ) ( c_s0 D ) ( c_s1 D ) ( c_s2 D ) ( c_s3 D ) ( c_s4 D ) ( c_s5 D ) ;
+  - n_root ( ff_l Q ) ( b1 A ) ;
+  - n_mid ( b1 Y ) ( b2 A ) ;
+  - n_leaf ( b2 Y ) ( ff_c D ) ;
+  - n_hold ( ff_h0 Q ) ( ff_h1 D ) ;
+  - out_q ( PIN out_q ) ( ff_c Q ) ;
+  - col_0 ( c_s0 Q ) ( c_d0 D ) ;
+  - col_1 ( c_s1 Q ) ( c_d1 D ) ;
+  - col_2 ( c_s2 Q ) ( c_d2 D ) ;
+  - col_3 ( c_s3 Q ) ( c_d3 D ) ;
+  - col_4 ( c_s4 Q ) ( c_d4 D ) ;
+  - col_5 ( c_s5 Q ) ( c_d5 D ) ;
+END NETS
+END DESIGN
+)");
+
+    writeText(cfg_p, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tlef.string() +
+                         "\",\"lef_paths\":[\"" + clef.string() + "\"],\"def_path\":\"" +
+                         def_p.string() + "\",\"lib_paths\":[\"" + lib.string() +
+                         "\"],\"sdc_path\":\"" + sdc_tight.string() + "\"}}");
+
+    auto assertFullChipCapTableParity = [&](ieco::DesignView& dv, ieco::TimingView& tv,
+                                            ParasiticEstimator& pe, bool include_clocks,
+                                            const std::string& tag) {
+      tv.updateIncremental();
+      const auto m_inc = tv.globalMetrics();
+      std::vector<SavedNetRc> inc_snaps;
+      std::vector<std::pair<ieco::PinId, float>> inc_elmores;
+      for (ieco::NetId nid = 0; nid < dv.numNetSlots(); ++nid) {
+        if (!dv.isNetAlive(nid)) continue;
+        if (!include_clocks && dv.isClockNet(nid)) continue;
+        inc_snaps.push_back(pe.snapshotNetRc(nid));
+        const ieco::PinId drv = dv.netDriverPin(nid);
+        for (ieco::PinId p : dv.netPins(nid)) {
+          if (p != drv && dv.isPinAlive(p)) {
+            inc_elmores.emplace_back(
+                p, tv.elmoreDelay(p, ieco::CornerMode::kLate, ieco::RiseFall::kRise));
+          }
+        }
+      }
+      for (const auto& s : inc_snaps) {
+        pe.estimateNetGlobalRouteRc(s.net);
+        tv.markDirtyNet(s.net);
+      }
+      if (include_clocks) tv.setPropagatedClock(true);
+      tv.updateIncremental();
+      const auto m_ref = tv.globalMetrics();
+      check(approx(m_inc.setup_wns, m_ref.setup_wns, 1e-14) &&
+                approx(m_inc.setup_tns, m_ref.setup_tns, 1e-14) &&
+                approx(m_inc.hold_wns, m_ref.hold_wns, 1e-14),
+            tag + ": incremental CapTable3D timing drifted vs full per-net CapTable3D refresh");
+      for (const auto& [pin, elm_inc] : inc_elmores) {
+        const float elm_ref = tv.elmoreDelay(pin, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(approx(elm_inc, elm_ref, 1e-14),
+              tag + ": TimingView Elmore delay drifted (raw 1D RC clobbered CapTable3D RC!)");
+      }
+      for (const auto& s : inc_snaps) {
+        const auto ref_s = pe.snapshotNetRc(s.net);
+        check(s.had_rc == ref_s.had_rc && rcTreesExactEqual(s.tree, ref_s.tree),
+              tag + ": cached SavedNetRc diverged from live 3D CapTable3D RC");
+      }
+    };
+
+    auto openSession = [&](const fs::path& sdc_path, bool use_exact_egr, bool route_clocks,
+                           uint32_t track_supply, ieco::EcoSession& sess,
+                           std::unique_ptr<ParasiticEstimator>& pe_out) {
+      ecc_placeopt_native::resetData();
+      check(ecc_placeopt_native::initConfig({cfg_p, "", ""}), "po_t03 initConfig");
+      check(ecc_placeopt_native::initTechLef(tlef), "po_t03 initTechLef");
+      check(ecc_placeopt_native::initLef({clef}), "po_t03 initLef");
+      check(ecc_placeopt_native::readDef(def_p), "po_t03 readDef");
+      check(sess.design().attachFromCurrentIdm(), "po_t03 attach IDM");
+      check(ieco::TimingView::isOpenStaAvailable(), "po_t03 requires OpenSTA");
+      ieco::OpenStaAttachConfig ocfg;
+      ocfg.max_lib_paths = {lib.string()};
+      ocfg.min_lib_paths = {lib.string()};
+      ocfg.sdc_path = sdc_path.string();
+      ocfg.top_module_name = "po_t03_top";
+      ocfg.thread_count = 1;
+      check(sess.timing().attachFromOpenSta(ocfg), "po_t03 attach OpenSTA");
+
+      ParasiticEstimatorOptions pe_opts;
+      pe_opts.captbl_file = captab;
+      pe_out = std::make_unique<ParasiticEstimator>(sess.design(), sess.timing(), nullptr, pe_opts);
+      check(pe_out->hasCapTableModel(), "po_t03 requires CapTable3DModel loaded");
+
+      ieco::RoutingConfig rcfg;
+      rcfg.use_exact_egr = use_exact_egr;
+      rcfg.route_clock_nets = route_clocks;
+      rcfg.default_track_supply = track_supply;
+      pe_out->configureRoutingRc(rcfg);
+      check(rcfg.skip_timing_rc_extract, "configureRoutingRc must set skip_timing_rc_extract=true");
+      check(sess.routing().attachFromGlobalRoute(rcfg), "po_t03 attach GR");
+      pe_out->setRoutingView(&sess.routing());
+      check(sess.routing().skipTimingRcExtract(),
+            "ParasiticEstimator::setRoutingView must enable skipTimingRcExtract()");
+      if (route_clocks) sess.timing().setPropagatedClock(true);
+      pe_out->estimateAllGlobalRouteRc();
+      if (route_clocks) sess.timing().setPropagatedClock(true);
+      sess.timing().updateIncremental();
+    };
+
+    // Subtest 1: Collateral overflow reroute + restoreRoutes preserves 3D CapTable RC (never 1D LEF)
+    for (bool use_exact_egr : {false, true}) {
+      ieco::EcoSession sess;
+      std::unique_ptr<ParasiticEstimator> pe;
+      openSession(sdc_tight, use_exact_egr, /*route_clocks=*/false, /*track_supply=*/1u, sess, pe);
+      auto& dv = sess.design();
+      auto& tv = sess.timing();
+      auto& rv = sess.routing();
+
+      const ieco::NetId col0 = dv.findNet("col_0");
+      const ieco::PinId cd0_d = dv.findInstPin(dv.findInst("c_d0"), "D");
+      const ieco::InstId b2 = dv.findInst("b2");
+      const float col0_cap3d_elm =
+          tv.elmoreDelay(cd0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      const auto col0_raw1d = ieco::extractNetRcFromSegments(dv, rv.netRouteTree(col0));
+      double sum_c_3d = 0.0, sum_c_1d = 0.0;
+      for (const auto& seg : pe->snapshotNetRc(col0).tree.segments) sum_c_3d += seg.capacitance_f;
+      for (const auto& seg : col0_raw1d.segments) sum_c_1d += seg.capacitance_f;
+      check(sum_c_3d > sum_c_1d * 3.0, "CapTable3D capacitance must clearly exceed raw 1D LEF");
+
+      std::vector<ieco::NetId> all_sig;
+      for (ieco::NetId nid = 0; nid < dv.numNetSlots(); ++nid) {
+        if (dv.isNetAlive(nid) && !dv.isClockNet(nid)) all_sig.push_back(nid);
+      }
+      auto snap = rv.snapshotRoutes(all_sig);
+      {
+        ieco::EcoTransaction tx(dv);
+        const auto loc = dv.instLocation(b2);
+        check(dv.moveInst(b2, {loc.x + 20000, 20000}, dv.instOrient(b2)), "po_t03 move b2");
+        std::vector<ieco::NetId> touched;
+        rv.updateDirtyNets(/*max_overflow_iters=*/4, &touched);
+        check(!touched.empty() && touched == rv.lastTouchedNets(),
+              "updateDirtyNets must populate sorted lastTouchedNets()");
+        // Before calling refreshGlobalRouteNetsRc, col_0's TimingView Elmore must STILL equal
+        // CapTable3D (never clobbered to raw 1D LEF even if col_0 was overflow-rerouted!).
+        tv.updateIncremental();
+        const float col0_pre_refresh_elm =
+            tv.elmoreDelay(cd0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(approx(col0_pre_refresh_elm, col0_cap3d_elm, 1e-14),
+              "skipTimingRcExtract must prevent raw 1D LEF clobbering during updateDirtyNets");
+        pe->refreshGlobalRouteNetsRc(touched);
+        assertFullChipCapTableParity(dv, tv, *pe, false, "po_t03_fwd");
+        tx.rollback();
+      }
+      std::vector<ieco::NetId> restored;
+      check(rv.restoreRoutes(snap, &restored), "po_t03 restoreRoutes");
+      rv.releaseSnapshot(snap);
+      check(!restored.empty() && restored == rv.lastTouchedNets(),
+            "restoreRoutes must populate lastTouchedNets()");
+      pe->refreshGlobalRouteNetsRc(restored);
+      assertFullChipCapTableParity(dv, tv, *pe, false, "po_t03_restore");
+      check(approx(tv.elmoreDelay(cd0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
+                   col0_cap3d_elm, 1e-14),
+            "restoreRoutes + refreshGlobalRouteNetsRc must restore exact CapTable3D Elmore delay");
+      sess.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+    }
+
+    // Subtest 2: Virtual UsefulSkew rollback (useful_skew.cpp:3139) preserves 3D CapTable clock RC
+    {
+      ieco::EcoSession sess;
+      std::unique_ptr<ParasiticEstimator> pe;
+      openSession(sdc_tight, /*use_exact_egr=*/false, /*route_clocks=*/true, /*track_supply=*/8u,
+                  sess, pe);
+      auto& dv = sess.design();
+      auto& tv = sess.timing();
+      const ieco::NetId clk_net = dv.findNet("clk");
+      const ieco::PinId ffc_ck = dv.findInstPin(dv.findInst("ff_c"), "CK");
+      const float clk_elm_before =
+          tv.elmoreDelay(ffc_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      const auto clk_rc_before = pe->snapshotNetRc(clk_net);
+      check(clk_elm_before > 1e-14f && clk_rc_before.had_rc,
+            "propagated clock net must have positive CapTable3D Elmore delay");
+
+      const auto scale = TechDesignScale::calibrate(dv, tv);
+      UsefulSkewOptions uopts;
+      uopts.enabled = true;
+      uopts.physical_buffers = false;  // Virtual skew mode -> hits useful_skew.cpp:3139 rollback
+      uopts.max_rounds = 1;
+      uopts.min_wns_gain_s = 10.0f;    // Force deterministic virtual rollback
+      uopts.parasitics = pe.get();
+      const auto ures = runDualCornerUsefulSkew(sess, scale, uopts);
+      check(ures.rounds_accepted == 0u, "virtual useful skew must roll back under 10s min_wns_gain");
+      const float clk_elm_after =
+          tv.elmoreDelay(ffc_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      const auto clk_rc_after = pe->snapshotNetRc(clk_net);
+      check(approx(clk_elm_after, clk_elm_before, 1e-14) &&
+                rcTreesExactEqual(clk_rc_before.tree, clk_rc_after.tree),
+            "virtual useful skew rollback must preserve bit-exact 3D CapTable clock RC");
+      assertFullChipCapTableParity(dv, tv, *pe, /*include_clocks=*/true, "po_t03_uskew_virt_rb");
+      sess.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+    }
+
+    // Subtest 3: runRepairHold (speculative rollback + commit) & runRepairDesign CapTable3D parity
+    {
+      ieco::EcoSession sess;
+      std::unique_ptr<ParasiticEstimator> pe;
+      openSession(sdc_hold, /*use_exact_egr=*/false, /*route_clocks=*/false, /*track_supply=*/2u,
+                  sess, pe);
+      auto& dv = sess.design();
+      auto& tv = sess.timing();
+      auto& rv = sess.routing();
+      IncrementalAbacus abacus;
+      check(abacus.init(dv), "po_t03 hold abacus init");
+      const auto scale = TechDesignScale::calibrate(dv, tv);
+
+      RepairHoldOptions hopts;
+      hopts.max_passes = 2;
+      hopts.max_buffers_per_pass = 16;
+      hopts.hold_margin_s = 0.0f;
+      hopts.setup_margin_s = 0.0f;
+      (void)runRepairHold(sess, *pe, scale, &abacus, hopts);
+      check(rv.dirtyNetCount() == 0u, "runRepairHold must leave 0 dirty GR nets");
+      assertFullChipCapTableParity(dv, tv, *pe, /*include_clocks=*/false, "po_t03_repair_hold");
+
+      RepairDesignOptions dopts;
+      dopts.max_passes = 2;
+      (void)runRepairDesign(sess, *pe, scale, &abacus, dopts);
+      check(rv.dirtyNetCount() == 0u, "runRepairDesign must leave 0 dirty GR nets");
+      assertFullChipCapTableParity(dv, tv, *pe, /*include_clocks=*/false, "po_t03_repair_design");
+      sess.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+    }
+
+    // Subtest 4: runRepeaterTreeOpt with Phase 0 bypass + dissolve + per_tree_gr_mode leaves
+    //            0 dirty GR nets and bit-exact 3D CapTable RC across every alive net!
+    for (bool use_exact_egr : {false, true}) {
+      ieco::EcoSession sess;
+      std::unique_ptr<ParasiticEstimator> pe;
+      openSession(sdc_tight, use_exact_egr, /*route_clocks=*/false, /*track_supply=*/8u, sess, pe);
+      auto& dv = sess.design();
+      auto& tv = sess.timing();
+      auto& rv = sess.routing();
+      IncrementalAbacus abacus;
+      check(abacus.init(dv), "po_t03 rto abacus init");
+      LocalConeEvaluator eval(sess, *pe, &abacus);
+      const auto scale = TechDesignScale::calibrate(dv, tv);
+      CellCandidates cands;
+      cands.build(dv, tv);
+
+      RepeaterTreeOptOptions ropts;
+      ropts.use_gr_routes = true;
+      ropts.verify_per_tree_gr = true;
+      ropts.enable_critical_branch_bypass = true;
+      ropts.enable_dissolve = true;
+      ropts.enable_in_place_polarity_swap = false;
+      ropts.enable_balanced_inv_tree = false;
+      ropts.enable_balanced_buf_tree = false;
+      ropts.enable_parallel_single = false;
+      ropts.enable_super_sink_dp = false;
+      ropts.enable_dual_polarity_vg = false;
+      ropts.check_hold = false;
+      ropts.hold_margin_s = -1.0f;
+      ropts.max_trees = 16;
+      ropts.max_commits = 8;
+      (void)runRepeaterTreeOpt(eval, scale, cands, ropts);
+      check(rv.dirtyNetCount() == 0u,
+            "per_tree_gr_mode RTO (Phase 0 + dissolve) must leave 0 dirty GR nets");
+      assertFullChipCapTableParity(dv, tv, *pe, /*include_clocks=*/false, "po_t03_rto_dissolve");
+      sess.flushAllAndDetach();
+      ecc_placeopt_native::resetData();
+    }
+
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] PO-T03 CapTable3D RC integrity on RoutingView updates & rollbacks\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4360,6 +4977,7 @@ int main() {
     testPhase2EmptyCombinationalSelectionNoOp();
     testHoldClosureFiveBugBundle();
     testAnalyticalPreProbePinCapCacheReuse();
+    testCapTable3dRcIntegrityOnRoutingUpdatesAndRollbacks();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

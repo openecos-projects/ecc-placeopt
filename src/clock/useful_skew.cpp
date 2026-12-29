@@ -569,6 +569,9 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
   auto& design = session.design();
   auto& timing = session.timing();
   if (!opts.enabled || !design.isAttached() || !timing.isAttached()) return res;
+  if (opts.parasitics && session.routing().isAttached()) {
+    opts.parasitics->setRoutingView(&session.routing());
+  }
 
   const auto before_m = timing.globalMetrics();
   res.setup_wns_before_s = before_m.setup_wns;
@@ -854,25 +857,34 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           const bool has_routing = session.routing().isAttached();
           const double ovf_before_l = has_routing ? session.routing().totalOverflow() : 0.0;
           ieco::RouteSnapshot rsnap_l;
+          std::vector<ieco::NetId> gr_touched_l;
           if (has_routing) {
             rsnap_l = session.routing().snapshotRoutes(touched_nets);
             for (ieco::NetId nid : touched_nets) {
               if (design.isNetAlive(nid)) session.routing().markDirtyNet(nid);
             }
-            session.routing().updateDirtyNets(0);
+            session.routing().updateDirtyNets(0, &gr_touched_l);
           }
-          auto refreshLaunchRc = [&] {
-            for (ieco::NetId nid : touched_nets) {
+          auto refreshLaunchRc = [&](const std::vector<ieco::NetId>& extra_nets) {
+            std::vector<ieco::NetId> all_nets = touched_nets;
+            all_nets.insert(all_nets.end(), extra_nets.begin(), extra_nets.end());
+            if (has_routing && opts.parasitics) {
+              opts.parasitics->refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+              return;
+            }
+            std::sort(all_nets.begin(), all_nets.end());
+            all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+            for (ieco::NetId nid : all_nets) {
               if (!design.isNetAlive(nid)) continue;
               if (has_routing) {
-                if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
-                else session.routing().extractNetRcToTiming(nid);
+                session.routing().extractNetRcToTiming(nid);
+                timing.markDirtyNet(nid);
               } else if (opts.parasitics) {
                 opts.parasitics->estimateNetPlacementRc(nid, true);
               }
             }
           };
-          refreshLaunchRc();
+          refreshLaunchRc(gr_touched_l);
           timing.setPropagatedClock(true);
           timing.updateIncremental();
           const auto lm_after = timing.globalMetrics();
@@ -905,11 +917,12 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           } else {
             opts.abacus->rollbackTx();
             ltx.rollback();
+            std::vector<ieco::NetId> gr_restored_l;
             if (has_routing) {
-              session.routing().restoreRoutes(rsnap_l);
+              session.routing().restoreRoutes(rsnap_l, &gr_restored_l);
               session.routing().releaseSnapshot(rsnap_l);
             }
-            refreshLaunchRc();
+            refreshLaunchRc(gr_restored_l);
             timing.setPropagatedClock(true);
             timing.updateIncremental();
           }
@@ -1050,25 +1063,34 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               const bool has_routing = session.routing().isAttached();
               const double ovf_b0 = has_routing ? session.routing().totalOverflow() : 0.0;
               ieco::RouteSnapshot bsnap;
+              std::vector<ieco::NetId> gr_touched_b;
               if (has_routing) {
                 bsnap = session.routing().snapshotRoutes(btouched);
                 for (ieco::NetId nid : btouched) {
                   if (design.isNetAlive(nid)) session.routing().markDirtyNet(nid);
                 }
-                session.routing().updateDirtyNets(0);
+                session.routing().updateDirtyNets(0, &gr_touched_b);
               }
-              auto refreshBypassRc = [&] {
-                for (ieco::NetId nid : btouched) {
+              auto refreshBypassRc = [&](const std::vector<ieco::NetId>& extra_nets) {
+                std::vector<ieco::NetId> all_nets = btouched;
+                all_nets.insert(all_nets.end(), extra_nets.begin(), extra_nets.end());
+                if (has_routing && opts.parasitics) {
+                  opts.parasitics->refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+                  return;
+                }
+                std::sort(all_nets.begin(), all_nets.end());
+                all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+                for (ieco::NetId nid : all_nets) {
                   if (!design.isNetAlive(nid)) continue;
                   if (has_routing) {
-                    if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
-                    else session.routing().extractNetRcToTiming(nid);
+                    session.routing().extractNetRcToTiming(nid);
+                    timing.markDirtyNet(nid);
                   } else if (opts.parasitics) {
                     opts.parasitics->estimateNetPlacementRc(nid, true);
                   }
                 }
               };
-              refreshBypassRc();
+              refreshBypassRc(gr_touched_b);
               timing.setPropagatedClock(true);
               timing.updateIncremental();
               const auto bm_after = timing.globalMetrics();
@@ -1099,11 +1121,12 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                           << " hold=" << bm_after.hold_wns * 1e12f << "ps\n";
               } else {
                 btx.rollback();
+                std::vector<ieco::NetId> gr_restored_b;
                 if (has_routing) {
-                  session.routing().restoreRoutes(bsnap);
+                  session.routing().restoreRoutes(bsnap, &gr_restored_b);
                   session.routing().releaseSnapshot(bsnap);
                 }
-                refreshBypassRc();
+                refreshBypassRc(gr_restored_b);
                 timing.setPropagatedClock(true);
                 timing.updateIncremental();
               }
@@ -2414,6 +2437,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           if (!created_set.count(nid)) snapshotNetRcOnce(nid);
         }
         const double ovf_before = has_routing ? session.routing().totalOverflow() : 0.0;
+        std::vector<ieco::NetId> gr_touched_round;
         if (has_routing) {
           route_snap = session.routing().snapshotRoutes(touched_nets);
           for (ieco::NetId nid : touched_nets) {
@@ -2422,20 +2446,28 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           // Strictly limit speculative trial routing to the snapshotted dirty nets
           // (max_overflow_iters=0) so overflow repair never mutates un-snapshotted
           // neighbor nets and rollback restores exact pre-round WNS/TNS/RC.
-          session.routing().updateDirtyNets(0);
+          session.routing().updateDirtyNets(0, &gr_touched_round);
         }
-        auto refreshRc = [&] {
-          for (ieco::NetId nid : touched_nets) {
+        auto refreshRc = [&](const std::vector<ieco::NetId>& extra_nets) {
+          std::vector<ieco::NetId> all_nets = touched_nets;
+          all_nets.insert(all_nets.end(), extra_nets.begin(), extra_nets.end());
+          if (has_routing && opts.parasitics) {
+            opts.parasitics->refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+            return;
+          }
+          std::sort(all_nets.begin(), all_nets.end());
+          all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+          for (ieco::NetId nid : all_nets) {
             if (!design.isNetAlive(nid)) continue;
             if (has_routing) {
-              if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
-              else session.routing().extractNetRcToTiming(nid);
+              session.routing().extractNetRcToTiming(nid);
+              timing.markDirtyNet(nid);
             } else if (opts.parasitics) {
               opts.parasitics->estimateNetPlacementRc(nid, true);
             }
           }
         };
-        refreshRc();
+        refreshRc(gr_touched_round);
         timing.setPropagatedClock(true);
         timing.updateIncremental();
         const auto after_round = timing.globalMetrics();
@@ -2865,25 +2897,34 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                   }
                 }
                 ieco::RouteSnapshot hold_route_snap;
+                std::vector<ieco::NetId> gr_touched_hold;
                 if (has_routing) {
                   hold_route_snap = session.routing().snapshotRoutes(hold_touched_nets);
                   for (ieco::NetId nid : hold_touched_nets) {
                     if (design.isNetAlive(nid)) session.routing().markDirtyNet(nid);
                   }
-                  session.routing().updateDirtyNets(0);
+                  session.routing().updateDirtyNets(0, &gr_touched_hold);
                 }
-                auto refreshHoldRc = [&] {
-                  for (ieco::NetId nid : hold_touched_nets) {
+                auto refreshHoldRc = [&](const std::vector<ieco::NetId>& extra_nets) {
+                  std::vector<ieco::NetId> all_nets = hold_touched_nets;
+                  all_nets.insert(all_nets.end(), extra_nets.begin(), extra_nets.end());
+                  if (has_routing && opts.parasitics) {
+                    opts.parasitics->refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+                    return;
+                  }
+                  std::sort(all_nets.begin(), all_nets.end());
+                  all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+                  for (ieco::NetId nid : all_nets) {
                     if (!design.isNetAlive(nid)) continue;
                     if (has_routing) {
-                      if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
-                      else session.routing().extractNetRcToTiming(nid);
+                      session.routing().extractNetRcToTiming(nid);
+                      timing.markDirtyNet(nid);
                     } else if (opts.parasitics) {
                       opts.parasitics->estimateNetPlacementRc(nid, true);
                     }
                   }
                 };
-                refreshHoldRc();
+                refreshHoldRc(gr_touched_hold);
                 timing.setPropagatedClock(true);
                 timing.updateIncremental();
                 const auto after_h = timing.globalMetrics();
@@ -2943,8 +2984,9 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                   hold_tx.rollback();
                   timing.reconcileReclaimedSlots();
                   clock_buffers.resize(clk_bufs_before_hold);
+                  std::vector<ieco::NetId> gr_restored_hold;
                   if (has_routing) {
-                    session.routing().restoreRoutes(hold_route_snap);
+                    session.routing().restoreRoutes(hold_route_snap, &gr_restored_hold);
                     session.routing().releaseSnapshot(hold_route_snap);
                   }
                   if (opts.parasitics && !hold_orig_rc_snaps.empty()) {
@@ -2954,8 +2996,18 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                         timing.markDirtyNet(rnid);
                       }
                     }
+                    if (has_routing && !gr_restored_hold.empty()) {
+                      std::vector<ieco::NetId> extra_collat;
+                      for (ieco::NetId rnid : gr_restored_hold) {
+                        if (!hold_orig_rc_snaps.count(rnid)) extra_collat.push_back(rnid);
+                      }
+                      if (!extra_collat.empty()) {
+                        opts.parasitics->refreshGlobalRouteNetsRc(extra_collat,
+                                                                  /*include_clocks=*/true);
+                      }
+                    }
                   } else {
-                    refreshHoldRc();
+                    refreshHoldRc(gr_restored_hold);
                   }
                   timing.setPropagatedClock(true);
                   timing.updateIncremental();
@@ -3033,14 +3085,15 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           if (opts.abacus && opts.abacus->active()) opts.abacus->rollbackTx();
           tx.rollback();
           timing.reconcileReclaimedSlots();
+          std::vector<ieco::NetId> gr_restored_round;
           if (has_routing) {
-            const bool restored = session.routing().restoreRoutes(route_snap);
+            const bool restored = session.routing().restoreRoutes(route_snap, &gr_restored_round);
             session.routing().releaseSnapshot(route_snap);
             if (!restored) {
               for (ieco::NetId nid : touched_nets) {
                 if (design.isNetAlive(nid)) session.routing().markDirtyNet(nid);
               }
-              session.routing().updateDirtyNets(0);
+              session.routing().updateDirtyNets(0, &gr_restored_round);
               std::clog << "[iECO-USKEW] route snapshot unavailable, rerouted touched nets\n";
               buf_cap = 0;  // The previous round's timing constraints are now stale.
             }
@@ -3052,8 +3105,17 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                 timing.markDirtyNet(rnid);
               }
             }
+            if (has_routing && !gr_restored_round.empty()) {
+              std::vector<ieco::NetId> extra_collat;
+              for (ieco::NetId rnid : gr_restored_round) {
+                if (!orig_rc_snaps.count(rnid)) extra_collat.push_back(rnid);
+              }
+              if (!extra_collat.empty()) {
+                opts.parasitics->refreshGlobalRouteNetsRc(extra_collat, /*include_clocks=*/true);
+              }
+            }
           } else {
-            refreshRc();
+            refreshRc(gr_restored_round);
           }
           timing.setPropagatedClock(true);
           timing.updateIncremental();
@@ -3085,8 +3147,8 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
     // Virtual fallback (pre-CTS / non-propagated unit tests):
     ieco::RouteSnapshot route_snap;
     const bool has_routing = session.routing().isAttached();
+    std::vector<ieco::NetId> clk_nets;
     if (has_routing) {
-      std::vector<ieco::NetId> clk_nets;
       for (uint32_t nid = 0; nid < design.numNetSlots(); ++nid) {
         if (design.isNetAlive(nid) && design.isClockNet(nid)) clk_nets.push_back(nid);
       }
@@ -3136,8 +3198,26 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         timing.setClockLatencyOffset(pin, off);
       }
       if (has_routing) {
-        session.routing().restoreRoutes(route_snap);
+        std::vector<ieco::NetId> gr_restored_virt;
+        session.routing().restoreRoutes(route_snap, &gr_restored_virt);
         session.routing().releaseSnapshot(route_snap);
+        std::vector<ieco::NetId> refresh_nets = clk_nets;
+        refresh_nets.insert(refresh_nets.end(), gr_restored_virt.begin(), gr_restored_virt.end());
+        if (opts.parasitics) {
+          opts.parasitics->refreshGlobalRouteNetsRc(refresh_nets,
+                                                    /*include_clocks=*/timing.isPropagatedClock());
+        } else {
+          std::sort(refresh_nets.begin(), refresh_nets.end());
+          refresh_nets.erase(std::unique(refresh_nets.begin(), refresh_nets.end()),
+                             refresh_nets.end());
+          for (ieco::NetId nid : refresh_nets) {
+            if (design.isNetAlive(nid) &&
+                (!design.isClockNet(nid) || timing.isPropagatedClock())) {
+              session.routing().extractNetRcToTiming(nid);
+              timing.markDirtyNet(nid);
+            }
+          }
+        }
       }
       timing.updateIncremental();
       break;
@@ -3395,20 +3475,31 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           if (!h_created_set.count(nid)) snapshotHoldRcOnce(nid);
         }
       }
+      std::vector<ieco::NetId> gr_touched_hfix;
       if (has_routing) {
         route_snap = session.routing().snapshotRoutes(touched_nets);
         for (ieco::NetId nid : touched_nets) {
           if (design.isNetAlive(nid)) session.routing().markDirtyNet(nid);
         }
-        session.routing().updateDirtyNets(0);
+        session.routing().updateDirtyNets(0, &gr_touched_hfix);
       }
-      for (ieco::NetId nid : touched_nets) {
-        if (!design.isNetAlive(nid)) continue;
-        if (has_routing) {
-          if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
-          else session.routing().extractNetRcToTiming(nid);
-        } else if (opts.parasitics) {
-          opts.parasitics->estimateNetPlacementRc(nid, true);
+      if (has_routing && opts.parasitics) {
+        std::vector<ieco::NetId> all_nets = touched_nets;
+        all_nets.insert(all_nets.end(), gr_touched_hfix.begin(), gr_touched_hfix.end());
+        opts.parasitics->refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+      } else {
+        std::vector<ieco::NetId> all_nets = touched_nets;
+        all_nets.insert(all_nets.end(), gr_touched_hfix.begin(), gr_touched_hfix.end());
+        std::sort(all_nets.begin(), all_nets.end());
+        all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+        for (ieco::NetId nid : all_nets) {
+          if (!design.isNetAlive(nid)) continue;
+          if (has_routing) {
+            session.routing().extractNetRcToTiming(nid);
+            timing.markDirtyNet(nid);
+          } else if (opts.parasitics) {
+            opts.parasitics->estimateNetPlacementRc(nid, true);
+          }
         }
       }
       timing.setPropagatedClock(true);
@@ -3446,8 +3537,9 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         opts.abacus->rollbackTx();
         htx.rollback();
         timing.reconcileReclaimedSlots();
+        std::vector<ieco::NetId> gr_restored_hfix;
         if (has_routing) {
-          session.routing().restoreRoutes(route_snap);
+          session.routing().restoreRoutes(route_snap, &gr_restored_hfix);
           session.routing().releaseSnapshot(route_snap);
         }
         if (opts.parasitics && !hold_orig_rc_snaps.empty()) {
@@ -3457,11 +3549,26 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               timing.markDirtyNet(rnid);
             }
           }
+          if (has_routing && !gr_restored_hfix.empty()) {
+            std::vector<ieco::NetId> extra_collat;
+            for (ieco::NetId rnid : gr_restored_hfix) {
+              if (!hold_orig_rc_snaps.count(rnid)) extra_collat.push_back(rnid);
+            }
+            if (!extra_collat.empty()) {
+              opts.parasitics->refreshGlobalRouteNetsRc(extra_collat, /*include_clocks=*/true);
+            }
+          }
         } else {
-          for (ieco::NetId nid : touched_nets) {
+          std::vector<ieco::NetId> all_nets = touched_nets;
+          all_nets.insert(all_nets.end(), gr_restored_hfix.begin(), gr_restored_hfix.end());
+          std::sort(all_nets.begin(), all_nets.end());
+          all_nets.erase(std::unique(all_nets.begin(), all_nets.end()), all_nets.end());
+          for (ieco::NetId nid : all_nets) {
             if (!design.isNetAlive(nid)) continue;
             if (has_routing) {
-              session.routing().extractNetRcToTiming(nid);
+              if (opts.parasitics) opts.parasitics->estimateNetGlobalRouteRc(nid);
+              else session.routing().extractNetRcToTiming(nid);
+              timing.markDirtyNet(nid);
             }
           }
         }
@@ -5705,6 +5812,7 @@ ClockGateSlewResult repairClockGateSlews(ieco::EcoSession& session,
   if (shield_buf_mid != ieco::kInvalidId) {
     const double shield_area = static_cast<double>(design.masterSize(shield_buf_mid).area());
     const bool has_routing = session.routing().isAttached();
+    if (has_routing) parasitics.setRoutingView(&session.routing());
     for (ieco::InstId iid : icg_insts) {
       if (cur_cell_area + shield_area > area_limit) break;
       ieco::PinId out_p = ieco::kInvalidId;
@@ -5763,14 +5871,18 @@ ClockGateSlewResult repairClockGateSlews(ieco::EcoSession& session,
       for (ieco::NetId an : ins.affected_nets) {
         if (design.isNetAlive(an)) trial_nets.push_back(an);
       }
+      std::vector<ieco::NetId> gr_touched_sh;
       if (has_routing) {
         route_snap = session.routing().snapshotRoutes(trial_nets);
         for (ieco::NetId an : trial_nets) session.routing().markDirtyNet(an);
-        session.routing().updateDirtyNets(0);
+        session.routing().updateDirtyNets(0, &gr_touched_sh);
       }
-      for (ieco::NetId an : trial_nets) {
-        if (has_routing) parasitics.estimateNetGlobalRouteRc(an);
-        else parasitics.estimateNetPlacementRc(an, true);
+      if (has_routing) {
+        std::vector<ieco::NetId> all_nets = trial_nets;
+        all_nets.insert(all_nets.end(), gr_touched_sh.begin(), gr_touched_sh.end());
+        parasitics.refreshGlobalRouteNetsRc(all_nets, /*include_clocks=*/true);
+      } else {
+        for (ieco::NetId an : trial_nets) parasitics.estimateNetPlacementRc(an, true);
       }
       timing.updateIncremental();
 
@@ -5802,12 +5914,22 @@ ClockGateSlewResult repairClockGateSlews(ieco::EcoSession& session,
         parasitics.eraseNetRc(ins.output_net);
         stx.rollback();
         timing.reconcileReclaimedSlots();
+        std::vector<ieco::NetId> gr_restored_sh;
         if (has_routing) {
-          session.routing().restoreRoutes(route_snap);
+          session.routing().restoreRoutes(route_snap, &gr_restored_sh);
           session.routing().releaseSnapshot(route_snap);
         }
         parasitics.restoreNetRc(rc_snap);
         timing.markDirtyNet(nid);
+        if (has_routing && !gr_restored_sh.empty()) {
+          std::vector<ieco::NetId> extra_collat;
+          for (ieco::NetId rn : gr_restored_sh) {
+            if (rn != nid) extra_collat.push_back(rn);
+          }
+          if (!extra_collat.empty()) {
+            parasitics.refreshGlobalRouteNetsRc(extra_collat, /*include_clocks=*/true);
+          }
+        }
         timing.updateIncremental();
       }
     }

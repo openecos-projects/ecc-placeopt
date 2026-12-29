@@ -121,10 +121,11 @@ void cost_matrix_construction(const DetailedPlaceDBType& db, IndependentSetMatch
                         {
                             T xxl = target_x;
                             T yyl = target_y;
+                            T py = db.pin_offset_y_at(node_pin_id, node_id, yyl);
                             T bxl = std::min(box.xl, xxl+db.pin_offset_x[node_pin_id]);
                             T bxh = std::max(box.xh, xxl+db.pin_offset_x[node_pin_id]);
-                            T byl = std::min(box.yl, yyl+db.pin_offset_y[node_pin_id]);
-                            T byh = std::max(box.yh, yyl+db.pin_offset_y[node_pin_id]);
+                            T byl = std::min(box.yl, yyl+py);
+                            T byh = std::max(box.yh, yyl+py);
                             target_hpwl += (double)db.net_weight(net_id) * ((double)(bxh-bxl) + (double)(byh-byl)); 
                         }
                     }

@@ -127,6 +127,8 @@ void independentSetMatchingCPULauncher(DetailedPlaceDB<T> db, int batch_size,
                          cost_matrix_construction_time = 0, hungarian_time = 0,
                          apply_solution_time = 0;
 
+  db.sync_all_row_parity();
+
   std::vector<T> hpwls(max_iters + 1);
   hpwls.at(0) = db.compute_total_objective();
   dreamplacePrint(kINFO, "initial hpwl %g\n", hpwls.at(0));
@@ -301,7 +303,9 @@ at::Tensor independent_set_matching_forward(
     int batch_size, int set_size, int max_iters, at::Tensor net_weights,
     at::Tensor node_max_disp, at::Tensor flat_node2star_pair_start,
     at::Tensor star_pair_self_pin, at::Tensor star_pair_other_pin,
-    at::Tensor star_pair_a, at::Tensor star_pair_b) {
+    at::Tensor star_pair_a, at::Tensor star_pair_b,
+    at::Tensor row_is_fs = at::Tensor(),
+    at::Tensor node_is_fs = at::Tensor()) {
   CHECK_FLAT_CPU(init_pos);
   CHECK_EVEN(init_pos);
   CHECK_CONTIGUOUS(init_pos);
@@ -321,7 +325,8 @@ at::Tensor independent_set_matching_forward(
             net_mask, net_weights, xl, yl, xh, yh, site_width, row_height,
             num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs,
             num_filler_nodes, node_max_disp, flat_node2star_pair_start,
-            star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b);
+            star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b,
+            row_is_fs, node_is_fs);
         independentSetMatchingCPULauncher<scalar_t>(
             db, batch_size, set_size, max_iters, at::get_num_threads());
       });

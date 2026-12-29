@@ -368,6 +368,24 @@ target_link_libraries(test_detailed_place_star_tdp PRIVATE ecc_placeopt_core)
 set_target_properties(test_detailed_place_star_tdp PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME detailed_place_star_tdp COMMAND test_detailed_place_star_tdp)
 
+add_executable(test_row_parity_pin_flip ops/test_row_parity_pin_flip.cpp)
+target_link_libraries(test_row_parity_pin_flip PRIVATE ecc_placeopt_core)
+set_target_properties(test_row_parity_pin_flip PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME row_parity_pin_flip COMMAND test_row_parity_pin_flip)
+add_test(NAME no_python_runtime_row_parity_pin_flip
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_row_parity_pin_flip>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_global_swap_serial_parity ops/test_global_swap_serial_parity.cpp)
+target_include_directories(test_global_swap_serial_parity PRIVATE ${PROJECT_SOURCE_DIR}/src/ops)
+target_link_libraries(test_global_swap_serial_parity PRIVATE global_swap_cpp)
+add_test(NAME global_swap_serial_parity COMMAND test_global_swap_serial_parity)
+
+add_executable(test_ism_sequential_parity ops/test_ism_sequential_parity.cpp)
+target_include_directories(test_ism_sequential_parity PRIVATE ${PROJECT_SOURCE_DIR}/src/ops)
+target_link_libraries(test_ism_sequential_parity PRIVATE independent_set_matching_sequential_cpp)
+add_test(NAME ism_sequential_parity COMMAND test_ism_sequential_parity)
+
 # Op wrappers (P3.3), ported from dreamplace:tests/ops/*_unittest.py.
 foreach(op IN ITEMS pin_pos hpwl weighted_average_wirelength logsumexp_wirelength steiner_topo rc_timing gr_parasitics)
   add_executable(test_${op} ops/${op}/test_${op}.cpp)

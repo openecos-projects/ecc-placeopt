@@ -40,19 +40,21 @@ int globalSwapCPULauncher(DetailedPlaceDB<T> db, int max_iters) {
           int net_pin_id = db.flat_net2pin_map[net2pin_id];
           int other_node_id = db.pin2node_map[net_pin_id];
           if (other_node_id == node_id) {
+            T py = db.pin_offset_y_at(net_pin_id, node_id, node_yl);
             box.xl = std::min(box.xl, node_xl + db.pin_offset_x[net_pin_id]);
             box.xh = std::max(box.xh, node_xl + db.pin_offset_x[net_pin_id]);
-            box.yl = std::min(box.yl, node_yl + db.pin_offset_y[net_pin_id]);
-            box.yh = std::max(box.yh, node_yl + db.pin_offset_y[net_pin_id]);
+            box.yl = std::min(box.yl, node_yl + py);
+            box.yh = std::max(box.yh, node_yl + py);
           } else if (other_node_id == target_node_id) {
+            T py = db.pin_offset_y_at(net_pin_id, target_node_id, target_node_yl);
             box.xl =
                 std::min(box.xl, target_node_xl + db.pin_offset_x[net_pin_id]);
             box.xh =
                 std::max(box.xh, target_node_xl + db.pin_offset_x[net_pin_id]);
             box.yl =
-                std::min(box.yl, target_node_yl + db.pin_offset_y[net_pin_id]);
+                std::min(box.yl, target_node_yl + py);
             box.yh =
-                std::max(box.yh, target_node_yl + db.pin_offset_y[net_pin_id]);
+                std::max(box.yh, target_node_yl + py);
           } else {
             box.xl = std::min(
                 box.xl, db.x[other_node_id] + db.pin_offset_x[net_pin_id]);
@@ -91,14 +93,15 @@ int globalSwapCPULauncher(DetailedPlaceDB<T> db, int max_iters) {
             // box.yl = std::min(box.yl, node_yl+db.pin_offset_y[net_pin_id]);
             // box.yh = std::max(box.yh, node_yl+db.pin_offset_y[net_pin_id]);
           } else if (other_node_id == target_node_id) {
+            T py = db.pin_offset_y_at(net_pin_id, target_node_id, target_node_yl);
             box.xl =
                 std::min(box.xl, target_node_xl + db.pin_offset_x[net_pin_id]);
             box.xh =
                 std::max(box.xh, target_node_xl + db.pin_offset_x[net_pin_id]);
             box.yl =
-                std::min(box.yl, target_node_yl + db.pin_offset_y[net_pin_id]);
+                std::min(box.yl, target_node_yl + py);
             box.yh =
-                std::max(box.yh, target_node_yl + db.pin_offset_y[net_pin_id]);
+                std::max(box.yh, target_node_yl + py);
           } else {
             box.xl = std::min(
                 box.xl, db.x[other_node_id] + db.pin_offset_x[net_pin_id]);
@@ -282,6 +285,8 @@ int globalSwapCPULauncher(DetailedPlaceDB<T> db, int max_iters) {
   int apply_solution_runs = 0;
   CPUTimer::hr_clock_rep iter_time_start, iter_time_stop;
 
+  db.sync_all_row_parity();
+
   // count number of movement
   int num_moved = 0;
   std::vector<T> hpwls(max_iters + 1);
@@ -455,6 +460,8 @@ int globalSwapCPULauncher(DetailedPlaceDB<T> db, int max_iters) {
         db.y[best_cand.node_id] = best_cand.node_yl;
         db.x[best_cand.target_node_id] = best_cand.target_node_xl;
         db.y[best_cand.target_node_id] = best_cand.target_node_yl;
+        db.sync_node_row_parity(best_cand.node_id, best_cand.node_yl);
+        db.sync_node_row_parity(best_cand.target_node_id, best_cand.target_node_yl);
         std::swap(
             row2node_map[row_id][node2row2node_index_map[best_cand.node_id]],
             row2node_map[target_node_row_id]
@@ -528,7 +535,8 @@ at::Tensor global_swap_forward(
     int max_iters, at::Tensor net_weights, at::Tensor node_max_disp,
     at::Tensor flat_node2star_pair_start, at::Tensor star_pair_self_pin,
     at::Tensor star_pair_other_pin, at::Tensor star_pair_a,
-    at::Tensor star_pair_b) {
+    at::Tensor star_pair_b, at::Tensor row_is_fs = at::Tensor(),
+    at::Tensor node_is_fs = at::Tensor()) {
   CHECK_FLAT_CPU(init_pos);
   CHECK_EVEN(init_pos);
   CHECK_CONTIGUOUS(init_pos);
@@ -547,7 +555,8 @@ at::Tensor global_swap_forward(
         net_mask, net_weights, xl, yl, xh, yh, site_width, row_height,
         num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs,
         num_filler_nodes, node_max_disp, flat_node2star_pair_start,
-        star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b);
+        star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b,
+        row_is_fs, node_is_fs);
     globalSwapCPULauncher(db, max_iters);
   });
   total_time_stop = CPUTimer::getGlobaltime();

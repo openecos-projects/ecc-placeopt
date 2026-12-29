@@ -1392,10 +1392,121 @@ torch::Tensor run_ordinary_legalize(const MacroPlaceDB& placedb, const PlaceData
   return finish(pos3);
 }
 
+int64_t sync_row_parity_pin_offsets(const MacroPlaceDB& placedb,
+                                    PlaceDataCollection& data,
+                                    const torch::Tensor& pos,
+                                    MacroPlaceDB* mutable_placedb) {
+  torch::NoGradGuard no_grad;
+  const int64_t num_nodes = placedb.num_nodes();
+  const int64_t num_mov = placedb.num_movable_nodes();
+  if (num_mov <= 0 || num_nodes <= 0 || placedb.row_height <= 0.0) return 0;
+  if (!pos.defined() || pos.numel() < 2 * num_nodes || !data.geom.pin_offset_y.defined()) return 0;
+
+  if (!data.geom.row_is_fs.defined() || data.geom.row_is_fs.numel() == 0) {
+    if (placedb.row_is_fs.empty()) return 0;
+    auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(data.geom.pin_offset_y.device());
+    data.geom.row_is_fs = torch::from_blob(
+        const_cast<uint8_t*>(placedb.row_is_fs.data()),
+        {static_cast<int64_t>(placedb.row_is_fs.size())},
+        torch::kUInt8).clone().to(opts_u8);
+  }
+  if (!data.geom.node_is_fs.defined() || data.geom.node_is_fs.numel() < num_mov) {
+    std::vector<uint8_t> init_fs(static_cast<size_t>(num_mov), 0);
+    const size_t n_copy = std::min(init_fs.size(), placedb.node_is_fs.size());
+    for (size_t i = 0; i < n_copy; ++i) init_fs[i] = placedb.node_is_fs[i];
+    auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(data.geom.pin_offset_y.device());
+    data.geom.node_is_fs = torch::from_blob(
+        init_fs.data(), {num_mov}, torch::kUInt8).clone().to(opts_u8);
+  }
+
+  const auto row_fs_cpu = data.geom.row_is_fs.detach().to(torch::kCPU, torch::kUInt8).contiguous();
+  const int64_t num_rows = row_fs_cpu.numel();
+  if (num_rows <= 0) return 0;
+
+  auto node_fs_cpu = data.geom.node_is_fs.detach().to(torch::kCPU, torch::kUInt8).clone().contiguous();
+  const auto pos_cpu = pos.detach().to(torch::kCPU, torch::kFloat64).contiguous();
+  const auto sy_cpu = data.geom.node_size_y.detach().to(torch::kCPU, torch::kFloat64).contiguous();
+  auto poy_cpu = data.geom.pin_offset_y.detach().to(torch::kCPU, torch::kFloat64).clone().contiguous();
+  const auto fn2p_cpu = data.conn.flat_node2pin_map.detach().to(torch::kCPU, torch::kInt64).contiguous();
+  const auto fn2ps_cpu = data.conn.flat_node2pin_start_map.detach().to(torch::kCPU, torch::kInt64).contiguous();
+
+  const uint8_t* row_fs = row_fs_cpu.data_ptr<uint8_t>();
+  uint8_t* node_fs = node_fs_cpu.data_ptr<uint8_t>();
+  const double* py = pos_cpu.data_ptr<double>() + num_nodes;
+  const double* sy = sy_cpu.data_ptr<double>();
+  double* poy = poy_cpu.data_ptr<double>();
+  const int64_t* fn2p = fn2p_cpu.data_ptr<int64_t>();
+  const int64_t* fn2ps = fn2ps_cpu.data_ptr<int64_t>();
+  const int64_t num_pins = poy_cpu.numel();
+  const double yl = static_cast<double>(placedb.yl);
+  const double rh = static_cast<double>(placedb.row_height);
+
+  int64_t flipped_cells = 0;
+  for (int64_t u = 0; u < num_mov; ++u) {
+    if (static_cast<size_t>(u) < placedb.movable_macro_mask.size()
+        && placedb.movable_macro_mask[static_cast<size_t>(u)]) {
+      continue;
+    }
+    if (static_cast<size_t>(u) < placedb.node_is_hard_macro.size()
+        && placedb.node_is_hard_macro[static_cast<size_t>(u)]) {
+      continue;
+    }
+    if (std::abs(sy[u] - rh) > 1e-3 * rh) continue;
+    const int64_t r = std::clamp<int64_t>(
+        static_cast<int64_t>(std::llround((py[u] - yl) / rh)), 0, num_rows - 1);
+    const uint8_t target_fs = row_fs[r];
+    if (target_fs != node_fs[u]) {
+      const double h = sy[u];
+      for (int64_t k = fn2ps[u]; k < fn2ps[u + 1]; ++k) {
+        const int64_t p = fn2p[k];
+        if (p >= 0 && p < num_pins) {
+          poy[p] = h - poy[p];
+        }
+      }
+      node_fs[u] = target_fs;
+      ++flipped_cells;
+    }
+  }
+
+  if (flipped_cells > 0) {
+    data.geom.pin_offset_y.copy_(poy_cpu.to(data.geom.pin_offset_y.options()));
+    data.geom.node_is_fs.copy_(node_fs_cpu.to(data.geom.node_is_fs.options()));
+  }
+  if (data.geom.original_pin_offset_y.defined()
+      && data.geom.original_pin_offset_y.numel() == data.geom.pin_offset_y.numel()) {
+    bool uninflated_y = true;
+    if (data.geom.original_node_size_y.defined()
+        && data.geom.original_node_size_y.numel() >= num_mov) {
+      const double max_dy = (data.geom.node_size_y.slice(0, 0, num_mov)
+                             - data.geom.original_node_size_y.slice(0, 0, num_mov))
+                                .abs().max().item<double>();
+      uninflated_y = (max_dy <= 1e-5 * rh);
+    }
+    if (uninflated_y) {
+      data.geom.original_pin_offset_y.copy_(data.geom.pin_offset_y);
+    }
+  }
+  if (mutable_placedb != nullptr) {
+    if (static_cast<int64_t>(mutable_placedb->pin_offset_y.size()) == num_pins) {
+      for (int64_t p = 0; p < num_pins; ++p) {
+        mutable_placedb->pin_offset_y[static_cast<size_t>(p)] = static_cast<MacroPlaceDB::Real>(poy[p]);
+      }
+    }
+    if (static_cast<int64_t>(mutable_placedb->node_is_fs.size()) < num_mov) {
+      mutable_placedb->node_is_fs.resize(static_cast<size_t>(std::max<int64_t>(num_mov, mutable_placedb->num_physical_nodes)), 0);
+    }
+    for (int64_t u = 0; u < num_mov; ++u) {
+      mutable_placedb->node_is_fs[static_cast<size_t>(u)] = node_fs[u];
+    }
+  }
+  return flipped_cells;
+}
+
 torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-                                     const PlaceDataCollection& data, const ops::LegalityCheck& check_op,
+                                     PlaceDataCollection& data, const ops::LegalityCheck& check_op,
                                      const torch::Tensor& pos,
                                      const flows::DetailedPlaceGuidanceFn& guidance_fn) {
+  sync_row_parity_pin_offsets(placedb, data, pos);
   auto make_args = [&](int64_t num_bins_x, int64_t num_bins_y) {
     return ops::DetailedPlaceArgs{data.geom.node_size_x,
                                   data.geom.node_size_y,
@@ -1421,7 +1532,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                                   num_bins_y,
                                   placedb.num_movable_nodes(),
                                   placedb.num_terminal_NIs,
-                                  placedb.num_filler_nodes};
+                                  placedb.num_filler_nodes,
+                                  data.geom.row_is_fs,
+                                  data.geom.node_is_fs};
   };
   ops::GlobalSwap gs(make_args(placedb.num_bins_x / 2, placedb.num_bins_y / 2), 256, 2, "concurrent");
   ops::KReorder kr(make_args(placedb.num_bins_x, placedb.num_bins_y), 4, 2);
@@ -1473,16 +1586,24 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
     const bool need_cpu_fallback =
         cur_pos.is_cuda() && g && g->star_pairs && g->star_pairs->defined();
     if (!need_cpu_fallback) {
-      return op(cur_pos, scale_factor, g ? &*g : nullptr);
+      auto out = op(cur_pos, scale_factor, g ? &*g : nullptr);
+      sync_row_parity_pin_offsets(placedb, data, out);
+      return out;
     }
     ensure_cpu_ops();
+    cpu_op_ptr->args.pin_offset_y.copy_(data.geom.pin_offset_y.detach().to(torch::kCPU));
+    if (cpu_op_ptr->args.node_is_fs.defined() && data.geom.node_is_fs.defined()) {
+      cpu_op_ptr->args.node_is_fs.copy_(data.geom.node_is_fs.detach().to(torch::kCPU));
+    }
     ops::DetailedPlaceGuidance cpu_g;
     if (g->net_weights.defined()) cpu_g.net_weights = g->net_weights.detach().to(torch::kCPU).contiguous();
     if (g->node_max_disp.defined()) cpu_g.node_max_disp = g->node_max_disp.detach().to(torch::kCPU).contiguous();
     if (g->star_pairs && g->star_pairs->defined()) cpu_g.star_pairs = g->star_pairs->to(torch::kCPU);
     auto cpu_pos = cur_pos.detach().to(torch::kCPU).clone().contiguous();
     auto cpu_out = (*cpu_op_ptr)(cpu_pos, scale_factor, &cpu_g);
-    return cpu_out.to(cur_pos.device()).contiguous();
+    auto out = cpu_out.to(cur_pos.device()).contiguous();
+    sync_row_parity_pin_offsets(placedb, data, out);
+    return out;
   };
 
   const int64_t num_dp_iters = std::max<int64_t>(1, cfg.gp.detailed_place_iters);
@@ -1566,6 +1687,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   << " ps, tns " << pre_ism_timing->second << " -> " << post_ism_timing->second
                   << " ps); rolling back ISM to post-KR\n";
         pos1 = pos_after_kr;
+        sync_row_parity_pin_offsets(placedb, data, pos1);
         g_gs_kr = guidance_fn(pos1, "iter" + std::to_string(dp_iter) + "_post_ism_rollback");
         pre_gs_timing = flows::last_detailed_place_eval_wns_tns();
         if (pre_gs_timing && pos_before_kr1.defined() &&
@@ -1575,6 +1697,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     << " KR1 also regressed timing (wns " << pre_ism_timing->first << " -> " << pre_gs_timing->first
                     << " ps); rolling back to pre-KR\n";
           pos1 = pos_before_kr1;
+          sync_row_parity_pin_offsets(placedb, data, pos1);
           g_gs_kr = g_kr_ism;
           pre_gs_timing = pre_ism_timing;
         }
@@ -1609,6 +1732,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   << " GS(star_pairs) regressed timing (wns " << pre_gs_timing->first << " -> " << post_gs_timing->first
                   << " ps, tns " << pre_gs_timing->second << " -> " << post_gs_timing->second
                   << " ps); retrying GS with net_weights only\n";
+        sync_row_parity_pin_offsets(placedb, data, pos_before_gs);
         auto cand_pos = run_stage(gs, nullptr, pos_before_gs, g_kr2_nw);
         if (check_op(cand_pos)) {
           (void)guidance_fn(cand_pos, "iter" + std::to_string(dp_iter) + "_post_gs_nw");
@@ -1619,9 +1743,11 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
             update_best(pos1, nw_timing->first, nw_timing->second);
           } else {
             pos1 = pos_before_gs;
+            sync_row_parity_pin_offsets(placedb, data, pos1);
           }
         } else {
           pos1 = pos_before_gs;
+          sync_row_parity_pin_offsets(placedb, data, pos1);
         }
       } else if (post_gs_timing) {
         update_best(pos1, post_gs_timing->first, post_gs_timing->second);
@@ -1645,6 +1771,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 << pre_hop_timing->first << " -> " << best_wns << " ps, tns "
                 << pre_hop_timing->second << " -> " << best_tns << " ps)\n";
       pos1 = best_pos;
+      sync_row_parity_pin_offsets(placedb, data, pos1);
       g_hop = guidance_fn(pos1, "pre_crit_hop_compact");
       pre_hop_timing = flows::last_detailed_place_eval_wns_tns();
     }
@@ -1662,6 +1789,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
       const double rh = static_cast<double>(placedb.row_height);
       const int64_t nrows = static_cast<int64_t>(std::floor((yh - yl) / rh + 1e-6));
       if (nrows > 0 && num_mov > 0) {
+        sync_row_parity_pin_offsets(placedb, data, pos1);
         auto work = pos1.detach().to(torch::kCPU, torch::kFloat64).clone().contiguous();
         double* wx_pos = work.data_ptr<double>();
         double* wy_pos = wx_pos + num_nodes;
@@ -1690,7 +1818,63 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
         const int64_t nw_len = nw_t.defined() ? nw_t.numel() : 0;
         const int64_t num_nets = fnet2ps_t.numel() - 1;
         const double* pox = pox_t.data_ptr<double>();
-        const double* poy = poy_t.data_ptr<double>();
+        const int64_t num_pins_hop = poy_t.numel();
+        std::vector<double> base_poy(poy_t.data_ptr<double>(), poy_t.data_ptr<double>() + num_pins_hop);
+        std::vector<uint8_t> row_fs_vec;
+        std::vector<uint8_t> base_is_fs(static_cast<size_t>(num_mov), 0);
+        if (data.geom.row_is_fs.defined() && data.geom.row_is_fs.numel() > 0) {
+          const auto rfs_cpu = data.geom.row_is_fs.detach().to(torch::kCPU, torch::kUInt8).contiguous();
+          row_fs_vec.assign(rfs_cpu.data_ptr<uint8_t>(), rfs_cpu.data_ptr<uint8_t>() + rfs_cpu.numel());
+          if (data.geom.node_is_fs.defined() && data.geom.node_is_fs.numel() >= num_mov) {
+            const auto nfs_cpu = data.geom.node_is_fs.detach().to(torch::kCPU, torch::kUInt8).contiguous();
+            std::copy_n(nfs_cpu.data_ptr<uint8_t>(), static_cast<size_t>(num_mov), base_is_fs.begin());
+          }
+        }
+        const bool has_row_parity = !row_fs_vec.empty();
+        auto row_flip_of_y = [&](double yy) -> uint8_t {
+          if (!has_row_parity) return 0;
+          const int64_t r = std::clamp<int64_t>(
+              static_cast<int64_t>(std::llround((yy - yl) / rh)),
+              0, static_cast<int64_t>(row_fs_vec.size()) - 1);
+          return row_fs_vec[static_cast<size_t>(r)];
+        };
+        auto is_flip_eligible = [&](int64_t u) -> bool {
+          if (!has_row_parity || u < 0 || u >= num_mov) return false;
+          if (static_cast<size_t>(u) < placedb.movable_macro_mask.size()
+              && placedb.movable_macro_mask[static_cast<size_t>(u)]) {
+            return false;
+          }
+          if (static_cast<size_t>(u) < placedb.node_is_hard_macro.size()
+              && placedb.node_is_hard_macro[static_cast<size_t>(u)]) {
+            return false;
+          }
+          return std::abs(sy_ptr[u] - rh) <= 1e-3 * rh;
+        };
+        auto eff_poy = [&](int64_t pin, int64_t node, double cand_y,
+                           const std::vector<double>& cur_poy,
+                           const std::vector<uint8_t>& cur_fs) -> double {
+          const double py = cur_poy[static_cast<size_t>(pin)];
+          if (is_flip_eligible(node) && row_flip_of_y(cand_y) != cur_fs[static_cast<size_t>(node)]) {
+            return sy_ptr[node] - py;
+          }
+          return py;
+        };
+        auto commit_node_parity = [&](int64_t node, double new_y,
+                                      std::vector<double>& cur_poy,
+                                      std::vector<uint8_t>& cur_fs) {
+          if (!is_flip_eligible(node)) return;
+          const uint8_t target_fs = row_flip_of_y(new_y);
+          if (target_fs != cur_fs[static_cast<size_t>(node)]) {
+            const double h = sy_ptr[node];
+            for (int64_t k = fn2ps[node]; k < fn2ps[node + 1]; ++k) {
+              const int64_t p = fn2p[k];
+              if (p >= 0 && p < num_pins_hop) {
+                cur_poy[static_cast<size_t>(p)] = h - cur_poy[static_cast<size_t>(p)];
+              }
+            }
+            cur_fs[static_cast<size_t>(node)] = target_fs;
+          }
+        };
 
         auto sp_ns_t = g_hop->star_pairs->node_start.detach().to(torch::kCPU, torch::kInt64).contiguous();
         auto sp_sp_t = g_hop->star_pairs->self_pin.detach().to(torch::kCPU, torch::kInt64).contiguous();
@@ -1814,7 +1998,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
             const int64_t on = p2n[op];
             if (on == u || on < 0 || on >= num_nodes) continue;
             const double d = std::abs((wx_pos[u] + pox[sp]) - (wx_pos[on] + pox[op])) +
-                             std::abs((wy_pos[u] + poy[sp]) - (wy_pos[on] + poy[op]));
+                             std::abs((wy_pos[u] + base_poy[static_cast<size_t>(sp)]) - (wy_pos[on] + base_poy[static_cast<size_t>(op)]));
             if (d > max_hop) max_hop = d;
             if ((sp_a_direct && sp_a_direct[idx] > 0.0) || sp_b[idx] > 0.0) has_direct_crit = true;
             cost_u += sp_a[idx] * d + sp_b[idx] * d * d;
@@ -1865,7 +2049,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
 
         auto run_wave_subset = [&](size_t beg, size_t end,
                                    torch::Tensor& trial_work,
-                                   std::vector<std::vector<RowCell>>& trial_rows) -> int64_t {
+                                   std::vector<std::vector<RowCell>>& trial_rows,
+                                   std::vector<double>& trial_poy,
+                                   std::vector<uint8_t>& trial_fs) -> int64_t {
           double* twx = trial_work.data_ptr<double>();
           double* twy = twx + num_nodes;
           auto t_eval_star = [&](int64_t u, double ux, double uy) -> double {
@@ -1874,8 +2060,10 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
               const int64_t sp = sp_sp[idx], op = sp_op[idx];
               const int64_t on = p2n[op];
               if (on == u || on < 0 || on >= num_nodes) continue;
+              const double sp_y = eff_poy(sp, u, uy, trial_poy, trial_fs);
+              const double op_y = trial_poy[static_cast<size_t>(op)];
               const double dist = std::abs((ux + pox[sp]) - (twx[on] + pox[op])) +
-                                  std::abs((uy + poy[sp]) - (twy[on] + poy[op]));
+                                  std::abs((uy + sp_y) - (twy[on] + op_y));
               c += sp_a[idx] * dist + sp_b[idx] * dist * dist;
             }
             return c;
@@ -1897,8 +2085,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 const int64_t q = fnet2p[j];
                 const int64_t on = p2n[q];
                 if (on < 0 || on >= num_nodes) continue;
+                const double cand_y = (on == u ? uy : twy[on]);
                 const double px = (on == u ? ux : twx[on]) + pox[q];
-                const double py = (on == u ? uy : twy[on]) + poy[q];
+                const double py = cand_y + eff_poy(q, on, cand_y, trial_poy, trial_fs);
                 if (px < xlo) xlo = px;
                 if (px > xhi) xhi = px;
                 if (py < ylo) ylo = py;
@@ -1928,7 +2117,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 const int64_t on = p2n[op];
                 if (on == u || on < 0 || on >= num_nodes) continue;
                 const double tx = twx[on] + pox[op] - pox[sp];
-                const double ty = twy[on] + poy[op] - poy[sp];
+                const double ty = twy[on] + trial_poy[static_cast<size_t>(op)] - trial_poy[static_cast<size_t>(sp)];
                 const double d = std::abs(ux0 - tx) + std::abs(uy0 - ty);
                 const double w = std::max(1e-9, sp_a[idx] + 2.0 * sp_b[idx] * d);
                 xs_w.emplace_back(tx, w);
@@ -1981,7 +2170,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     const int64_t on = p2n[q];
                     if (on < 0 || on >= num_nodes) continue;
                     const double px = (on == u ? ux0 : twx[on]) + pox[q];
-                    const double py = (on == u ? uy0 : twy[on]) + poy[q];
+                    const double py = (on == u ? uy0 : twy[on]) + trial_poy[static_cast<size_t>(q)];
                     if (px < xlo) xlo = px;
                     if (px > xhi) xhi = px;
                     if (py < ylo) ylo = py;
@@ -2000,8 +2189,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     const int64_t q = fnet2p[j];
                     const int64_t on = p2n[q];
                     if (on < 0 || on >= num_nodes) continue;
+                    const double cy = (on == u ? cand_y : twy[on]);
                     const double px = (on == u ? cand_x : twx[on]) + pox[q];
-                    const double py = (on == u ? cand_y : twy[on]) + poy[q];
+                    const double py = cy + eff_poy(q, on, cy, trial_poy, trial_fs);
                     if (px < xlo) xlo = px;
                     if (px > xhi) xhi = px;
                     if (py < ylo) ylo = py;
@@ -2111,6 +2301,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   new_rc.insert(it, elem);
                   twx[u] = best_ux;
                   twy[u] = new_uy;
+                  commit_node_parity(u, new_uy, trial_poy, trial_fs);
                 } else {
                   const int64_t kv = find_row_slot(trial_rows, best_r, best_v);
                   if (kv < 0) continue;
@@ -2121,6 +2312,8 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   twy[u] = new_uy;
                   twx[best_v] = best_vx;
                   twy[best_v] = uy0;
+                  commit_node_parity(u, new_uy, trial_poy, trial_fs);
+                  commit_node_parity(best_v, uy0, trial_poy, trial_fs);
                 }
                 ++sweep_moves;
                 ++moves;
@@ -2139,11 +2332,14 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
           if (beg >= end) return 0;
           auto trial_work = work.clone();
           auto trial_rows = row_cells;
-          const int64_t w_moves = run_wave_subset(beg, end, trial_work, trial_rows);
+          auto trial_poy = base_poy;
+          auto trial_fs = base_is_fs;
+          const int64_t w_moves = run_wave_subset(beg, end, trial_work, trial_rows, trial_poy, trial_fs);
           if (w_moves == 0) return 0;
           attempted_hops += w_moves;
           auto cand_pos = trial_work.to(pos1.options());
           if (check_op(cand_pos)) {
+            sync_row_parity_pin_offsets(placedb, data, cand_pos);
             (void)guidance_fn(cand_pos, "post_crit_hop_wave");
             const auto post_t = flows::last_detailed_place_eval_wns_tns();
             const double tns_tol = std::max(50.0, 0.02 * std::abs(cur_tns));
@@ -2155,6 +2351,8 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
             if (wave_ok) {
               work = std::move(trial_work);
               row_cells = std::move(trial_rows);
+              base_poy = std::move(trial_poy);
+              base_is_fs = std::move(trial_fs);
               pos1 = cand_pos;
               cur_wns = post_t->first;
               cur_tns = post_t->second;
@@ -2163,6 +2361,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
               ++accepted_waves;
               return 1;
             }
+            sync_row_parity_pin_offsets(placedb, data, pos1);
           }
           ++rejected_waves;
           return -1;
@@ -2282,7 +2481,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 const int64_t on = p2n[op];
                 if (on == u || on < 0 || on >= num_nodes) continue;
                 const double d = std::abs((cwx[u] + pox[sp]) - (cwx[on] + pox[op])) +
-                                 std::abs((cwy[u] + poy[sp]) - (cwy[on] + poy[op]));
+                                 std::abs((cwy[u] + base_poy[static_cast<size_t>(sp)]) - (cwy[on] + base_poy[static_cast<size_t>(op)]));
                 if (d > max_hop) max_hop = d;
                 if ((sp_a_direct && sp_a_direct[idx] > 0.0) || sp_b[idx] > 0.0) has_direct_crit = true;
                 cost_u += sp_a[idx] * d + sp_b[idx] * d * d;
@@ -2320,6 +2519,8 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
             auto run_chain_subset = [&](size_t beg, size_t end,
                                         torch::Tensor& trial_work,
                                         std::vector<std::vector<RowCell>>& trial_rows,
+                                        std::vector<double>& trial_poy,
+                                        std::vector<uint8_t>& trial_fs,
                                         int64_t& cells_moved_out) -> int64_t {
               double* twx = trial_work.data_ptr<double>();
               double* twy = twx + num_nodes;
@@ -2342,8 +2543,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     const int64_t q = fnet2p[j];
                     const int64_t on = p2n[q];
                     if (on < 0 || on >= num_nodes) continue;
+                    const double cy = (on == u ? uy : twy[on]);
                     const double px = (on == u ? ux : twx[on]) + pox[q];
-                    const double py = (on == u ? uy : twy[on]) + poy[q];
+                    const double py = cy + eff_poy(q, on, cy, trial_poy, trial_fs);
                     if (px < xlo) xlo = px;
                     if (px > xhi) xhi = px;
                     if (py < ylo) ylo = py;
@@ -2366,8 +2568,9 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   const int64_t q = fnet2p[j];
                   const int64_t on = p2n[q];
                   if (on < 0 || on >= num_nodes) continue;
+                  const double cy = (on == mod_node ? my : twy[on]);
                   const double px = (on == mod_node ? mx : twx[on]) + pox[q];
-                  const double py = (on == mod_node ? my : twy[on]) + poy[q];
+                  const double py = cy + eff_poy(q, on, cy, trial_poy, trial_fs);
                   if (px < xlo) xlo = px;
                   if (px > xhi) xhi = px;
                   if (py < ylo) ylo = py;
@@ -2403,10 +2606,14 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 if (!rows_valid) continue;
 
                 // Build exact internal & external StarPair terms + linearized k x k springs.
+                struct ChainIntPinTerm { int li, lj; int64_t sp, op; double a, b; };
+                struct ChainExtPinTerm { int li; int64_t sp, op, on; double a, b; };
                 std::vector<CriticalChainInternalEdge> int_springs;
                 std::vector<CriticalChainExternalAnchor> ext_anchors;
                 std::vector<std::tuple<int, int, double, double, double, double>> exact_int;
                 std::vector<std::tuple<int, double, double, double, double>> exact_ext;
+                std::vector<ChainIntPinTerm> exact_int_pins;
+                std::vector<ChainExtPinTerm> exact_ext_pins;
                 std::vector<int64_t> chain_sp_nets;
                 for (int li = 0; li < k; ++li) {
                   const int64_t u = chain[static_cast<size_t>(li)];
@@ -2417,21 +2624,25 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     const int64_t sn = p2net[sp];
                     if (sn >= 0 && sn < num_nets) chain_sp_nets.push_back(sn);
                     const int lj = local_of(on);
+                    const double sp_poy = trial_poy[static_cast<size_t>(sp)];
+                    const double op_poy = trial_poy[static_cast<size_t>(op)];
                     const double d0 = std::abs((twx[u] + pox[sp]) - (twx[on] + pox[op])) +
-                                      std::abs((twy[u] + poy[sp]) - (twy[on] + poy[op]));
+                                      std::abs((twy[u] + sp_poy) - (twy[on] + op_poy));
                     const double stiff = std::max(1.0e-9, sp_a[idx] + 2.0 * sp_b[idx] * d0);
                     if (lj >= 0) {
                       if (li < lj) {
                         const double ox = pox[sp] - pox[op];
-                        const double oy = poy[sp] - poy[op];
+                        const double oy = sp_poy - op_poy;
                         int_springs.push_back({li, lj, stiff, ox, oy});
                         exact_int.emplace_back(li, lj, sp_a[idx], sp_b[idx], ox, oy);
+                        exact_int_pins.push_back({li, lj, sp, op, sp_a[idx], sp_b[idx]});
                       }
                     } else {
                       const double tx = twx[on] + pox[op] - pox[sp];
-                      const double ty = twy[on] + poy[op] - poy[sp];
+                      const double ty = twy[on] + op_poy - sp_poy;
                       ext_anchors.push_back({li, tx, ty, stiff});
                       exact_ext.emplace_back(li, tx, ty, sp_a[idx], sp_b[idx]);
+                      exact_ext_pins.push_back({li, sp, op, on, sp_a[idx], sp_b[idx]});
                     }
                   }
                 }
@@ -2468,16 +2679,22 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
 
                 auto eval_chain_star = [&]() -> double {
                   double cost = 0.0;
-                  for (const auto& [li, lj, a, b, ox, oy] : exact_int) {
-                    const int64_t u = chain[static_cast<size_t>(li)];
-                    const int64_t v = chain[static_cast<size_t>(lj)];
-                    const double d = std::abs((twx[u] + ox) - twx[v]) + std::abs((twy[u] + oy) - twy[v]);
-                    cost += a * d + b * d * d;
+                  for (const auto& t : exact_int_pins) {
+                    const int64_t u = chain[static_cast<size_t>(t.li)];
+                    const int64_t v = chain[static_cast<size_t>(t.lj)];
+                    const double d =
+                        std::abs((twx[u] + pox[t.sp]) - (twx[v] + pox[t.op])) +
+                        std::abs((twy[u] + trial_poy[static_cast<size_t>(t.sp)]) -
+                                 (twy[v] + trial_poy[static_cast<size_t>(t.op)]));
+                    cost += t.a * d + t.b * d * d;
                   }
-                  for (const auto& [li, tx, ty, a, b] : exact_ext) {
-                    const int64_t u = chain[static_cast<size_t>(li)];
-                    const double d = std::abs(twx[u] - tx) + std::abs(twy[u] - ty);
-                    cost += a * d + b * d * d;
+                  for (const auto& t : exact_ext_pins) {
+                    const int64_t u = chain[static_cast<size_t>(t.li)];
+                    const double d =
+                        std::abs((twx[u] + pox[t.sp]) - (twx[t.on] + pox[t.op])) +
+                        std::abs((twy[u] + trial_poy[static_cast<size_t>(t.sp)]) -
+                                 (twy[t.on] + trial_poy[static_cast<size_t>(t.op)]));
+                    cost += t.a * d + t.b * d * d;
                   }
                   return cost;
                 };
@@ -2530,6 +2747,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   for (const auto& [nid, ox, oy] : saved_pos) {
                     twx[nid] = ox;
                     twy[nid] = oy;
+                    commit_node_parity(nid, oy, trial_poy, trial_fs);
                   }
                 };
 
@@ -2592,31 +2810,46 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   }
                 }
 
-                // Exact incremental pairwise slot scorer (external anchors + placed internal neighbors).
+                // Exact incremental pairwise slot scorer (external anchors + placed internal neighbors),
+                // accounting for row-parity vertical pin flip at candidate row `ry`.
                 std::vector<uint8_t> is_placed(static_cast<size_t>(k), 0);
                 auto eval_slot_score = [&](int li, double cx, double ry) -> double {
+                  const int64_t u_nid = chain[static_cast<size_t>(li)];
                   double score = 0.0;
-                  for (const auto& [u_loc, tx_e, ty_e, a, b] : exact_ext) {
-                    if (u_loc != li) continue;
-                    const double d = std::abs(cx - tx_e) + std::abs(ry - ty_e);
-                    score += a * d + b * d * d;
+                  for (const auto& t : exact_ext_pins) {
+                    if (t.li != li) continue;
+                    const double u_py = eff_poy(t.sp, u_nid, ry, trial_poy, trial_fs);
+                    const double o_py = trial_poy[static_cast<size_t>(t.op)];
+                    const double d = std::abs((cx + pox[t.sp]) - (twx[t.on] + pox[t.op])) +
+                                     std::abs((ry + u_py) - (twy[t.on] + o_py));
+                    score += t.a * d + t.b * d * d;
                   }
-                  for (const auto& [u_loc, v_loc, a, b, ox, oy] : exact_int) {
-                    if (u_loc == li && is_placed[static_cast<size_t>(v_loc)]) {
-                      const int64_t vn = chain[static_cast<size_t>(v_loc)];
-                      const double d = std::abs((cx + ox) - twx[vn]) + std::abs((ry + oy) - twy[vn]);
-                      score += a * d + b * d * d;
-                    } else if (v_loc == li && is_placed[static_cast<size_t>(u_loc)]) {
-                      const int64_t un = chain[static_cast<size_t>(u_loc)];
-                      const double d = std::abs((twx[un] + ox) - cx) + std::abs((twy[un] + oy) - ry);
-                      score += a * d + b * d * d;
-                    } else if (u_loc == li || v_loc == li) {
-                      const int other = (u_loc == li) ? v_loc : u_loc;
-                      const double sx = (u_loc == li) ? ox : -ox;
-                      const double sy = (u_loc == li) ? oy : -oy;
-                      const double d = std::abs((cx + sx) - targets[static_cast<size_t>(other)].first) +
-                                       std::abs((ry + sy) - targets[static_cast<size_t>(other)].second);
-                      score += 0.25 * (a * d + b * d * d);
+                  for (const auto& t : exact_int_pins) {
+                    if (t.li == li && is_placed[static_cast<size_t>(t.lj)]) {
+                      const int64_t vn = chain[static_cast<size_t>(t.lj)];
+                      const double u_py = eff_poy(t.sp, u_nid, ry, trial_poy, trial_fs);
+                      const double v_py = trial_poy[static_cast<size_t>(t.op)];
+                      const double d = std::abs((cx + pox[t.sp]) - (twx[vn] + pox[t.op])) +
+                                       std::abs((ry + u_py) - (twy[vn] + v_py));
+                      score += t.a * d + t.b * d * d;
+                    } else if (t.lj == li && is_placed[static_cast<size_t>(t.li)]) {
+                      const int64_t un = chain[static_cast<size_t>(t.li)];
+                      const double u_py = trial_poy[static_cast<size_t>(t.sp)];
+                      const double v_py = eff_poy(t.op, u_nid, ry, trial_poy, trial_fs);
+                      const double d = std::abs((twx[un] + pox[t.sp]) - (cx + pox[t.op])) +
+                                       std::abs((twy[un] + u_py) - (ry + v_py));
+                      score += t.a * d + t.b * d * d;
+                    } else if (t.li == li || t.lj == li) {
+                      const int other = (t.li == li) ? t.lj : t.li;
+                      const int64_t on = chain[static_cast<size_t>(other)];
+                      const int64_t self_p = (t.li == li) ? t.sp : t.op;
+                      const int64_t other_p = (t.li == li) ? t.op : t.sp;
+                      const double other_ty = targets[static_cast<size_t>(other)].second;
+                      const double s_py = eff_poy(self_p, u_nid, ry, trial_poy, trial_fs);
+                      const double o_py = eff_poy(other_p, on, other_ty, trial_poy, trial_fs);
+                      const double d = std::abs((cx + pox[self_p]) - (targets[static_cast<size_t>(other)].first + pox[other_p])) +
+                                       std::abs((ry + s_py) - (other_ty + o_py));
+                      score += 0.25 * (t.a * d + t.b * d * d);
                     }
                   }
                   score += 1.0e-3 * std::abs(cx - targets[static_cast<size_t>(li)].first) +
@@ -2660,14 +2893,18 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   double tx = targets[static_cast<size_t>(li)].first;
                   double ty = targets[static_cast<size_t>(li)].second;
                   double w_pull = 0.0, px_pull = 0.0, py_pull = 0.0;
-                  for (const auto& [u_loc, v_loc, a, b, ox, oy] : exact_int) {
-                    if (u_loc == li && is_placed[static_cast<size_t>(v_loc)]) {
-                      const int64_t vn = chain[static_cast<size_t>(v_loc)];
-                      const double w = std::max(a, 0.0) + std::max(b, 0.0);
+                  for (const auto& t : exact_int_pins) {
+                    if (t.li == li && is_placed[static_cast<size_t>(t.lj)]) {
+                      const int64_t vn = chain[static_cast<size_t>(t.lj)];
+                      const double w = std::max(t.a, 0.0) + std::max(t.b, 0.0);
+                      const double ox = pox[t.sp] - pox[t.op];
+                      const double oy = trial_poy[static_cast<size_t>(t.sp)] - trial_poy[static_cast<size_t>(t.op)];
                       w_pull += w; px_pull += w * (twx[vn] - ox); py_pull += w * (twy[vn] - oy);
-                    } else if (v_loc == li && is_placed[static_cast<size_t>(u_loc)]) {
-                      const int64_t un = chain[static_cast<size_t>(u_loc)];
-                      const double w = std::max(a, 0.0) + std::max(b, 0.0);
+                    } else if (t.lj == li && is_placed[static_cast<size_t>(t.li)]) {
+                      const int64_t un = chain[static_cast<size_t>(t.li)];
+                      const double w = std::max(t.a, 0.0) + std::max(t.b, 0.0);
+                      const double ox = pox[t.sp] - pox[t.op];
+                      const double oy = trial_poy[static_cast<size_t>(t.sp)] - trial_poy[static_cast<size_t>(t.op)];
                       w_pull += w; px_pull += w * (twx[un] + ox); py_pull += w * (twy[un] + oy);
                     }
                   }
@@ -2837,6 +3074,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                             save_node_pos(vid);
                             twx[vid] = vx;
                             twy[vid] = vy;
+                            commit_node_parity(vid, vy, trial_poy, trial_fs);
                             swapped_partners.push_back(vid);
                           }
                           best_r = r;
@@ -2866,6 +3104,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     dst_rc.insert(ins, elem);
                     twx[u] = best_ux;
                     twy[u] = new_uy;
+                    commit_node_parity(u, new_uy, trial_poy, trial_fs);
                   } else {
                     const int64_t kv = find_row_slot(trial_rows, best_r, best_v);
                     if (kv < 0) {
@@ -2884,6 +3123,8 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     twy[u] = new_uy;
                     twx[best_v] = best_vx;
                     twy[best_v] = uy0;
+                    commit_node_parity(u, new_uy, trial_poy, trial_fs);
+                    commit_node_parity(best_v, uy0, trial_poy, trial_fs);
                     swapped_partners.push_back(best_v);
                   }
                   is_placed[static_cast<size_t>(li)] = 1;
@@ -2985,12 +3226,15 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
               if (beg >= end) return 0;
               auto trial_work = work.clone();
               auto trial_rows = row_cells;
+              auto trial_poy = base_poy;
+              auto trial_fs = base_is_fs;
               int64_t moved_cells = 0;
-              const int64_t w_chains = run_chain_subset(beg, end, trial_work, trial_rows, moved_cells);
+              const int64_t w_chains = run_chain_subset(beg, end, trial_work, trial_rows, trial_poy, trial_fs, moved_cells);
               if (w_chains == 0) return 0;
               attempted_chains += w_chains;
               auto cand_pos = trial_work.to(pos1.options());
               if (check_op(cand_pos)) {
+                sync_row_parity_pin_offsets(placedb, data, cand_pos);
                 (void)guidance_fn(cand_pos, "post_crit_chain_wave");
                 const auto post_t = flows::last_detailed_place_eval_wns_tns();
                 const double tns_tol = std::max(50.0, 0.02 * std::abs(cur_tns));
@@ -3002,6 +3246,8 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                 if (wave_ok) {
                   work = std::move(trial_work);
                   row_cells = std::move(trial_rows);
+                  base_poy = std::move(trial_poy);
+                  base_is_fs = std::move(trial_fs);
                   pos1 = cand_pos;
                   cur_wns = post_t->first;
                   cur_tns = post_t->second;
@@ -3011,6 +3257,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   ++chain_waves_ok;
                   return 1;
                 }
+                sync_row_parity_pin_offsets(placedb, data, pos1);
               }
               ++chain_waves_rej;
               return -1;
@@ -3077,7 +3324,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     if (nb < 0 || nb >= sp_n || nb >= num_mov) continue;
                     if (claimed[static_cast<size_t>(nb)] || !is_movable_single_row(nb)) continue;
                     const double d = std::abs((cwx[u] + pox[sp]) - (cwx[nb] + pox[op])) +
-                                     std::abs((cwy[u] + poy[sp]) - (cwy[nb] + poy[op]));
+                                     std::abs((cwy[u] + base_poy[static_cast<size_t>(sp)]) - (cwy[nb] + base_poy[static_cast<size_t>(op)]));
                     const double sc = (sp_a[idx] + 2.0 * sp_b[idx] * d) * std::max(d, rh);
                     if (sc > best_score) {
                       best_score = sc;
@@ -3135,7 +3382,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     if (nb < 0 || nb >= sp_n || nb >= num_mov) continue;
                     if (claimed[static_cast<size_t>(nb)] || !is_movable_single_row(nb)) continue;
                     const double d = std::abs((cwx[u] + pox[sp]) - (cwx[nb] + pox[op])) +
-                                     std::abs((cwy[u] + poy[sp]) - (cwy[nb] + poy[op]));
+                                     std::abs((cwy[u] + base_poy[static_cast<size_t>(sp)]) - (cwy[nb] + base_poy[static_cast<size_t>(op)]));
                     const double sc = (sp_a[idx] + 2.0 * sp_b[idx] * d) * std::max(d, rh);
                     if (sc > best_sc) { best_sc = sc; best_nb = nb; }
                   }
@@ -3159,7 +3406,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                     if (nb < 0 || nb >= sp_n || nb >= num_mov) continue;
                     if (claimed[static_cast<size_t>(nb)] || !is_movable_single_row(nb)) continue;
                     const double d = std::abs((cwx[u] + pox[sp]) - (cwx[nb] + pox[op])) +
-                                     std::abs((cwy[u] + poy[sp]) - (cwy[nb] + poy[op]));
+                                     std::abs((cwy[u] + base_poy[static_cast<size_t>(sp)]) - (cwy[nb] + base_poy[static_cast<size_t>(op)]));
                     if (d <= 4.0 * rh) continue;
                     const double sc = (sp_a[idx] + 2.0 * sp_b[idx] * d) * d;
                     if (sc > best_sc) { best_sc = sc; best_nb = nb; }
@@ -3192,6 +3439,7 @@ torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlace
                   << " ps, tns " << best_tns << " -> " << final_timing->second
                   << " ps); restoring best legal placement\n";
         pos1 = best_pos;
+        sync_row_parity_pin_offsets(placedb, data, pos1);
       }
     }
   }
@@ -3298,6 +3546,7 @@ PlacementLegalizer::Result PlacementLegalizer::run(PlaceOptConfig& cfg, MacroPla
         && legality_check_op && (*legality_check_op)(pos);
     if (skip_when_legal) {
       std::clog << "Input placement is already legal under active cell widths; skipping redundant legalization\n";
+      sync_row_parity_pin_offsets(placedb, d, pos, &placedb);
       EvalMetrics metric(step++);
       metric.evaluate(hpwl_ops, {}, pos, 0);
       std::clog << metric.str() << "\n";
@@ -3307,6 +3556,10 @@ PlacementLegalizer::Result PlacementLegalizer::run(PlaceOptConfig& cfg, MacroPla
         auto result = run_legalize_with_padding_fallback(cfg, placedb, d, legality_check_op, pos, d_metric);
         torch::NoGradGuard no_grad;
         pos.detach().copy_(result);
+      }
+      const int64_t flipped = sync_row_parity_pin_offsets(placedb, d, pos, &placedb);
+      if (flipped > 0) {
+        std::clog << "post-legalization row-parity pin_offset_y sync flipped " << flipped << " cells\n";
       }
       std::clog << "legalization takes " << elapsed(tt) << " seconds\n";
       EvalMetrics metric(step++);
@@ -3363,6 +3616,7 @@ PlacementLegalizer::Result PlacementLegalizer::run(PlaceOptConfig& cfg, MacroPla
       torch::NoGradGuard no_grad;
       pos.detach().copy_(result);
     }
+    sync_row_parity_pin_offsets(placedb, d, pos, &placedb);
     guard.active = false;
     if (keep_padding_in_dp) {
       recover_active_cell_padding(cfg, placedb, d, pos);

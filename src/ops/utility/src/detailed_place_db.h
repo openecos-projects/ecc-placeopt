@@ -52,6 +52,10 @@ struct DetailedPlaceDB {
   const int* pin2node_map;
   const T* pin_offset_x;
   const T* pin_offset_y;
+  T* pin_offset_y_mut = nullptr;
+  const unsigned char* row_is_fs = nullptr;
+  unsigned char* node_is_fs = nullptr;
+  int num_rows_parity = 0;
   const unsigned char* net_mask;
   const T* net_weights = nullptr;
   const T* node_max_disp = nullptr;
@@ -161,6 +165,58 @@ struct DetailedPlaceDB {
   inline bool critical_net(int net_id) const {
     return net_weights != nullptr && net_weights[net_id] > (T)1 + (T)1e-5;
   }
+  inline bool has_row_parity() const {
+    return row_is_fs != nullptr && node_is_fs != nullptr && num_rows_parity > 0;
+  }
+  inline bool is_single_row_movable(int node_id) const {
+    return node_id >= 0 && node_id < num_movable_nodes &&
+           std::abs(node_size_y[node_id] - row_height) <= (T)1e-3 * row_height;
+  }
+  inline unsigned char row_flip(T yy) const {
+    if (row_is_fs == nullptr || num_rows_parity <= 0) {
+      return 0;
+    }
+    long long r = std::llround((double)(yy - yl) / (double)row_height);
+    if (r < 0) r = 0;
+    if (r >= num_rows_parity) r = num_rows_parity - 1;
+    return row_is_fs[r];
+  }
+  /// @brief Effective vertical pin offset of `pin_id` on `node_id` if placed at `target_y`,
+  /// accounting for N <-> FS row-parity vertical flip (`y -> H - y`) on single-row movable cells.
+  inline T pin_offset_y_at(int pin_id, int node_id, T target_y) const {
+    T py = pin_offset_y[pin_id];
+    if (has_row_parity() && is_single_row_movable(node_id)) {
+      if (row_flip(target_y) != node_is_fs[node_id]) {
+        return node_size_y[node_id] - py;
+      }
+    }
+    return py;
+  }
+  /// @brief Commit a single-row movable cell's vertical pin-offset flip when moving to `new_y`.
+  inline void sync_node_row_parity(int node_id, T new_y) {
+    if (!has_row_parity() || pin_offset_y_mut == nullptr || !is_single_row_movable(node_id)) {
+      return;
+    }
+    const unsigned char target_fs = row_flip(new_y);
+    if (target_fs != node_is_fs[node_id]) {
+      const T h = node_size_y[node_id];
+      for (int k = flat_node2pin_start_map[node_id];
+           k < flat_node2pin_start_map[node_id + 1]; ++k) {
+        const int p = flat_node2pin_map[k];
+        pin_offset_y_mut[p] = h - pin_offset_y_mut[p];
+      }
+      node_is_fs[node_id] = target_fs;
+    }
+  }
+  /// @brief Ensure all single-row movable cells' pin_offset_y and node_is_fs match their current db.y rows.
+  inline void sync_all_row_parity() {
+    if (!has_row_parity() || pin_offset_y_mut == nullptr) {
+      return;
+    }
+    for (int node_id = 0; node_id < num_movable_nodes; ++node_id) {
+      sync_node_row_parity(node_id, y[node_id]);
+    }
+  }
   inline bool has_star_pairs() const {
     return flat_node2star_pair_start != nullptr && num_star_pairs > 0;
   }
@@ -203,13 +259,13 @@ struct DetailedPlaceDB {
       double ox, oy;
       if (other_node == target_node_id) {
         ox = (double)target_node_xl + (double)pin_offset_x[other_pin];
-        oy = (double)target_node_yl + (double)pin_offset_y[other_pin];
+        oy = (double)target_node_yl + (double)pin_offset_y_at(other_pin, other_node, target_node_yl);
       } else {
         ox = (double)x[other_node] + (double)pin_offset_x[other_pin];
         oy = (double)y[other_node] + (double)pin_offset_y[other_pin];
       }
       double sx = (double)node_xl + (double)pin_offset_x[self_pin];
-      double sy = (double)node_yl + (double)pin_offset_y[self_pin];
+      double sy = (double)node_yl + (double)pin_offset_y_at(self_pin, node_id, node_yl);
       double dist = std::abs(sx - ox) + std::abs(sy - oy);
       cost += (double)star_pair_a[idx] * dist +
               (double)star_pair_b[idx] * dist * dist;

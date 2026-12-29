@@ -180,8 +180,18 @@ torch::Tensor run_legalize_with_padding_fallback(PlaceOptConfig& cfg, MacroPlace
                                                  torch::Tensor& pos,
                                                  const DMetricLegalizeOptions* d_metric = nullptr);
 
+/// Synchronize single-row movable cells' vertical pin offsets (`pin_offset_y`)
+/// and flip bits (`node_is_fs`) to match the row vertical-flip parity (`row_is_fs`)
+/// of their snapped rows in `pos`. Multi-row cells and fixed/hard macros are never
+/// flipped. Safe no-op when row parity metadata is absent.
+/// Returns the number of cells whose flip parity changed.
+int64_t sync_row_parity_pin_offsets(const MacroPlaceDB& placedb,
+                                    PlaceDataCollection& data,
+                                    const torch::Tensor& pos,
+                                    MacroPlaceDB* mutable_placedb = nullptr);
+
 torch::Tensor run_detailed_placement(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-                                     const PlaceDataCollection& data, const ops::LegalityCheck& check_op,
+                                     PlaceDataCollection& data, const ops::LegalityCheck& check_op,
                                      const torch::Tensor& pos,
                                      const flows::DetailedPlaceGuidanceFn& guidance_fn = {});
 

@@ -49,7 +49,8 @@ DetailedPlaceArgs DetailedPlaceArgs::clone_to_cpu() const {
       cpu_clone(flat_node2pin_map), cpu_clone(flat_node2pin_start_map), cpu_clone(pin2node_map),
       cpu_clone(pin_offset_x), cpu_clone(pin_offset_y), cpu_clone(net_mask),
       xl, yl, xh, yh, site_width, row_height,
-      num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs, num_filler_nodes};
+      num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs, num_filler_nodes,
+      cpu_clone(row_is_fs), cpu_clone(node_is_fs)};
 }
 
 torch::Tensor DetailedPlaceOp::operator()(const torch::Tensor& pos, double scale_factor,

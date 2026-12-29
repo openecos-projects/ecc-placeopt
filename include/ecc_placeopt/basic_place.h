@@ -82,6 +82,7 @@ struct GeometryTensors {
   torch::Tensor original_node_size_x, original_node_size_y;
   torch::Tensor pin_offset_x, pin_offset_y;
   torch::Tensor original_pin_offset_x, original_pin_offset_y;
+  torch::Tensor row_is_fs, node_is_fs;
   torch::Tensor target_density, original_target_density, unit_pin_capacity;
   torch::Tensor movable_macro_mask, movable_macro_pins, fixed_macro_mask;
   torch::Tensor m2_pg_rail_density_boxes, m2_pg_rail_boxes;

@@ -94,6 +94,8 @@ void visit_place_data_fields(Data& d, Fn&& fn) {
   visit("pin_offset_y", d.geom.pin_offset_y);
   visit("original_pin_offset_x", d.geom.original_pin_offset_x);
   visit("original_pin_offset_y", d.geom.original_pin_offset_y);
+  visit("row_is_fs", d.geom.row_is_fs);
+  visit("node_is_fs", d.geom.node_is_fs);
   visit("target_density", d.geom.target_density);
   visit("original_target_density", d.geom.original_target_density);
   visit("unit_pin_capacity", d.geom.unit_pin_capacity);
@@ -284,6 +286,14 @@ PlaceDataCollection::PlaceDataCollection(const torch::Tensor& pos_, const PlaceO
   if (routability) {
     geom.original_pin_offset_x = geom.pin_offset_x.clone();
     geom.original_pin_offset_y = geom.pin_offset_y.clone();
+  }
+  if (!db.row_is_fs.empty()) {
+    geom.row_is_fs = from_vector(db.row_is_fs, torch::kUInt8).to(device);
+    const std::size_t nm = static_cast<std::size_t>(std::max<int32_t>(0, db.num_movable_nodes()));
+    std::vector<uint8_t> init_fs(nm, 0);
+    const std::size_t n_copy = std::min(nm, db.node_is_fs.size());
+    for (std::size_t i = 0; i < n_copy; ++i) init_fs[i] = db.node_is_fs[i];
+    geom.node_is_fs = from_vector(init_fs, torch::kUInt8).to(device);
   }
   geom.target_density = torch::empty({1}, f).fill_(cfg.geometry.target_density).to(device);
   if (routability) geom.original_target_density = geom.target_density.clone();

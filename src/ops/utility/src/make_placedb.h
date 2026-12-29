@@ -96,6 +96,10 @@ DetailedPlaceDB<T> make_placedb(
   db.pin2node_map = DREAMPLACE_TENSOR_DATA_PTR(pin2node_map, int);
   db.pin_offset_x = DREAMPLACE_TENSOR_DATA_PTR(pin_offset_x, T);
   db.pin_offset_y = DREAMPLACE_TENSOR_DATA_PTR(pin_offset_y, T);
+  db.pin_offset_y_mut = DREAMPLACE_TENSOR_DATA_PTR(pin_offset_y, T);
+  db.row_is_fs = nullptr;
+  db.node_is_fs = nullptr;
+  db.num_rows_parity = 0;
   db.net_mask = DREAMPLACE_TENSOR_DATA_PTR(net_mask, unsigned char);
   db.net_weights = nullptr;
   db.node_max_disp = nullptr;
@@ -143,7 +147,9 @@ DetailedPlaceDB<T> make_placedb(
     at::Tensor star_pair_self_pin = at::Tensor(),
     at::Tensor star_pair_other_pin = at::Tensor(),
     at::Tensor star_pair_a = at::Tensor(),
-    at::Tensor star_pair_b = at::Tensor()) {
+    at::Tensor star_pair_b = at::Tensor(),
+    at::Tensor row_is_fs = at::Tensor(),
+    at::Tensor node_is_fs = at::Tensor()) {
   auto db = make_placedb<T>(
       init_pos, pos, node_size_x, node_size_y, flat_region_boxes,
       flat_region_boxes_start, node2fence_region_map, flat_net2pin_map,
@@ -175,6 +181,12 @@ DetailedPlaceDB<T> make_placedb(
     db.star_pair_a = DREAMPLACE_TENSOR_DATA_PTR(star_pair_a, T);
     db.star_pair_b = DREAMPLACE_TENSOR_DATA_PTR(star_pair_b, T);
     db.num_star_pairs = (int)star_pair_self_pin.numel();
+  }
+  if (row_is_fs.defined() && row_is_fs.numel() > 0 &&
+      node_is_fs.defined() && node_is_fs.numel() >= db.num_movable_nodes) {
+    db.row_is_fs = DREAMPLACE_TENSOR_DATA_PTR(row_is_fs, unsigned char);
+    db.node_is_fs = DREAMPLACE_TENSOR_DATA_PTR(node_is_fs, unsigned char);
+    db.num_rows_parity = (int)row_is_fs.numel();
   }
   return db;
 }

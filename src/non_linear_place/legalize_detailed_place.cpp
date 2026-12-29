@@ -92,6 +92,8 @@ void NonLinearPlace::legalize_and_detailed_place(PlaceOptConfig& cfg, MacroPlace
         && legality_check_op && (*legality_check_op)(pos);
     if (skip_when_legal) {
       std::clog << "Input placement is already legal under active cell widths; skipping redundant legalization\n";
+      const int64_t flipped = sync_row_parity_pin_offsets(db, d, pos, &db);
+      if (flipped > 0 && model) model->clear_timing_geometry_cache();
       auto cur_metric = std::make_shared<EvalMetrics>(iteration);
       all_metrics.push_back(cur_metric);
       cur_metric->evaluate(hpwl_ops, {}, pos, 0);
@@ -107,6 +109,11 @@ void NonLinearPlace::legalize_and_detailed_place(PlaceOptConfig& cfg, MacroPlace
             cfg, db, d, legality_check_op, pos, d_metric_opts ? &*d_metric_opts : nullptr);
         torch::NoGradGuard no_grad;
         pos.detach().copy_(result);
+      }
+      const int64_t flipped = sync_row_parity_pin_offsets(db, d, pos, &db);
+      if (flipped > 0) {
+        if (model) model->clear_timing_geometry_cache();
+        std::clog << "post-legalization row-parity pin_offset_y sync flipped " << flipped << " cells\n";
       }
       std::clog << "legalization takes " << elapsed(tt) << " seconds\n";
       auto cur_metric = std::make_shared<EvalMetrics>(iteration);
@@ -156,6 +163,7 @@ void NonLinearPlace::legalize_and_detailed_place(PlaceOptConfig& cfg, MacroPlace
       torch::NoGradGuard no_grad;
       pos.detach().copy_(result);
     }
+    sync_row_parity_pin_offsets(db, d, pos, &db);
     guard.active = false;
     if (keep_padding_in_dp) {
       recover_active_cell_padding(cfg, db, d, pos);

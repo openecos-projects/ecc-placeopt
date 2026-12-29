@@ -24,6 +24,7 @@
 #include <optional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace python_interface {
@@ -130,6 +131,10 @@ class MacroPlaceDB {
   /// from Liberty arcs and timing connectivity.
   void reconstruct_pin_directions_from_timing();
 
+  /// Returns true for orientations that vertically flip a cell (`y -> H - y`),
+  /// i.e. `FS`/`FS_MX`/`MX` and `S`/`S_R180`/`R180`.
+  static bool is_vertical_flip_orient(std::string_view orient);
+
   // counts
   int32_t num_physical_nodes = 0;
   int32_t num_terminals = 0;
@@ -144,6 +149,9 @@ class MacroPlaceDB {
   // node/pin/net geometry and maps
   std::vector<std::string> node_names;
   std::vector<std::string> node_master_names;
+  std::vector<std::string> node_orient;
+  /// Per-physical-node vertical-flip parity bit (1 for FS/MX/S/R180, 0 otherwise).
+  std::vector<uint8_t> node_is_fs;
   /// Physical pin names in the same order as pin2node_map.  The Python
   /// endpoint artifacts identify seeds by name, so keep the raw PlaceDB
   /// snapshot alongside the native geometry maps.
@@ -166,6 +174,9 @@ class MacroPlaceDB {
 
   // layout
   std::vector<Real> rows;  ///< num_rows x 4, row-major
+  /// Per-row vertical-flip parity bit indexed by row_id = round((y - yl) / row_height).
+  /// Empty when explicit row orientation metadata is unavailable (safe no-op).
+  std::vector<uint8_t> row_is_fs;
   std::vector<Real> flat_region_boxes;
   std::vector<int32_t> flat_region_boxes_start;
   std::vector<int32_t> node2fence_region_map;
@@ -245,6 +256,7 @@ class MacroPlaceDB {
                     python_interface::PlaceDB* mutable_rawdb, const python_interface::PlaceDBTiming* timing);
   void restore_refresh_baseline(PlaceOptConfig& cfg) const;
   void initialize_from_rawdb(PlaceOptConfig& cfg, const python_interface::PlaceDB& rawdb);
+  void populate_row_and_node_parity_from_rawdb(const python_interface::PlaceDB& rawdb);
   void initialize(PlaceOptConfig& cfg);
   void update_macros(PlaceOptConfig& cfg);
   void set_routing_info(const std::string& route_file);

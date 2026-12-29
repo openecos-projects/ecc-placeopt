@@ -134,6 +134,7 @@ void apply_solution(DetailedPlaceDBType& db,
           // update position
           db.x[target_node_id] = target_pos_x[sol_j];
           db.y[target_node_id] = target_pos_y[sol_j];
+          db.sync_node_row_parity(target_node_id, target_pos_y[sol_j]);
           state.spaces.at(target_node_id) = target_spaces[sol_j];
           // error-prone when it comes to weird scaling factors 
           // due to numerical precisions 

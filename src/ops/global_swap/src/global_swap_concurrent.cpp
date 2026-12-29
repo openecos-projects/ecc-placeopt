@@ -252,8 +252,8 @@ T compute_pair_hpwl_general(const DetailedPlaceDB<T>& db,
           }
           // xxl+px
           xxl += db.pin_offset_x[net_pin_id];
-          // yyl+py
-          yyl += db.pin_offset_y[net_pin_id];
+          // yyl+py (with row-parity vertical flip on single-row movable cells)
+          yyl += db.pin_offset_y_at(net_pin_id, other_node_id, yyl);
           box.xl = std::min(box.xl, xxl);
           box.xh = std::max(box.xh, xxl);
           box.yl = std::min(box.yl, yyl);
@@ -430,6 +430,8 @@ void apply_candidates(DetailedPlaceDB<T>& db, SwapState<T>& state,
         db.y[best_cand.node_id[0]] = best_cand.node_yl[0][1];
         db.x[best_cand.node_id[1]] = best_cand.node_xl[1][1];
         db.y[best_cand.node_id[1]] = best_cand.node_yl[1][1];
+        db.sync_node_row_parity(best_cand.node_id[0], best_cand.node_yl[0][1]);
+        db.sync_node_row_parity(best_cand.node_id[1], best_cand.node_yl[1][1]);
         int& bin2node_map_node_id =
             state.bin2node_map.at(bin_id.bin_id).at(bin_id.sub_id);
         int& bin2node_map_target_node_id =
@@ -623,6 +625,8 @@ int globalSwapCPULauncher(DetailedPlaceDB<T> db, int batch_size, int max_iters,
   CPUTimer::hr_clock_rep kernel_time_start, kernel_time_stop;
   CPUTimer::hr_clock_rep iter_time_start, iter_time_stop;
 
+  db.sync_all_row_parity();
+
   kernel_time_start = CPUTimer::getGlobaltime();
   std::vector<T> hpwls(max_iters + 1);
   hpwls[0] = compute_total_hpwl(db, state, db.x, db.y, state.net_hpwls.data()) +
@@ -672,7 +676,9 @@ at::Tensor global_swap_forward(
     int batch_size, int max_iters, at::Tensor net_weights,
     at::Tensor node_max_disp, at::Tensor flat_node2star_pair_start,
     at::Tensor star_pair_self_pin, at::Tensor star_pair_other_pin,
-    at::Tensor star_pair_a, at::Tensor star_pair_b) {
+    at::Tensor star_pair_a, at::Tensor star_pair_b,
+    at::Tensor row_is_fs = at::Tensor(),
+    at::Tensor node_is_fs = at::Tensor()) {
   CHECK_FLAT_CPU(init_pos);
   CHECK_EVEN(init_pos);
   CHECK_CONTIGUOUS(init_pos);
@@ -689,7 +695,8 @@ at::Tensor global_swap_forward(
         net_mask, net_weights, xl, yl, xh, yh, site_width, row_height,
         num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs,
         num_filler_nodes, node_max_disp, flat_node2star_pair_start,
-        star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b);
+        star_pair_self_pin, star_pair_other_pin, star_pair_a, star_pair_b,
+        row_is_fs, node_is_fs);
     globalSwapCPULauncher(db, batch_size, max_iters, at::get_num_threads());
   });
 

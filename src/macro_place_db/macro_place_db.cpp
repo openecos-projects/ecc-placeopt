@@ -19,6 +19,10 @@
 
 #include "PlaceDB.h"
 #include "PlaceoptSession.h"
+#include "IdbEnum.h"
+#include "IdbLayout.h"
+#include "IdbRow.h"
+#include "idm.h"
 
 #include <algorithm>
 #include <cctype>
@@ -63,6 +67,63 @@ std::vector<Real> rect_rows(const std::vector<python_interface::PlaceDB::Rect>& 
 }  // namespace
 
 MacroPlaceDB::MacroPlaceDB() : pin2pin_weights(std::make_shared<ops::PinPairWeights>()) {}
+
+bool MacroPlaceDB::is_vertical_flip_orient(std::string_view orient) {
+  return orient == "FS" || orient == "FS_MX" || orient == "MX"
+      || orient == "S" || orient == "S_R180" || orient == "R180";
+}
+
+void MacroPlaceDB::populate_row_and_node_parity_from_rawdb(const python_interface::PlaceDB& db) {
+  node_orient = db.node_orient;
+  node_is_fs.assign(static_cast<std::size_t>(std::max<int32_t>(0, num_physical_nodes)), 0);
+  const std::size_t n_orient = std::min(node_is_fs.size(), db.node_orient.size());
+  for (std::size_t i = 0; i < n_orient; ++i) {
+    node_is_fs[i] = is_vertical_flip_orient(db.node_orient[i]) ? 1 : 0;
+  }
+
+  row_is_fs.clear();
+  if (db.row_height <= 0 || db.yh <= db.yl || db.rows.empty()) return;
+  if (dmInst == nullptr || dmInst->get_idb_layout() == nullptr || dmInst->get_idb_layout()->get_rows() == nullptr) {
+    return;
+  }
+  const auto& idb_rows = dmInst->get_idb_layout()->get_rows()->get_row_list();
+  if (idb_rows.size() != db.rows.size()) return;
+
+  // Verify the active iDB row list matches rawdb.rows geometry so synthetic non-iDB
+  // unit-test PlaceDBs never inherit stale global DataManager rows.
+  std::vector<std::pair<int32_t, uint8_t>> sorted_rows;
+  sorted_rows.reserve(idb_rows.size());
+  for (std::size_t i = 0; i < idb_rows.size(); ++i) {
+    auto* idb_row = idb_rows[i];
+    if (idb_row == nullptr) return;
+    auto* rect = idb_row->get_bounding_box();
+    auto* orig = idb_row->get_original_coordinate();
+    if (rect == nullptr || orig == nullptr) return;
+    const auto& r = db.rows[i];
+    if (std::abs(rect->get_low_x() - r[0]) > 1 || std::abs(rect->get_low_y() - r[1]) > 1
+        || std::abs(rect->get_high_x() - r[2]) > 1 || std::abs(rect->get_high_y() - r[3]) > 1) {
+      return;
+    }
+    const auto orient = idb_row->get_orient();
+    const uint8_t flip_y = (orient == idb::IdbOrient::kFS_MX || orient == idb::IdbOrient::kS_R180) ? 1 : 0;
+    sorted_rows.emplace_back(orig->get_y(), flip_y);
+  }
+  if (sorted_rows.empty()) return;
+
+  std::stable_sort(sorted_rows.begin(), sorted_rows.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  const int64_t num_rows = static_cast<int64_t>(std::llround(static_cast<double>(db.yh - db.yl) / db.row_height));
+  if (num_rows <= 0) return;
+
+  row_is_fs.assign(static_cast<std::size_t>(num_rows), 0);
+  for (int64_t r = 0; r < num_rows; ++r) {
+    const int32_t target_y = static_cast<int32_t>(std::llround(db.yl + static_cast<double>(r) * db.row_height));
+    auto it = std::lower_bound(sorted_rows.begin(), sorted_rows.end(), target_y,
+                               [](const auto& entry, int32_t y) { return entry.first < y; });
+    if (it == sorted_rows.end()) --it;
+    row_is_fs[static_cast<std::size_t>(r)] = it->second;
+  }
+}
 
 void MacroPlaceDB::init_db(PlaceOptConfig& cfg, python_interface::PlaceDB& rawdb,
                            const python_interface::PlaceDBTiming* timing_export) {
@@ -246,6 +307,7 @@ void MacroPlaceDB::initialize_from_rawdb(PlaceOptConfig& cfg, const python_inter
 
   max_net_weight = cfg.geometry.max_net_weight;
   dbu = db.dbu;
+  populate_row_and_node_parity_from_rawdb(db);
 }
 
 namespace {
@@ -1453,6 +1515,7 @@ Params::Json MacroPlaceDB::refresh_sizing_masters_in_place(PlaceOptConfig& cfg,
   routing_grid_xh = 0;
   routing_grid_yh = 0;
   max_net_weight = cfg.geometry.max_net_weight;
+  populate_row_and_node_parity_from_rawdb(rawdb);
 
   auto& m = *timing;
   const int64_t num_vt = m.inst_vt_init.shape.size() == 2 ? m.inst_vt_init.shape[1] : 1;

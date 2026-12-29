@@ -515,6 +515,12 @@ Params::Json NonLinearPlace::apply_projection_runtime_refresh(const PlaceOptConf
     placedb.timing->inst_size_init.data[id] = sizes[id].item<float>();
     placedb.node_size_x[id] = widths[id].item<float>();
     placedb.node_size_y[id] = heights[id].item<float>();
+    if (id >= 0 && static_cast<std::size_t>(id) < placedb.node_is_fs.size()) {
+      placedb.node_is_fs[static_cast<std::size_t>(id)] = 0;
+    }
+    if (d.geom.node_is_fs.defined() && id >= 0 && id < d.geom.node_is_fs.numel()) {
+      d.geom.node_is_fs[id] = 0;
+    }
   }
   for (int64_t row = 0; row < update.changed_pin_ids.numel(); ++row) {
     const auto id = update.changed_pin_ids[row].item<int64_t>();

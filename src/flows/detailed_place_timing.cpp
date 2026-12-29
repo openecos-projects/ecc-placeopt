@@ -1,6 +1,7 @@
 #include <ecc_placeopt/flows/detailed_place_timing.h>
 
 #include <ecc_placeopt/basic_place.h>
+#include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/flows/hold_timing.h>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/non_linear_place.h>
@@ -1154,6 +1155,9 @@ evaluate_detailed_place_guidance(
   try {
     {
       torch::NoGradGuard no_grad;
+      // Ensure single-row movable pin_offset_y matches the row vertical-flip parity of `pos`
+      // before PinPos, SteinerTopo, ElmoreDelay, ExactEgr RC, and StarTdp adjoints evaluate it.
+      sync_row_parity_pin_offsets(placedb, data, pos);
       if (refresh_topology_fn) {
         refresh_topology_fn(pos.detach());
       } else if (ops.steiner_topo_op && ops.pin_pos_op) {

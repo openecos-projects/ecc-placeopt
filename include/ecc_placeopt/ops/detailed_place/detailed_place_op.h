@@ -68,6 +68,10 @@ struct DetailedPlaceArgs {
       pin2node_map, pin_offset_x, pin_offset_y, net_mask;
   double xl, yl, xh, yh, site_width, row_height;
   int64_t num_bins_x, num_bins_y, num_movable_nodes, num_terminal_NIs, num_filler_nodes;
+  /// Optional [num_rows] uint8 row vertical-flip parity (1 for FS/S) and
+  /// [num_movable_nodes] uint8 current flip state matching `pin_offset_y`.
+  torch::Tensor row_is_fs = {};
+  torch::Tensor node_is_fs = {};
 
   DetailedPlaceArgs clone_to_cpu() const;
 };

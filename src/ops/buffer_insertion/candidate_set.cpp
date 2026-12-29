@@ -14,6 +14,7 @@
 #include <ecc_placeopt/ops/buffer_insertion/candidate_set.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -587,22 +588,55 @@ PackedCandidateTopology pack(const PackInputs& p, const CandidateSet& set) {
 CandidateSet build_candidate_set(const CandidateSetInputs& in) {
   LiveTopology live{long_vector(in.net_flat_topo_sort), long_vector(in.net_flat_topo_sort_start), long_vector(in.pin_fa),
                     double_vector(in.node_x), double_vector(in.node_y), double_vector(in.node_x_dbu), double_vector(in.node_y_dbu)};
-  // clock_net_ids: native clock nets and nets of STA clock pins.
-  std::unordered_set<int64_t> clocks;
-  if (in.clock_net_names && !in.clock_net_names->empty()) {
+  // Excluded nets: native clock nets, nets of STA clock pins, dont_touch nets,
+  // and bidirectional (INOUT/TRISTATE) or multi-driver nets.
+  std::unordered_set<int64_t> excluded;
+  if (in.clock_net_names && in.net_names && !in.clock_net_names->empty()) {
     const std::unordered_set<std::string> names(in.clock_net_names->begin(), in.clock_net_names->end());
     for (size_t i = 0; i < in.net_names->size(); ++i) {
-      if (names.count((*in.net_names)[i])) clocks.insert(static_cast<int64_t>(i));
+      if (names.count((*in.net_names)[i])) excluded.insert(static_cast<int64_t>(i));
     }
   }
-  if (in.clock_pins) {
-    for (const auto pin : *in.clock_pins) clocks.insert((*in.pin2net)[pin]);
+  if (in.clock_pins && in.pin2net) {
+    for (const auto pin : *in.clock_pins) {
+      if (pin >= 0 && static_cast<size_t>(pin) < in.pin2net->size()) {
+        excluded.insert((*in.pin2net)[pin]);
+      }
+    }
   }
+  if (in.dont_touch_net_names && in.net_names && !in.dont_touch_net_names->empty()) {
+    const std::unordered_set<std::string> names(in.dont_touch_net_names->begin(),
+                                                in.dont_touch_net_names->end());
+    for (size_t i = 0; i < in.net_names->size(); ++i) {
+      if (names.count((*in.net_names)[i])) excluded.insert(static_cast<int64_t>(i));
+    }
+  }
+  if (in.dont_touch_net_ids) {
+    for (const auto nid : *in.dont_touch_net_ids) excluded.insert(static_cast<int64_t>(nid));
+  }
+  auto has_inout_or_multi_driver = [&](int64_t net_id) -> bool {
+    if (!in.pin_direct || !in.flat_net2pin || !in.flat_net2pin_start) return false;
+    if (net_id < 0 || static_cast<size_t>(net_id + 1) >= in.flat_net2pin_start->size()) return false;
+    const auto begin = (*in.flat_net2pin_start)[net_id];
+    const auto end = (*in.flat_net2pin_start)[net_id + 1];
+    int out_cnt = 0;
+    for (auto idx = begin; idx < end; ++idx) {
+      const auto pid = (*in.flat_net2pin)[idx];
+      if (pid < 0 || static_cast<size_t>(pid) >= in.pin_direct->size()) continue;
+      std::string dir = (*in.pin_direct)[static_cast<size_t>(pid)];
+      for (char& ch : dir) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      if (dir == "INOUT" || dir == "TRISTATE" || dir == "OUTPUT_TRISTATE") return true;
+      if (dir == "OUTPUT") {
+        if (++out_cnt > 1) return true;
+      }
+    }
+    return false;
+  };
   CandidateSet set;
   const int64_t num_nets = static_cast<int64_t>(in.flat_net2pin_start->size()) - 1;
   std::vector<int64_t> net_index_of_candidate;
   for (int64_t net_id = 0; net_id < num_nets; ++net_id) {
-    if (clocks.count(net_id)) continue;
+    if (excluded.count(net_id) || has_inout_or_multi_driver(net_id)) continue;
     RootedNet net;
     if (!build_rooted_net(in, live, net_id, net)) continue;
     if (!native_net_accepted(live, in, net_id)) continue;

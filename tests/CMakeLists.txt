@@ -87,6 +87,14 @@ add_test(NAME no_python_runtime_resyn_p0_contracts
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_resyn_p0_contracts>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
 
+add_executable(test_lec_guardrails test_lec_guardrails.cpp)
+target_link_libraries(test_lec_guardrails PRIVATE ecc_opt EccTools::placeopt_native)
+set_target_properties(test_lec_guardrails PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME lec_guardrails COMMAND test_lec_guardrails)
+add_test(NAME no_python_runtime_lec_guardrails
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_lec_guardrails>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 add_executable(test_module_a_bonnlogic test_module_a_bonnlogic.cpp)
 target_link_libraries(test_module_a_bonnlogic PRIVATE ecc_opt EccTools::placeopt_native)
 set_target_properties(test_module_a_bonnlogic PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")

@@ -144,6 +144,7 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
   uint32_t in_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     if (dir == ieco::PinDir::kOutput) {
@@ -152,16 +153,14 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
     } else if (dir == ieco::PinDir::kInput) {
       ++in_cnt;
       const ieco::NetId inet = design.pinNet(p);
-      if (inet == ieco::kInvalidId || !design.isNetAlive(inet) || design.isClockNet(inet) ||
-          design.isDontTouchNet(inet)) {
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1u || in_cnt == 0u || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-      design.isDontTouchNet(onet)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
     return false;
   }
   if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
@@ -189,7 +188,8 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
       isArithmeticOrParityAtom(design, timing, mid, design.pinTermName(out_pin))) {
     return false;
   }
-  return !timing.masterOutputFunction(mid, design.pinTermName(out_pin)).empty();
+  const auto rpn = timing.masterOutputFunction(mid, design.pinTermName(out_pin));
+  return abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
 
 void stripInternalBuffers(ieco::DesignView& design, const ieco::TimingView& timing,
@@ -302,8 +302,7 @@ RepeaterBranchInfo classifyRepeaterBranch(const ieco::DesignView& design,
   }
   if (out_pin == ieco::kInvalidId) return info;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-      design.isDontTouchNet(onet)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
     return info;
   }
   for (ieco::PinId p : design.netPins(onet)) {
@@ -362,7 +361,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
     }
   }
   for (ieco::NetId n : orig_nets) {
-    if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n)) continue;
+    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) continue;
     const ieco::PinId drv = design.netDriverPin(n);
     if (drv != ieco::kInvalidId && design.isPinAlive(drv)) {
       const float ar = timing.pinArrival(drv, late, ieco::RiseFall::kRise);
@@ -427,7 +426,9 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
     for (ieco::PinId p : design.instPins(inst)) {
       if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput) continue;
       const ieco::NetId inet = design.pinNet(p);
-      if (inet == ieco::kInvalidId || !design.isNetAlive(inet) || design.isClockNet(inet)) continue;
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+        continue;
+      }
       const ieco::PinId drv = design.netDriverPin(inet);
       if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) continue;
       auto it = live_idx.find(design.pinInst(drv));
@@ -583,7 +584,9 @@ LowStackConeResynResult runLowStackConeResyn(ieco::EcoSession& session,
     for (ieco::PinId op : design.instPins(inst)) {
       if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
       const ieco::NetId onet = design.pinNet(op);
-      if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet)) continue;
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+        continue;
+      }
       for (ieco::PinId sp : design.netPins(onet)) {
         if (sp == op || !design.isPinAlive(sp) || design.pinIsIoPort(sp) ||
             design.pinDir(sp) != ieco::PinDir::kInput) {

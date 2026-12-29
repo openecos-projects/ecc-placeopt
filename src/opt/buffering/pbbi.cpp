@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/opt/buffering/buffered_net.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
 
@@ -339,8 +340,8 @@ Proposals generateProposals(const ieco::DesignView& design, const ieco::TimingVi
       if (!design.isPinAlive(p0) || !design.isPinAlive(p1)) continue;
       const ieco::NetId n0 = design.pinNet(p0);
       const ieco::NetId n1 = design.pinNet(p1);
-      if (n0 != ieco::kInvalidId && n0 == n1 && !design.isClockNet(n0) &&
-          !design.isDontTouchNet(n0)) {
+      if (n0 != ieco::kInvalidId && n0 == n1 &&
+          !abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n0)) {
         stages.push_back({n0, p0, p1});
       }
     }

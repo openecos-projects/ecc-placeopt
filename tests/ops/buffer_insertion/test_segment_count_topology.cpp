@@ -296,6 +296,97 @@ int main() {
     auto gradient = torch::autograd::grad({objective}, {state.z})[0];
     TORCH_CHECK(torch::isfinite(gradient).all().item<bool>() && gradient.abs().sum().item<double>() > 0.0,
                 "live-built segment state has no finite z gradient");
+
+    // PO-PHYSYN-01: dont_touch and bidirectional INOUT / multi-driver nets must be excluded
+    // by both build_candidate_set and build_segment_count_topology.
+    {
+      auto dt_inputs = fixture.inputs();
+      const std::vector<std::string> dt_names{"data"};
+      dt_inputs.dont_touch_net_names = &dt_names;
+      const auto dt_cands = build_candidate_set(dt_inputs);
+      const auto dt_topo = build_segment_count_topology(dt_inputs, 2, arrival, slew);
+      TORCH_CHECK(dt_cands.nets.empty() && dt_topo.net_ids.numel() == 0,
+                  "PO-PHYSYN-01: dont_touch_net_names must exclude protected nets");
+
+      auto inout_inputs = fixture.inputs();
+      const std::vector<std::string> pin_dirs{"OUTPUT", "INOUT", "INPUT", "OUTPUT", "INPUT"};
+      inout_inputs.pin_direct = &pin_dirs;
+      const auto io_cands = build_candidate_set(inout_inputs);
+      const auto io_topo = build_segment_count_topology(inout_inputs, 2, arrival, slew);
+      TORCH_CHECK(io_cands.nets.empty() && io_topo.net_ids.numel() == 0,
+                  "PO-PHYSYN-01: bidirectional INOUT nets must be excluded from buffering");
+
+      auto multidrv_inputs = fixture.inputs();
+      const std::vector<std::string> multi_dirs{"OUTPUT", "OUTPUT", "INPUT", "OUTPUT", "INPUT"};
+      multidrv_inputs.pin_direct = &multi_dirs;
+      const auto md_cands = build_candidate_set(multidrv_inputs);
+      const auto md_topo = build_segment_count_topology(multidrv_inputs, 2, arrival, slew);
+      TORCH_CHECK(md_cands.nets.empty() && md_topo.net_ids.numel() == 0,
+                  "PO-PHYSYN-01: multi-driver nets must be excluded from buffering");
+    }
+
+    // PO-PHYSYN-04: legal_buffer_cells must NEVER fall back to index 0 when buffer_main_type_index < 0,
+    // and must reject inverting cells (sense == -1) even when named explicitly.
+    {
+      python_interface::PlaceDBTiming no_buf_timing;
+      no_buf_timing.flat_libcell_names = {"INV_X1"};
+      no_buf_timing.flat_libcell_info = {{"INV_X1", 0, 1, 0}};
+      no_buf_timing.buffer_main_type_index = -1;
+      no_buf_timing.cell_id_2_libpin_id_start = {0, 2};
+      no_buf_timing.flat_lib_pin_cap = {.4, 0.0};
+      no_buf_timing.cell_id_2_arc_id_start = {0, 1};
+      no_buf_timing.flat_libarc_info = {{"A", "Y", 0, 0, -1, 0}};
+      no_buf_timing.f_delay_luts = {lut({1., 2., 3., 4.})};
+      no_buf_timing.r_delay_luts = {lut({2., 3., 4., 5.})};
+      no_buf_timing.f_trans_luts = {lut({.5, 1.5, 2.5, 3.5})};
+      no_buf_timing.r_trans_luts = {lut({1., 2., 3., 4.})};
+
+      bool threw_auto = false;
+      try {
+        (void)build_fixed_buffer_device_values(no_buf_timing, "auto");
+      } catch (const std::invalid_argument&) {
+        threw_auto = true;
+      }
+      TORCH_CHECK(threw_auto, "PO-PHYSYN-04: PlaceDBTiming auto discovery must throw instead of index-0 fallback");
+
+      bool threw_inv = false;
+      try {
+        (void)build_fixed_buffer_device_values(no_buf_timing, "INV_X1");
+      } catch (const std::invalid_argument&) {
+        threw_inv = true;
+      }
+      TORCH_CHECK(threw_inv, "PO-PHYSYN-04: PlaceDBTiming explicit inverter master must be rejected");
+
+      ecc_placeopt::MacroPlaceDBTiming no_buf_macro;
+      no_buf_macro.flat_libcell_names = {"INV_X1"};
+      no_buf_macro.flat_libcell_info = ecc_placeopt::NdArray<float>({0.f, 0.f, 1.f, 0.f}, {1, 4});
+      no_buf_macro.buffer_main_type_index = -1;
+      no_buf_macro.cell_id_2_libpin_id_start = ecc_placeopt::NdArray<int32_t>({0, 2}, {2});
+      no_buf_macro.flat_lib_pin_cap = ecc_placeopt::NdArray<float>({.4f, 0.f}, {2});
+      no_buf_macro.cell_id_2_arc_id_start = ecc_placeopt::NdArray<int32_t>({0, 1}, {2});
+      no_buf_macro.flat_libarc_info = ecc_placeopt::NdArray<int32_t>({0, 1, 0, 0, -1, 0}, {1, 6});
+      no_buf_macro.f_delay = macro_luts({1.f, 2.f, 3.f, 4.f});
+      no_buf_macro.r_delay = macro_luts({2.f, 3.f, 4.f, 5.f});
+      no_buf_macro.f_trans = macro_luts({.5f, 1.5f, 2.5f, 3.5f});
+      no_buf_macro.r_trans = macro_luts({1.f, 2.f, 3.f, 4.f});
+
+      bool macro_threw_auto = false;
+      try {
+        (void)build_fixed_buffer_device_values(no_buf_macro, "");
+      } catch (const std::invalid_argument&) {
+        macro_threw_auto = true;
+      }
+      TORCH_CHECK(macro_threw_auto, "PO-PHYSYN-04: MacroPlaceDBTiming auto discovery must throw instead of index-0 fallback");
+
+      bool macro_threw_inv = false;
+      try {
+        (void)build_fixed_buffer_device_values(no_buf_macro, "INV_X1");
+      } catch (const std::invalid_argument&) {
+        macro_threw_inv = true;
+      }
+      TORCH_CHECK(macro_threw_inv, "PO-PHYSYN-04: MacroPlaceDBTiming explicit inverter master must be rejected");
+    }
+
     std::cout << "segment count topology: ok\n";
   } catch (const std::exception& error) {
     std::cerr << "segment count topology: " << error.what() << '\n';

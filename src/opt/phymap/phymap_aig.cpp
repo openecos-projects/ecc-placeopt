@@ -362,6 +362,10 @@ bool buildPhyAigFromCone(const ieco::DesignView& design, const ieco::TimingView&
       return false;
     }
     const ieco::MasterId mid = design.instMaster(iid);
+    if (timing.isMasterThreeState(mid)) {
+      if (err_out) *err_out = "tri-state master in ExtractedCone";
+      return false;
+    }
     const auto iloc = design.instLocation(iid);
     const float gx = static_cast<float>(iloc.x * inv_dbu);
     const float gy = static_cast<float>(iloc.y * inv_dbu);
@@ -370,13 +374,19 @@ bool buildPhyAigFromCone(const ieco::DesignView& design, const ieco::TimingView&
     ieco::PinId out_pin = ieco::kInvalidId;
     ieco::NetId out_net = ieco::kInvalidId;
     std::string out_term;
+    uint32_t out_cnt = 0u;
 
     for (ieco::PinId p : design.instPins(iid)) {
       if (!design.isPinAlive(p)) continue;
       const auto dir = design.pinDir(p);
+      if (dir == ieco::PinDir::kInout) {
+        if (err_out) *err_out = "bidirectional inout pin on cone instance";
+        return false;
+      }
       const std::string tname(design.pinTermName(p));
       const ieco::NetId nid = design.pinNet(p);
       if (dir == ieco::PinDir::kOutput) {
+        ++out_cnt;
         out_pin = p;
         out_net = nid;
         out_term = tname;
@@ -387,8 +397,8 @@ bool buildPhyAigFromCone(const ieco::DesignView& design, const ieco::TimingView&
         }
       }
     }
-    if (out_pin == ieco::kInvalidId || out_net == ieco::kInvalidId) {
-      if (err_out) *err_out = "missing output pin/net on cone instance";
+    if (out_cnt != 1u || out_pin == ieco::kInvalidId || out_net == ieco::kInvalidId) {
+      if (err_out) *err_out = "missing or multi-output pin/net on cone instance";
       return false;
     }
 
@@ -396,6 +406,12 @@ bool buildPhyAigFromCone(const ieco::DesignView& design, const ieco::TimingView&
     if (rpn.empty()) {
       if (err_out)
         *err_out = "missing output RPN for master " + std::string(design.masterName(mid));
+      return false;
+    }
+    if (!abc_bridge::allConnectedInputsCoveredByRpn(design, iid, rpn)) {
+      if (err_out)
+        *err_out = "unreferenced signal input pin missing from RPN for master " +
+                   std::string(design.masterName(mid));
       return false;
     }
 

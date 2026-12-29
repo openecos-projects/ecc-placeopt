@@ -343,35 +343,106 @@ BufferDriveLibrary build_fast_buffer_drive_library(const python_interface::Place
     double intrinsic_delay = 0.0;
     double target_load = 0.0;
   };
+
+  auto isDisallowedSpecialBufferName = [](const std::string& upper) {
+    return upper.find("CLK") != std::string::npos || upper.find("CKB") != std::string::npos ||
+           upper.find("CKBUF") != std::string::npos || upper.find("ICG") != std::string::npos ||
+           upper.find("TBUF") != std::string::npos || upper.find("BUFT") != std::string::npos ||
+           upper.find("BUFIF") != std::string::npos || upper.find("EBUF") != std::string::npos ||
+           upper.find("TRI") != std::string::npos || upper.find("ISO") != std::string::npos ||
+           upper.find("AOBUF") != std::string::npos || upper.find("LVL") != std::string::npos ||
+           upper.find("CLAMP") != std::string::npos;
+  };
+
+  auto isVerifiedPlainBuffer = [&](size_t cell_id, const std::string& name) -> bool {
+    if (analysis::isDelayCellName(name)) return false;
+    std::string upper = name;
+    for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (isDisallowedSpecialBufferName(upper)) return false;
+
+    // Require physical single-row dimensions when cell dimensions are populated.
+    if (cell_id < timing.flat_libcell_width.size() && timing.flat_libcell_width[cell_id] <= 0.0) {
+      return false;
+    }
+    if (cell_id < timing.flat_libcell_height.size() && timing.flat_libcell_height[cell_id] <= 0.0) {
+      return false;
+    }
+
+    // Require exactly 2 signal pins (1 positive-cap input + 1 output) when pin metadata exists.
+    if (cell_id + 1 >= timing.cell_id_2_libpin_id_start.size()) return false;
+    const int64_t p0 = timing.cell_id_2_libpin_id_start[cell_id];
+    const int64_t p1 = timing.cell_id_2_libpin_id_start[cell_id + 1];
+    if (p0 < 0 || p1 - p0 != 2) return false;
+    if (static_cast<size_t>(p1) > timing.flat_lib_pin_cap.size()) return false;
+    int pos_cap_pins = 0;
+    for (int64_t p = p0; p < p1; ++p) {
+      if (timing.flat_lib_pin_cap[static_cast<size_t>(p)] > 0.0) ++pos_cap_pins;
+    }
+    if (pos_cap_pins != 1) return false;
+
+    // Require at least 1 combinational, strictly positive-unate timing arc on a single (in -> out)
+    // pin pair, with no clock-triggered, check, or latch-data arcs.
+    if (cell_id + 1 >= timing.cell_id_2_arc_id_start.size()) return false;
+    const int64_t a0 = timing.cell_id_2_arc_id_start[cell_id];
+    const int64_t a1 = timing.cell_id_2_arc_id_start[cell_id + 1];
+    if (a0 < 0 || a1 <= a0) return false;
+    if (static_cast<size_t>(a1) > timing.flat_libarc_info.size()) return false;
+    std::string src_port;
+    std::string dst_port;
+    for (int64_t a = a0; a < a1; ++a) {
+      const auto& arc = timing.flat_libarc_info[static_cast<size_t>(a)];
+      // Positive-unate == +1; reject inverting (-1), non-unate (0), or clock-triggered (trigger != 0).
+      if (arc.sense != 1 || arc.trigger != 0) return false;
+      if (static_cast<size_t>(a) < timing.flat_libarc_check_types.size() &&
+          timing.flat_libarc_check_types[static_cast<size_t>(a)] != 0) {
+        return false;
+      }
+      if (static_cast<size_t>(a) < timing.flat_libarc_is_latch_data.size() &&
+          timing.flat_libarc_is_latch_data[static_cast<size_t>(a)]) {
+        return false;
+      }
+      if (arc.source_port.empty() || arc.sink_port.empty() || arc.source_port == arc.sink_port) {
+        return false;
+      }
+      if (src_port.empty()) {
+        src_port = arc.source_port;
+        dst_port = arc.sink_port;
+      } else if (arc.source_port != src_port || arc.sink_port != dst_port) {
+        return false;
+      }
+    }
+    return !src_port.empty();
+  };
+
+  std::set<int64_t> candidate_main_ids(timing.buffer_main_type_candidate_indices.begin(),
+                                       timing.buffer_main_type_candidate_indices.end());
+  if (candidate_main_ids.empty() && timing.buffer_main_type_index >= 0) {
+    candidate_main_ids.insert(timing.buffer_main_type_index);
+  }
+
   std::vector<CandBuf> cands;
   const size_t n = std::min(timing.flat_libcell_names.size(), timing.flat_libcell_info.size());
   for (size_t i = 0; i < n; ++i) {
     const auto& name = timing.flat_libcell_names[i];
     const auto& info = timing.flat_libcell_info[i];
-    if (analysis::isDelayCellName(name)) continue;
-    // Match single-input single-output buffer masters (BUF* / *BUF*) with valid timing arcs.
-    std::string upper = name;
-    for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    if (upper.find("BUF") == std::string::npos || upper.find("CLK") != std::string::npos ||
-        upper.find("CKB") != std::string::npos) {
+    if (!candidate_main_ids.empty() && candidate_main_ids.count(info.main_id) == 0) {
       continue;
     }
+    if (!isVerifiedPlainBuffer(i, name)) continue;
     double intr = 0.0;
     double cap_load = 0.02;
-    if (i + 1 < timing.cell_id_2_arc_id_start.size()) {
-      const int64_t a0 = timing.cell_id_2_arc_id_start[i];
-      const int64_t a1 = timing.cell_id_2_arc_id_start[i + 1];
-      if (a0 < a1 && static_cast<size_t>(a0) < timing.r_delay_luts.size()) {
-        const auto& lut = timing.r_delay_luts[static_cast<size_t>(a0)];
-        if (!lut.values.empty()) intr = lut.values.front();
-        if (!lut.axis2.empty()) cap_load = std::max(1e-4, lut.axis2.back() * 0.5);
-      }
+    const int64_t a0 = timing.cell_id_2_arc_id_start[i];
+    const int64_t a1 = timing.cell_id_2_arc_id_start[i + 1];
+    if (a0 < a1 && static_cast<size_t>(a0) < timing.r_delay_luts.size()) {
+      const auto& lut = timing.r_delay_luts[static_cast<size_t>(a0)];
+      if (!lut.values.empty()) intr = lut.values.front();
+      if (!lut.axis2.empty()) cap_load = std::max(1e-4, lut.axis2.back() * 0.5);
     }
     cands.push_back({static_cast<int64_t>(i), name, info.main_id,
                      static_cast<double>(info.size_index), intr, cap_load});
   }
   if (cands.empty()) {
-    throw std::runtime_error("fast_buffers produced zero non-delay candidate buffers");
+    throw std::runtime_error("fast_buffers produced zero verified non-inverting candidate buffers");
   }
   std::sort(cands.begin(), cands.end(), [](const CandBuf& a, const CandBuf& b) {
     if (a.size_value != b.size_value) return a.size_value < b.size_value;

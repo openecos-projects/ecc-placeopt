@@ -5,6 +5,7 @@
 #include <cmath>
 #include <unordered_set>
 
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
 
 namespace ecc_placeopt::opt {
@@ -95,7 +96,7 @@ std::vector<PathCandidate> generatePathCandidates(
       if (!design.isPinAlive(p)) continue;
       const ieco::NetId net = design.pinNet(p);
       if (net == ieco::kInvalidId || !seen_nets.insert(net).second) continue;
-      if (design.isClockNet(net) || design.isDontTouchNet(net)) continue;
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, net)) continue;
       const auto net_pins = design.netPins(net);
       if (net_pins.size() < 2) continue;
 

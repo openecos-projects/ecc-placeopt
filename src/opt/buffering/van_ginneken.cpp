@@ -8,6 +8,7 @@
 #include <queue>
 #include <unordered_map>
 
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/opt/buffering/vg_cuda.hpp"
 
 namespace ecc_placeopt::opt {
@@ -1362,8 +1363,7 @@ DualPolarityVgResult solveDualPolarityVgForNet(
     bool* scored_internal_arcs, uint32_t max_depth, const VgTreeConstraints& constraints) {
   if (scored_internal_arcs) *scored_internal_arcs = false;
   DualPolarityVgResult empty;
-  if (!design.isNetAlive(net) || design.isClockNet(net) || timing.isClockNet(net) ||
-      design.isDontTouchNet(net)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, net)) {
     return empty;
   }
   const ieco::PinId drv_pin = design.netDriverPin(net);
@@ -1693,7 +1693,7 @@ VgForestSolutions solveVgForest(
   std::vector<ieco::NetId> valid_nets;
 
   for (ieco::NetId net : nets) {
-    if (!design.isNetAlive(net) || design.isClockNet(net) || design.isDontTouchNet(net)) continue;
+    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, net)) continue;
     const ieco::PinId dp = design.netDriverPin(net);
     if (dp == ieco::kInvalidId) continue;
     const auto bnet = buildBufferedNetTree(net, design, timing, parasitics, routing,

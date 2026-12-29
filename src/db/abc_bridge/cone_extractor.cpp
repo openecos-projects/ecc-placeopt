@@ -59,6 +59,11 @@ bool isProtectedHfnRepeater(const ieco::DesignView& design,
 
 namespace {
 
+bool isSupplyPinTerm(std::string_view t) {
+  return t == "VDD" || t == "VSS" || t == "VPWR" || t == "VGND" || t == "VNB" || t == "VPB" ||
+         t == "VNW" || t == "VPW";
+}
+
 bool isEligibleConeInst(const ieco::DesignView& design, const ieco::TimingView& timing,
                         ieco::InstId iid, bool exclude_hfn_inv, bool exclude_hfn_buf,
                         std::string& out_term, std::vector<ieco::LogicTermToken>& out_rpn) {
@@ -80,30 +85,20 @@ bool isEligibleConeInst(const ieco::DesignView& design, const ieco::TimingView& 
   for (ieco::PinId p : design.instPins(iid)) {
     if (!design.isPinAlive(p)) continue;
     if (timing.isClockPin(p)) return false;
+    const auto dir = design.pinDir(p);
+    if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId nid = design.pinNet(p);
-    if (nid != ieco::kInvalidId) {
-      if (design.isClockNet(nid) || timing.isClockNet(nid) || design.isDontTouchNet(nid)) {
-        return false;
-      }
-      // Exclude gates touching bidirectional INOUT nets/ports so ABC never breaks tristate IOs.
-      if (design.isNetAlive(nid)) {
-        for (ieco::PinId np : design.netPins(nid)) {
-          if (design.isPinAlive(np) && design.pinDir(np) == ieco::PinDir::kInout) {
-            return false;
-          }
-        }
-      }
+    if (nid != ieco::kInvalidId && isProtectedOrClockOrTristateNet(design, timing, nid)) {
+      return false;
     }
-    if (design.pinDir(p) == ieco::PinDir::kOutput) {
+    if (dir == ieco::PinDir::kOutput) {
       ++out_cnt;
       out_term = std::string(design.pinTermName(p));
-    } else if (design.pinDir(p) == ieco::PinDir::kInout) {
-      return false;
     }
   }
   if (out_cnt != 1 || out_term.empty()) return false;
   out_rpn = timing.masterOutputFunction(mid, out_term);
-  return !out_rpn.empty();
+  return allConnectedInputsCoveredByRpn(design, iid, out_rpn);
 }
 
 /// Returns +1 if `nid` is driven by a single zero-input constant-1 tie cell,
@@ -147,6 +142,59 @@ uint32_t countNetDrivers(const ieco::DesignView& design, ieco::NetId nid) {
   return cnt;
 }
 
+bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
+                                     const ieco::TimingView& timing,
+                                     ieco::NetId nid) {
+  if (nid == ieco::kInvalidId || !design.isNetAlive(nid)) return true;
+  if (design.isClockNet(nid) || timing.isClockNet(nid) || design.isDontTouchNet(nid)) {
+    return true;
+  }
+  uint32_t drv_cnt = 0u;
+  for (ieco::PinId np : design.netPins(nid)) {
+    if (!design.isPinAlive(np)) continue;
+    if (timing.isClockPin(np)) return true;
+    const auto dir = design.pinDir(np);
+    if (dir == ieco::PinDir::kInout) return true;
+    const bool is_drv = design.pinIsIoPort(np) ? (dir == ieco::PinDir::kInput)
+                                               : (dir == ieco::PinDir::kOutput);
+    if (is_drv) {
+      ++drv_cnt;
+      if (drv_cnt > 1u) return true;
+      if (!design.pinIsIoPort(np)) {
+        const ieco::InstId di = design.pinInst(np);
+        if (di != ieco::kInvalidId && design.isInstAlive(di) &&
+            timing.isMasterThreeState(design.instMaster(di))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool allConnectedInputsCoveredByRpn(const ieco::DesignView& design,
+                                    ieco::InstId inst,
+                                    std::span<const ieco::LogicTermToken> rpn) {
+  if (rpn.empty() || inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
+  std::unordered_set<std::string_view> ref_ports;
+  ref_ports.reserve(rpn.size());
+  for (const auto& tok : rpn) {
+    if (tok.op == ieco::LogicTermToken::Op::kPort) {
+      ref_ports.insert(tok.port_name);
+    }
+  }
+  for (ieco::PinId p : design.instPins(inst)) {
+    if (!design.isPinAlive(p)) continue;
+    const auto dir = design.pinDir(p);
+    if (dir == ieco::PinDir::kInout) return false;
+    if (dir != ieco::PinDir::kInput) continue;
+    const std::string_view tn = design.pinTermName(p);
+    if (isSupplyPinTerm(tn)) continue;
+    if (ref_ports.count(tn) == 0u) return false;
+  }
+  return true;
+}
+
 bool hasExternalCombinationalReentry(const ieco::DesignView& design,
                                      const ieco::TimingView& timing,
                                      const std::unordered_set<ieco::InstId>& region,
@@ -182,7 +230,8 @@ bool hasExternalCombinationalReentry(const ieco::DesignView& design,
       for (ieco::PinId op : design.instPins(inst)) {
         if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
         const ieco::NetId onid = design.pinNet(op);
-        if (onid == ieco::kInvalidId || !design.isNetAlive(onid) || design.isClockNet(onid)) {
+        if (onid == ieco::kInvalidId || !design.isNetAlive(onid) || design.isClockNet(onid) ||
+            timing.isClockNet(onid)) {
           continue;
         }
         if (pi_set.count(onid) > 0) return true;
@@ -721,13 +770,25 @@ abc::Abc_Ntk_t* extractConeToAbcAigLocked(const ieco::DesignView& design,
   // Evaluate each topologically sorted gate's RPN Boolean formula directly into AIG nodes.
   // P0-A: Fail closed on any unresolved functional input (NEVER fabricate constant 0!).
   for (ieco::InstId iid : cone.cone_insts) {
+    if (!design.isInstAlive(iid)) {
+      abc::Abc_NtkDelete(ntk);
+      return nullptr;
+    }
     const ieco::MasterId mid = design.instMaster(iid);
+    if (timing.isMasterThreeState(mid)) {
+      abc::Abc_NtkDelete(ntk);
+      return nullptr;
+    }
     std::unordered_map<std::string, abc::Abc_Obj_t*> port_aig;
     ieco::NetId out_net = ieco::kInvalidId;
     std::string out_term;
 
     for (ieco::PinId p : design.instPins(iid)) {
       if (!design.isPinAlive(p)) continue;
+      if (design.pinDir(p) == ieco::PinDir::kInout) {
+        abc::Abc_NtkDelete(ntk);
+        return nullptr;
+      }
       const ieco::NetId nid = design.pinNet(p);
       const std::string tn(design.pinTermName(p));
       if (design.pinDir(p) == ieco::PinDir::kOutput) {
@@ -755,7 +816,8 @@ abc::Abc_Ntk_t* extractConeToAbcAigLocked(const ieco::DesignView& design,
     }
 
     const auto rpn = timing.masterOutputFunction(mid, out_term);
-    if (rpn.empty() || out_net == ieco::kInvalidId || countNetDrivers(design, out_net) != 1u) {
+    if (rpn.empty() || out_net == ieco::kInvalidId || countNetDrivers(design, out_net) != 1u ||
+        !allConnectedInputsCoveredByRpn(design, iid, rpn)) {
       abc::Abc_NtkDelete(ntk);
       return nullptr;
     }

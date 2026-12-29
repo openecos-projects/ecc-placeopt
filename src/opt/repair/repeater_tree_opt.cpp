@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <queue>
 #include <type_traits>
 #include <unordered_map>
@@ -2556,60 +2557,113 @@ ieco::BufferTreePlan buildCompactHfnBufferPlan(
   if (leaves.size() <= fanout_cap) return plan;
 
   std::vector<const ExtractedRepeaterTree::Leaf*> pos_leaves;
+  std::vector<const ExtractedRepeaterTree::Leaf*> inv_leaves;
   pos_leaves.reserve(leaves.size());
+  std::unordered_set<ieco::PinId> seen_leaf_pins;
+  seen_leaf_pins.reserve(leaves.size() * 2 + 4);
   for (const auto& lf : leaves) {
-    if (!lf.inverted) pos_leaves.push_back(&lf);
+    if (lf.pin == ieco::kInvalidId || !seen_leaf_pins.insert(lf.pin).second) {
+      return ieco::BufferTreePlan{root_net, {}};
+    }
+    if (lf.inverted) {
+      inv_leaves.push_back(&lf);
+    } else {
+      pos_leaves.push_back(&lf);
+    }
   }
-  if (pos_leaves.size() <= fanout_cap) return plan;
+  if (inv_leaves.empty() && pos_leaves.size() <= fanout_cap) return plan;
 
-  std::sort(pos_leaves.begin(), pos_leaves.end(),
-            [](const ExtractedRepeaterTree::Leaf* a, const ExtractedRepeaterTree::Leaf* b) {
-              const bool ac = a->slack_s < 0.0f;
-              const bool bc = b->slack_s < 0.0f;
-              if (ac != bc) return ac > bc;
-              if (a->loc.x != b->loc.x) return a->loc.x < b->loc.x;
-              return a->loc.y < b->loc.y;
-            });
+  auto sortLeaves = [](std::vector<const ExtractedRepeaterTree::Leaf*>& group) {
+    std::sort(group.begin(), group.end(),
+              [](const ExtractedRepeaterTree::Leaf* a, const ExtractedRepeaterTree::Leaf* b) {
+                const bool ac = a->slack_s < 0.0f;
+                const bool bc = b->slack_s < 0.0f;
+                if (ac != bc) return ac > bc;
+                if (a->loc.x != b->loc.x) return a->loc.x < b->loc.x;
+                return a->loc.y < b->loc.y;
+              });
+  };
+  sortLeaves(pos_leaves);
+  sortLeaves(inv_leaves);
+
+  auto selectCompactLeafInverter = [&](float req_load_cap, float max_cap_util) -> ieco::MasterId {
+    ieco::MasterId best_fit = ieco::kInvalidId;
+    double best_fit_area = std::numeric_limits<double>::infinity();
+    ieco::MasterId largest = ieco::kInvalidId;
+    float largest_cap = -1.0f;
+    for (const auto& rep : candidates.repeaterCandidates(/*include_inverters=*/true)) {
+      if (!rep.is_inverter || rep.master == ieco::kInvalidId) continue;
+      if (!timing.isMasterInverter(rep.master)) continue;
+      const auto* mi = candidates.info(rep.master);
+      if (mi && mi->is_delay_cell) continue;
+      if (rep.max_cap_f > largest_cap) {
+        largest_cap = rep.max_cap_f;
+        largest = rep.master;
+      }
+      if (rep.max_cap_f * max_cap_util >= req_load_cap) {
+        const double area = mi ? mi->area_dbu2 : static_cast<double>(rep.input_cap_f);
+        if (area < best_fit_area) {
+          best_fit_area = area;
+          best_fit = rep.master;
+        }
+      }
+    }
+    return best_fit != ieco::kInvalidId ? best_fit : largest;
+  };
 
   const double dbu_per_m = std::max(1.0, static_cast<double>(design.dbuPerMicron())) * 1e6;
   const double wire_c_per_dbu = std::max(0.0, parasitics.effectiveSignalCapFPerM()) / dbu_per_m;
 
   std::vector<size_t> leaf_buf_indices;
-  for (size_t i = 0; i < pos_leaves.size(); i += fanout_cap) {
-    const size_t end = std::min(pos_leaves.size(), i + fanout_cap);
-    int64_t cx = 0, cy = 0;
-    int32_t min_x = pos_leaves[i]->loc.x, max_x = min_x;
-    int32_t min_y = pos_leaves[i]->loc.y, max_y = min_y;
-    float pin_cap_sum = 0.0f;
-    std::vector<ieco::PinId> cluster_pins;
-    cluster_pins.reserve(end - i);
-    for (size_t k = i; k < end; ++k) {
-      const auto* lf = pos_leaves[k];
-      cluster_pins.push_back(lf->pin);
-      cx += lf->loc.x;
-      cy += lf->loc.y;
-      min_x = std::min(min_x, lf->loc.x);
-      max_x = std::max(max_x, lf->loc.x);
-      min_y = std::min(min_y, lf->loc.y);
-      max_y = std::max(max_y, lf->loc.y);
-      pin_cap_sum += lf->cap_f;
+  auto emitLeafClusters = [&](const std::vector<const ExtractedRepeaterTree::Leaf*>& group,
+                              bool inverted_group) -> bool {
+    for (size_t i = 0; i < group.size(); i += fanout_cap) {
+      const size_t end = std::min(group.size(), i + fanout_cap);
+      int64_t cx = 0, cy = 0;
+      int32_t min_x = group[i]->loc.x, max_x = min_x;
+      int32_t min_y = group[i]->loc.y, max_y = min_y;
+      float pin_cap_sum = 0.0f;
+      std::vector<ieco::PinId> cluster_pins;
+      cluster_pins.reserve(end - i);
+      for (size_t k = i; k < end; ++k) {
+        const auto* lf = group[k];
+        cluster_pins.push_back(lf->pin);
+        cx += lf->loc.x;
+        cy += lf->loc.y;
+        min_x = std::min(min_x, lf->loc.x);
+        max_x = std::max(max_x, lf->loc.x);
+        min_y = std::min(min_y, lf->loc.y);
+        max_y = std::max(max_y, lf->loc.y);
+        pin_cap_sum += lf->cap_f;
+      }
+      const double hpwl_dbu =
+          static_cast<double>(max_x - min_x) + static_cast<double>(max_y - min_y);
+      const float req_load_cap =
+          pin_cap_sum + static_cast<float>(1.2 * hpwl_dbu * wire_c_per_dbu);
+
+      const ieco::MasterId leaf_master =
+          inverted_group ? selectCompactLeafInverter(req_load_cap, 0.85f)
+                         : candidates.selectCompactLeafBuffer(req_load_cap, 0.85f);
+      if (leaf_master == ieco::kInvalidId) return false;
+      if (inverted_group ? !timing.isMasterInverter(leaf_master)
+                         : !timing.isMasterBuffer(leaf_master)) {
+        return false;
+      }
+
+      ieco::BufferTreeNode bn;
+      bn.master = leaf_master;
+      bn.location = {static_cast<int32_t>(cx / static_cast<int64_t>(end - i)),
+                     static_cast<int32_t>(cy / static_cast<int64_t>(end - i))};
+      bn.loads = std::move(cluster_pins);
+      const size_t idx = plan.nodes.size();
+      plan.nodes.push_back(std::move(bn));
+      leaf_buf_indices.push_back(idx);
     }
-    const double hpwl_dbu = static_cast<double>(max_x - min_x) + static_cast<double>(max_y - min_y);
-    const float req_load_cap =
-        pin_cap_sum + static_cast<float>(1.2 * hpwl_dbu * wire_c_per_dbu);
+    return true;
+  };
 
-    // Compact HFN leaf buffer selection (Plan Section 6 item 2)!
-    const ieco::MasterId leaf_master = candidates.selectCompactLeafBuffer(req_load_cap, 0.85f);
-    if (leaf_master == ieco::kInvalidId) continue;
-
-    ieco::BufferTreeNode bn;
-    bn.master = leaf_master;
-    bn.location = {static_cast<int32_t>(cx / static_cast<int64_t>(end - i)),
-                   static_cast<int32_t>(cy / static_cast<int64_t>(end - i))};
-    bn.loads = std::move(cluster_pins);
-    const size_t idx = plan.nodes.size();
-    plan.nodes.push_back(std::move(bn));
-    leaf_buf_indices.push_back(idx);
+  if (!emitLeafClusters(pos_leaves, false) || !emitLeafClusters(inv_leaves, true)) {
+    return ieco::BufferTreePlan{root_net, {}};
   }
 
   if (leaf_buf_indices.size() > fanout_cap) {
@@ -2631,7 +2685,9 @@ ieco::BufferTreePlan buildCompactHfnBufferPlan(
         }
         const ieco::MasterId trunk_m =
             candidates.selectCompactLeafBuffer(cap_sum * 1.5f, 0.80f);
-        if (trunk_m == ieco::kInvalidId) continue;
+        if (trunk_m == ieco::kInvalidId || !timing.isMasterBuffer(trunk_m)) {
+          return ieco::BufferTreePlan{root_net, {}};
+        }
         ieco::BufferTreeNode tn;
         tn.master = trunk_m;
         tn.location = {static_cast<int32_t>(cx / static_cast<int64_t>(end - i)),
@@ -2641,11 +2697,58 @@ ieco::BufferTreePlan buildCompactHfnBufferPlan(
         plan.nodes.push_back(std::move(tn));
         next_level.push_back(idx);
       }
-      if (next_level.empty()) break;
+      if (next_level.empty()) return ieco::BufferTreePlan{root_net, {}};
       level_nodes = std::move(next_level);
     }
   }
-  (void)timing;
+
+  // Final polarity-parity & full-leaf-coverage invariant verification before returning.
+  std::unordered_map<ieco::PinId, bool> expected_inv;
+  expected_inv.reserve(leaves.size() * 2 + 4);
+  for (const auto& lf : leaves) expected_inv[lf.pin] = lf.inverted;
+
+  std::vector<uint8_t> has_parent(plan.nodes.size(), 0u);
+  for (const auto& node : plan.nodes) {
+    for (size_t cid : node.children) {
+      if (cid >= plan.nodes.size() || has_parent[cid]) {
+        return ieco::BufferTreePlan{root_net, {}};
+      }
+      has_parent[cid] = 1u;
+    }
+  }
+  std::unordered_map<ieco::PinId, bool> actual_inv;
+  actual_inv.reserve(leaves.size() * 2 + 4);
+  std::vector<uint8_t> visited(plan.nodes.size(), 0u);
+  std::function<bool(size_t, bool)> verifyNode = [&](size_t idx, bool parity) -> bool {
+    if (visited[idx]) return false;
+    visited[idx] = 1u;
+    const auto& node = plan.nodes[idx];
+    const bool is_inv = timing.isMasterInverter(node.master);
+    const bool is_buf = timing.isMasterBuffer(node.master);
+    if (!is_inv && !is_buf) return false;
+    const bool out_parity = is_inv ? !parity : parity;
+    for (ieco::PinId lp : node.loads) {
+      if (!actual_inv.emplace(lp, out_parity).second) return false;
+    }
+    for (size_t cid : node.children) {
+      if (!verifyNode(cid, out_parity)) return false;
+    }
+    return true;
+  };
+  for (size_t i = 0; i < plan.nodes.size(); ++i) {
+    if (!has_parent[i] && !verifyNode(i, false)) {
+      return ieco::BufferTreePlan{root_net, {}};
+    }
+  }
+  if (actual_inv.size() != expected_inv.size()) {
+    return ieco::BufferTreePlan{root_net, {}};
+  }
+  for (const auto& [lp, want_inv] : expected_inv) {
+    const auto it = actual_inv.find(lp);
+    if (it == actual_inv.end() || it->second != want_inv) {
+      return ieco::BufferTreePlan{root_net, {}};
+    }
+  }
   return plan;
 }
 

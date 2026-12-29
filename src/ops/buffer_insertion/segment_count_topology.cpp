@@ -7,6 +7,7 @@
 #include "PlaceDBTiming.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -67,22 +68,6 @@ bool finite_node(const LiveArrays& live, int64_t node) {
   return node >= 0 && node < static_cast<int64_t>(live.node_x.size())
       && std::isfinite(live.node_x[node]) && std::isfinite(live.node_y[node])
       && std::isfinite(live.node_x_dbu[node]) && std::isfinite(live.node_y_dbu[node]);
-}
-
-bool clock_net(const CandidateSetInputs& in, int64_t net_id) {
-  if (in.clock_net_names && in.net_names && net_id >= 0
-      && net_id < static_cast<int64_t>(in.net_names->size())) {
-    const auto& name = (*in.net_names)[net_id];
-    if (std::find(in.clock_net_names->begin(), in.clock_net_names->end(), name) != in.clock_net_names->end()) {
-      return true;
-    }
-  }
-  if (in.clock_pins && in.pin2net) {
-    for (const auto pin : *in.clock_pins) {
-      if (pin >= 0 && pin < static_cast<int64_t>(in.pin2net->size()) && (*in.pin2net)[pin] == net_id) return true;
-    }
-  }
-  return false;
 }
 
 bool build_net_tree(const CandidateSetInputs& in, const LiveArrays& live, int64_t net_id,
@@ -496,29 +481,112 @@ struct LegalBufferSelection {
   int64_t fixed_bsu_index = 0;
 };
 
+bool is_verified_plain_buffer_cell(const python_interface::PlaceDBTiming& timing, int64_t cell_id) {
+  if (cell_id < 0 || static_cast<size_t>(cell_id) >= timing.flat_libcell_names.size()) return false;
+  if (static_cast<size_t>(cell_id + 1) < timing.cell_id_2_libpin_id_start.size()) {
+    const int64_t p0 = timing.cell_id_2_libpin_id_start[static_cast<size_t>(cell_id)];
+    const int64_t p1 = timing.cell_id_2_libpin_id_start[static_cast<size_t>(cell_id + 1)];
+    if (p0 < 0 || p1 <= p0 || p1 - p0 > 2) return false;
+  }
+  if (!timing.flat_libarc_info.empty() &&
+      static_cast<size_t>(cell_id + 1) < timing.cell_id_2_arc_id_start.size()) {
+    const int64_t a0 = timing.cell_id_2_arc_id_start[static_cast<size_t>(cell_id)];
+    const int64_t a1 = timing.cell_id_2_arc_id_start[static_cast<size_t>(cell_id + 1)];
+    if (a0 < 0 || a1 <= a0 || static_cast<size_t>(a1) > timing.flat_libarc_info.size()) return false;
+    std::string src_port;
+    std::string dst_port;
+    for (int64_t a = a0; a < a1; ++a) {
+      const auto& arc = timing.flat_libarc_info[static_cast<size_t>(a)];
+      if (arc.sense != 1 || arc.trigger != 0) return false;
+      if (static_cast<size_t>(a) < timing.flat_libarc_check_types.size() &&
+          timing.flat_libarc_check_types[static_cast<size_t>(a)] != 0) {
+        return false;
+      }
+      if (static_cast<size_t>(a) < timing.flat_libarc_is_latch_data.size() &&
+          timing.flat_libarc_is_latch_data[static_cast<size_t>(a)]) {
+        return false;
+      }
+      if (arc.source_port.empty() || arc.sink_port.empty() || arc.source_port == arc.sink_port) {
+        return false;
+      }
+      if (src_port.empty()) {
+        src_port = arc.source_port;
+        dst_port = arc.sink_port;
+      } else if (arc.source_port != src_port || arc.sink_port != dst_port) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool is_verified_plain_buffer_cell(const MacroPlaceDBTiming& timing, int64_t cell_id) {
+  if (cell_id < 0 || static_cast<size_t>(cell_id) >= timing.flat_libcell_names.size()) return false;
+  if (cell_id + 1 < timing.cell_id_2_libpin_id_start.size()) {
+    const int64_t p0 = timing.cell_id_2_libpin_id_start.data[static_cast<size_t>(cell_id)];
+    const int64_t p1 = timing.cell_id_2_libpin_id_start.data[static_cast<size_t>(cell_id + 1)];
+    if (p0 < 0 || p1 <= p0 || p1 - p0 > 2) return false;
+  }
+  if (timing.flat_libarc_info.shape.size() >= 2 && timing.flat_libarc_info.shape[0] > 0 &&
+      timing.flat_libarc_info.shape[1] >= 6 && cell_id + 1 < timing.cell_id_2_arc_id_start.size()) {
+    const int64_t cols = timing.flat_libarc_info.shape[1];
+    const int64_t arc_rows = timing.flat_libarc_info.shape[0];
+    const int64_t a0 = timing.cell_id_2_arc_id_start.data[static_cast<size_t>(cell_id)];
+    const int64_t a1 = timing.cell_id_2_arc_id_start.data[static_cast<size_t>(cell_id + 1)];
+    if (a0 < 0 || a1 <= a0 || a1 > arc_rows) return false;
+    int32_t src_id = -1;
+    int32_t dst_id = -1;
+    for (int64_t a = a0; a < a1; ++a) {
+      const int32_t s = timing.flat_libarc_info.data[static_cast<size_t>(a * cols + 0)];
+      const int32_t d = timing.flat_libarc_info.data[static_cast<size_t>(a * cols + 1)];
+      const int32_t sense = timing.flat_libarc_info.data[static_cast<size_t>(a * cols + 4)];
+      const int32_t trigger = timing.flat_libarc_info.data[static_cast<size_t>(a * cols + 5)];
+      if (sense != 1 || trigger != 0 || s == d) return false;
+      if (a < timing.flat_libarc_check_types.size() &&
+          timing.flat_libarc_check_types.data[static_cast<size_t>(a)] != 0) {
+        return false;
+      }
+      if (src_id < 0) {
+        src_id = s;
+        dst_id = d;
+      } else if (src_id != s || dst_id != d) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 LegalBufferSelection legal_buffer_cells(const python_interface::PlaceDBTiming& timing,
                                          const std::string& master_name) {
   int64_t fixed_cell = -1;
   if (master_name.empty() || master_name == "auto") {
-    // Auto-discover a legal buffer master from timing.buffer_main_type_index (preferring
-    // the lowest VT index and smallest/median drive strength), falling back to the first cell.
-    int64_t main_id = timing.buffer_main_type_index;
+    // Auto-discover a verified non-inverting buffer master from timing.buffer_main_type_index
+    // or buffer_main_type_candidate_indices. Never fall back to arbitrary library index 0.
+    std::vector<int64_t> allowed_main_ids;
+    if (timing.buffer_main_type_index >= 0) {
+      allowed_main_ids.push_back(timing.buffer_main_type_index);
+    } else {
+      for (int64_t mid : timing.buffer_main_type_candidate_indices) {
+        if (mid >= 0) allowed_main_ids.push_back(mid);
+      }
+    }
     std::vector<std::tuple<int64_t, double, int64_t>> candidates;
-    if (main_id >= 0) {
+    for (int64_t main_id : allowed_main_ids) {
       for (int64_t cell = 0; cell < static_cast<int64_t>(timing.flat_libcell_info.size()); ++cell) {
         const auto& info = timing.flat_libcell_info[cell];
-        if (info.main_id == main_id) {
+        if (info.main_id == main_id && is_verified_plain_buffer_cell(timing, cell)) {
           candidates.emplace_back(info.vt_index, static_cast<double>(info.size_index), cell);
         }
       }
+      if (!candidates.empty()) break;
     }
     if (!candidates.empty()) {
       std::sort(candidates.begin(), candidates.end());
       fixed_cell = std::get<2>(candidates.front());
-    } else if (!timing.flat_libcell_names.empty()) {
-      fixed_cell = 0;
     } else {
-      throw std::invalid_argument("cannot auto-discover fixed buffer master: timing library is empty");
+      throw std::invalid_argument(
+          "cannot auto-discover fixed buffer master: no verified non-inverting buffer family in timing library");
     }
   } else {
     const auto master_it = std::find(timing.flat_libcell_names.begin(), timing.flat_libcell_names.end(), master_name);
@@ -526,6 +594,9 @@ LegalBufferSelection legal_buffer_cells(const python_interface::PlaceDBTiming& t
       throw std::invalid_argument("fixed buffer master is absent: " + master_name);
     }
     fixed_cell = static_cast<int64_t>(std::distance(timing.flat_libcell_names.begin(), master_it));
+    if (!is_verified_plain_buffer_cell(timing, fixed_cell)) {
+      throw std::invalid_argument("fixed buffer master is not a verified non-inverting buffer: " + master_name);
+    }
   }
   int64_t main_id = timing.buffer_main_type_index;
   int64_t preferred_vt = -1;
@@ -538,7 +609,8 @@ LegalBufferSelection legal_buffer_cells(const python_interface::PlaceDBTiming& t
   if (main_id >= 0) {
     for (int64_t cell = 0; cell < static_cast<int64_t>(timing.flat_libcell_info.size()); ++cell) {
       const auto& info = timing.flat_libcell_info[cell];
-      if (info.main_id == main_id && (preferred_vt < 0 || info.vt_index == preferred_vt)) {
+      if (info.main_id == main_id && (preferred_vt < 0 || info.vt_index == preferred_vt) &&
+          is_verified_plain_buffer_cell(timing, cell)) {
         rows.emplace_back(static_cast<double>(info.size_index), cell);
       }
     }
@@ -569,22 +641,32 @@ LegalBufferSelection legal_buffer_cells(const MacroPlaceDBTiming& timing,
   };
   int64_t fixed_cell = -1;
   if (master_name.empty() || master_name == "auto") {
-    int64_t main_id = timing.buffer_main_type_index;
+    std::vector<int64_t> allowed_main_ids;
+    if (timing.buffer_main_type_index >= 0) {
+      allowed_main_ids.push_back(timing.buffer_main_type_index);
+    } else {
+      for (int32_t mid : timing.buffer_main_type_candidate_indices.data) {
+        if (mid >= 0) allowed_main_ids.push_back(mid);
+      }
+    }
     std::vector<std::tuple<int64_t, double, int64_t>> candidates;
-    if (columns >= 4 && main_id >= 0) {
-      for (int64_t cell = 0; cell < rows_count; ++cell) {
-        if (static_cast<int64_t>(std::llround(info(cell, 1))) == main_id) {
-          candidates.emplace_back(static_cast<int64_t>(std::llround(info(cell, 3))), info(cell, 2), cell);
+    if (columns >= 4) {
+      for (int64_t main_id : allowed_main_ids) {
+        for (int64_t cell = 0; cell < rows_count; ++cell) {
+          if (static_cast<int64_t>(std::llround(info(cell, 1))) == main_id &&
+              is_verified_plain_buffer_cell(timing, cell)) {
+            candidates.emplace_back(static_cast<int64_t>(std::llround(info(cell, 3))), info(cell, 2), cell);
+          }
         }
+        if (!candidates.empty()) break;
       }
     }
     if (!candidates.empty()) {
       std::sort(candidates.begin(), candidates.end());
       fixed_cell = std::get<2>(candidates.front());
-    } else if (!timing.flat_libcell_names.empty()) {
-      fixed_cell = 0;
     } else {
-      throw std::invalid_argument("cannot auto-discover fixed buffer master: timing library is empty");
+      throw std::invalid_argument(
+          "cannot auto-discover fixed buffer master: no verified non-inverting buffer family in timing library");
     }
   } else {
     const auto master_it = std::find(timing.flat_libcell_names.begin(), timing.flat_libcell_names.end(), master_name);
@@ -592,6 +674,9 @@ LegalBufferSelection legal_buffer_cells(const MacroPlaceDBTiming& timing,
       throw std::invalid_argument("fixed buffer master is absent: " + master_name);
     }
     fixed_cell = static_cast<int64_t>(std::distance(timing.flat_libcell_names.begin(), master_it));
+    if (!is_verified_plain_buffer_cell(timing, fixed_cell)) {
+      throw std::invalid_argument("fixed buffer master is not a verified non-inverting buffer: " + master_name);
+    }
   }
   int64_t main_id = timing.buffer_main_type_index;
   int64_t preferred_vt = -1;
@@ -603,7 +688,8 @@ LegalBufferSelection legal_buffer_cells(const MacroPlaceDBTiming& timing,
   if (columns >= 4 && main_id >= 0) {
     for (int64_t cell = 0; cell < rows_count; ++cell) {
       if (static_cast<int64_t>(std::llround(info(cell, 1))) == main_id
-          && (preferred_vt < 0 || static_cast<int64_t>(std::llround(info(cell, 3))) == preferred_vt)) {
+          && (preferred_vt < 0 || static_cast<int64_t>(std::llround(info(cell, 3))) == preferred_vt)
+          && is_verified_plain_buffer_cell(timing, cell)) {
         rows.emplace_back(info(cell, 2), cell);
       }
     }
@@ -717,8 +803,58 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
   std::vector<int64_t> sink_nodes, sink_net_index, sink_pins, driver_pins;
   std::vector<SegmentRow> segments;
 
+  // Precompute excluded nets in O(N): clock nets, clock-pin nets, dont_touch nets, and
+  // bidirectional (INOUT/TRISTATE) or multi-driver nets.
+  std::unordered_set<int64_t> excluded_nets;
+  if (inputs.clock_net_names && inputs.net_names && !inputs.clock_net_names->empty()) {
+    const std::unordered_set<std::string> clk_names(inputs.clock_net_names->begin(),
+                                                    inputs.clock_net_names->end());
+    for (size_t i = 0; i < inputs.net_names->size(); ++i) {
+      if (clk_names.count((*inputs.net_names)[i])) excluded_nets.insert(static_cast<int64_t>(i));
+    }
+  }
+  if (inputs.clock_pins && inputs.pin2net) {
+    for (const auto pin : *inputs.clock_pins) {
+      if (pin >= 0 && static_cast<size_t>(pin) < inputs.pin2net->size()) {
+        excluded_nets.insert((*inputs.pin2net)[static_cast<size_t>(pin)]);
+      }
+    }
+  }
+  if (inputs.dont_touch_net_names && inputs.net_names && !inputs.dont_touch_net_names->empty()) {
+    const std::unordered_set<std::string> dt_names(inputs.dont_touch_net_names->begin(),
+                                                   inputs.dont_touch_net_names->end());
+    for (size_t i = 0; i < inputs.net_names->size(); ++i) {
+      if (dt_names.count((*inputs.net_names)[i])) excluded_nets.insert(static_cast<int64_t>(i));
+    }
+  }
+  if (inputs.dont_touch_net_ids) {
+    for (const auto nid : *inputs.dont_touch_net_ids) {
+      excluded_nets.insert(static_cast<int64_t>(nid));
+    }
+  }
+  auto has_inout_or_multi_driver = [&](int64_t net_id) -> bool {
+    if (!inputs.pin_direct || !inputs.flat_net2pin || !inputs.flat_net2pin_start) return false;
+    if (net_id < 0 || static_cast<size_t>(net_id + 1) >= inputs.flat_net2pin_start->size()) {
+      return false;
+    }
+    const auto begin = (*inputs.flat_net2pin_start)[net_id];
+    const auto end = (*inputs.flat_net2pin_start)[net_id + 1];
+    int out_cnt = 0;
+    for (auto idx = begin; idx < end; ++idx) {
+      const auto pid = (*inputs.flat_net2pin)[idx];
+      if (pid < 0 || static_cast<size_t>(pid) >= inputs.pin_direct->size()) continue;
+      std::string dir = (*inputs.pin_direct)[static_cast<size_t>(pid)];
+      for (char& ch : dir) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      if (dir == "INOUT" || dir == "TRISTATE" || dir == "OUTPUT_TRISTATE") return true;
+      if (dir == "OUTPUT") {
+        if (++out_cnt > 1) return true;
+      }
+    }
+    return false;
+  };
+
   for (int64_t net_id = 0; net_id < net_count; ++net_id) {
-    if (clock_net(inputs, net_id)) continue;
+    if (excluded_nets.count(net_id) || has_inout_or_multi_driver(net_id)) continue;
     NetTree net;
     if (!build_net_tree(inputs, live, net_id, net)) continue;
     // Python's SegmentCountState compacts `net_ids` from

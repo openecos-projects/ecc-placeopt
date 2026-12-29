@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <unordered_set>
 
 #include "ecc_placeopt/db/abc_bridge/abc_liberty_builder.hpp"
@@ -294,6 +295,7 @@ AbcResynResult runAbcResyn(analysis::LocalConeEvaluator& eval,
     ext_opts.max_fanin_hops = opts.max_fanin_hops;
     ext_opts.max_cone_insts = opts.max_cone_insts;
     ext_opts.max_pi_count = opts.max_pi_count;
+    ext_opts.require_convex_boundary = true;
     const auto cone = abc_bridge::collectCombinationalCone(design, timing, {&seed, 1}, ext_opts);
     if (!cone.valid() || cone.cone_insts.size() < 2) continue;
 
@@ -314,6 +316,24 @@ AbcResynResult runAbcResyn(analysis::LocalConeEvaluator& eval,
     if (!r.success || (opts.verify_cec && !r.cec_passed)) continue;
     ++res.cec_passed;
 
+    abc::Abc_Ntk_t* golden_aig = nullptr;
+    struct GoldenGuard {
+      abc::Abc_Ntk_t*& ntk;
+      ~GoldenGuard() {
+        if (ntk) {
+          std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+          abc_bridge::deleteAbcNtkLocked(ntk);
+          ntk = nullptr;
+        }
+      }
+    } golden_guard{golden_aig};
+    if (opts.verify_cec) {
+      std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+      abc_bridge::ensureAbcStarted();
+      golden_aig = abc_bridge::extractConeToAbcAigLocked(design, timing, cone);
+      if (!golden_aig) continue;
+    }
+
     // Collect watched pins & touched nets around the cone.
     std::vector<ieco::PinId> watched;
     std::vector<ieco::NetId> orig_nets;
@@ -330,6 +350,31 @@ AbcResynResult runAbcResyn(analysis::LocalConeEvaluator& eval,
     analysis::LocalConeEvaluator::TrialScope trial(eval, cone.cone_insts, orig_nets);
     const auto edit = abc_bridge::spliceConeIntoDesign(design, cone, r.mapped_cone);
     if (!edit.ok || edit.created_insts.empty()) continue;
+
+    // Post-splice convexity + live formal CEC guard before accepting the trial.
+    {
+      std::vector<ieco::InstId> live_created;
+      std::unordered_set<ieco::InstId> live_set;
+      live_created.reserve(edit.created_insts.size());
+      live_set.reserve(edit.created_insts.size() * 2 + 4);
+      for (ieco::InstId ci : edit.created_insts) {
+        if (design.isInstAlive(ci)) {
+          live_created.push_back(ci);
+          live_set.insert(ci);
+        }
+      }
+      if (abc_bridge::hasExternalCombinationalReentry(design, timing, live_set, cone.pi_nets,
+                                                      cone.po_nets)) {
+        continue;
+      }
+      if (opts.verify_cec) {
+        std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+        if (!abc_bridge::verifyLiveSubcircuitEquivalenceLocked(
+                design, timing, cone.pi_nets, cone.po_nets, live_created, golden_aig, nullptr)) {
+          continue;
+        }
+      }
+    }
 
     std::vector<ieco::NetId> eval_nets = cone.pi_nets;
     for (ieco::NetId n : cone.po_nets) eval_nets.push_back(n);
@@ -620,6 +665,7 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
     ext_opts.max_cone_insts = 48000;
     ext_opts.max_pi_count = 65536;
     ext_opts.allow_multi_output_cone = true;
+    ext_opts.require_convex_boundary = true;
     ext_opts.exclude_hfn_inv_trees = exclude_hfn_inv;
     ext_opts.exclude_hfn_buf_trees = false;
     ext_opts.net_arrival_override = diag_net_arrival.empty() ? nullptr : &diag_net_arrival;
@@ -636,6 +682,7 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
     loc_opts.max_cone_insts = cap_insts;
     loc_opts.max_pi_count = 16384;
     loc_opts.allow_multi_output_cone = true;
+    loc_opts.require_convex_boundary = true;
     // Allow localized critical extraction to walk across critical-path HFN repeaters
     // (only backward along negative-slack fanin, bounded by `cap_insts`) so mid-path
     // `midhfn_opt_*` INV pairs do not slice a critical path into short high-offset stubs.
@@ -819,6 +866,30 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
   // the fastest-VT, low-stack LEF-physical-area library, (b) strict utilization, HFN-rebuild
   // reserve & whole-chip gate-growth caps, and (c) formal SAT-based CEC (Abc_NtkDarCec).
   {
+    abc::Abc_Ntk_t* golden_aig = nullptr;
+    struct GoldenGuard {
+      abc::Abc_Ntk_t*& ntk;
+      ~GoldenGuard() {
+        if (ntk) {
+          std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+          abc_bridge::deleteAbcNtkLocked(ntk);
+          ntk = nullptr;
+        }
+      }
+    } golden_guard{golden_aig};
+    if (opts.verify_cec) {
+      std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+      abc_bridge::ensureAbcStarted();
+      golden_aig = abc_bridge::extractConeToAbcAigLocked(design, timing, active_cone);
+      if (!golden_aig) {
+        std::clog << "[iECO-RESYN] golden AIG extraction failed before splice; aborting\n";
+        res.elapsed_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        return res;
+      }
+    }
+
     ieco::EcoTransaction resyn_tx(design);
     const auto edit = abc_bridge::spliceConeIntoDesign(design, active_cone, r.mapped_cone);
     if (!edit.ok || edit.created_insts.empty()) {
@@ -830,9 +901,20 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
       return res;
     }
 
-    // Strip temporary ABC `buffer -c` internal BUFs (non-`_po_buf`) inside `resyn_tx` and
-    // record exact attempted/removed/failed/retained counts before verifying post-splice
-    // physical utilization and surviving instance count.
+    // Safely strip ONLY purely internal low-fanout identity buffers inside `resyn_tx`:
+    // NEVER touch boundary PI/PO nets, IO port nets, clock/dont_touch/inout nets, or
+    // `buffer -c` fanout trees (out_sinks >= 4 or exceeding driver max_fanout/max_cap).
+    const std::unordered_set<ieco::NetId> pi_net_set(active_cone.pi_nets.begin(),
+                                                     active_cone.pi_nets.end());
+    const std::unordered_set<ieco::NetId> po_net_set(active_cone.po_nets.begin(),
+                                                     active_cone.po_nets.end());
+    auto netHasIoPort = [&](ieco::NetId nid) {
+      for (ieco::PinId np : design.netPins(nid)) {
+        if (design.isPinAlive(np) && design.pinIsIoPort(np)) return true;
+      }
+      return false;
+    };
+
     uint32_t bufs_attempted = 0;
     uint32_t bufs_removed = 0;
     uint32_t bufs_failed = 0;
@@ -847,6 +929,78 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
         ++po_bufs_retained;
         continue;
       }
+      ieco::PinId in_pin = ieco::kInvalidId;
+      ieco::PinId out_pin = ieco::kInvalidId;
+      uint32_t in_cnt = 0u;
+      uint32_t out_cnt = 0u;
+      bool bad_pin = false;
+      for (ieco::PinId p : design.instPins(ci)) {
+        if (!design.isPinAlive(p)) continue;
+        const auto dir = design.pinDir(p);
+        if (dir == ieco::PinDir::kInput) {
+          in_pin = p;
+          ++in_cnt;
+        } else if (dir == ieco::PinDir::kOutput) {
+          out_pin = p;
+          ++out_cnt;
+        } else {
+          bad_pin = true;
+          break;
+        }
+      }
+      if (bad_pin || in_cnt != 1u || out_cnt != 1u || in_pin == ieco::kInvalidId ||
+          out_pin == ieco::kInvalidId) {
+        continue;
+      }
+      const ieco::NetId in_net = design.pinNet(in_pin);
+      const ieco::NetId out_net = design.pinNet(out_pin);
+      if (in_net == ieco::kInvalidId || out_net == ieco::kInvalidId || in_net == out_net) {
+        continue;
+      }
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, in_net) ||
+          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net) ||
+          netHasIoPort(in_net) || netHasIoPort(out_net)) {
+        ++po_bufs_retained;
+        continue;
+      }
+      const bool is_iface_in = (pi_net_set.count(in_net) > 0u || po_net_set.count(in_net) > 0u);
+      const bool is_iface_out = (po_net_set.count(out_net) > 0u || pi_net_set.count(out_net) > 0u);
+      if (is_iface_in || is_iface_out) {
+        ++po_bufs_retained;
+        continue;
+      }
+      if (abc_bridge::countNetDrivers(design, in_net) != 1u ||
+          abc_bridge::countNetDrivers(design, out_net) != 1u) {
+        continue;
+      }
+      size_t out_sinks = 0u;
+      for (ieco::PinId np : design.netPins(out_net)) {
+        if (np != out_pin && design.isPinAlive(np)) ++out_sinks;
+      }
+      if (!abc_bridge::stripInternalBuffer(is_iface_in, is_iface_out, out_sinks)) {
+        continue;
+      }
+      // Electrical fanout/cap guard on upstream driver before folding the buffer.
+      const ieco::PinId in_drv = design.netDriverPin(in_net);
+      if (in_drv != ieco::kInvalidId && design.isPinAlive(in_drv)) {
+        size_t in_sinks = 0u;
+        for (ieco::PinId np : design.netPins(in_net)) {
+          if (np != in_drv && np != in_pin && design.isPinAlive(np)) ++in_sinks;
+        }
+        const float max_fo = timing.pinMaxFanoutLimit(in_drv);
+        if (std::isfinite(max_fo) && max_fo > 0.0f &&
+            static_cast<float>(in_sinks + out_sinks) > max_fo) {
+          continue;
+        }
+        const float max_cap = timing.pinMaxCapLimit(in_drv);
+        if (std::isfinite(max_cap) && max_cap > 0.0f) {
+          const float c_in = timing.netTotalCap(in_net, ieco::CornerMode::kLate);
+          const float c_out = timing.netTotalCap(out_net, ieco::CornerMode::kLate);
+          if (std::isfinite(c_in) && std::isfinite(c_out) && (c_in + c_out) > max_cap) {
+            continue;
+          }
+        }
+      }
       ++bufs_attempted;
       if (design.removeBuffer(ci)) {
         ++bufs_removed;
@@ -855,9 +1009,45 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
       }
     }
 
-    uint32_t surviving_created = 0;
+    std::vector<ieco::InstId> surviving_insts;
+    std::unordered_set<ieco::InstId> surviving_set;
+    surviving_insts.reserve(edit.created_insts.size());
+    surviving_set.reserve(edit.created_insts.size() * 2 + 4);
     for (ieco::InstId ci : edit.created_insts) {
-      if (design.isInstAlive(ci)) ++surviving_created;
+      if (design.isInstAlive(ci)) {
+        surviving_insts.push_back(ci);
+        surviving_set.insert(ci);
+      }
+    }
+    const uint32_t surviving_created = static_cast<uint32_t>(surviving_insts.size());
+
+    // Post-splice convexity + live formal CEC verification (after splice AND buffer stripping).
+    if (abc_bridge::hasExternalCombinationalReentry(design, timing, surviving_set,
+                                                    active_cone.pi_nets, active_cone.po_nets)) {
+      std::clog << "[iECO-RESYN] ROLLBACK post-splice non-convex external reentry detected\n";
+      resyn_tx.rollback();
+      res.elapsed_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+      return res;
+    }
+    if (opts.verify_cec) {
+      std::string cec_err;
+      bool post_cec_ok = false;
+      {
+        std::lock_guard<std::mutex> lk(abc_bridge::abcGlobalMutex());
+        post_cec_ok = abc_bridge::verifyLiveSubcircuitEquivalenceLocked(
+            design, timing, active_cone.pi_nets, active_cone.po_nets, surviving_insts, golden_aig,
+            &cec_err);
+      }
+      if (!post_cec_ok) {
+        std::clog << "[iECO-RESYN] ROLLBACK post-splice live CEC mismatch: " << cec_err << "\n";
+        resyn_tx.rollback();
+        res.elapsed_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        return res;
+      }
     }
 
     // Verify TRUE post-splice physical utilization, HFN reserve, and surviving gate-growth

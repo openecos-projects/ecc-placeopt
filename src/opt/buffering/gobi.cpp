@@ -7,6 +7,7 @@
 #include <limits>
 #include <unordered_map>
 
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/opt/buffering/buffered_net.hpp"
 #include "ecc_placeopt/opt/buffering/gobi_cuda.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
@@ -145,7 +146,7 @@ GobiSolutions solveGobiForest(
       int next_old_id = 0;
 
       for (ieco::NetId net : nets) {
-        if (!design.isNetAlive(net) || design.isClockNet(net) || design.isDontTouchNet(net)) {
+        if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, net)) {
           continue;
         }
         const ieco::PinId dp = design.netDriverPin(net);
@@ -335,7 +336,7 @@ GobiRunResult runGobiBuffering(analysis::LocalConeEvaluator& eval,
   };
   std::vector<NetCand> cands;
   for (uint32_t nid = 0; nid < design.numNetSlots(); ++nid) {
-    if (!design.isNetAlive(nid) || design.isClockNet(nid) || design.isDontTouchNet(nid)) {
+    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid)) {
       continue;
     }
     const ieco::PinId dp = design.netDriverPin(nid);
@@ -348,6 +349,7 @@ GobiRunResult runGobiBuffering(analysis::LocalConeEvaluator& eval,
     const float net_cap = timing.netTotalCap(nid, ieco::CornerMode::kLate);
     const bool has_cap_drv = std::isfinite(max_cap) && max_cap > 0.0f && net_cap > max_cap;
     if (di != ieco::kInvalidId && design.isInstAlive(di)) {
+      if (design.isInstDontTouch(di)) continue;
       const ieco::MasterId dm = design.instMaster(di);
       if (timing.isMasterClockGating(dm)) continue;
       // Prevent back-to-back buffer stacking (e.g. 7x gobi_buf chains)!

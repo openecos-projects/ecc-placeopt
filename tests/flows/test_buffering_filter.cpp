@@ -733,6 +733,75 @@ int main() {
                 "designs without filler nodes must retain their geometry");
   }
 
+  // 7. PO-PHYSYN-04: build_fast_buffer_drive_library must reject inverting (IBUF_X1),
+  //    tri-state (TBUF_X1), clock (CLKBUF_X1), and delay (DLY_X1) cells despite "BUF" substring,
+  //    and throw when no verified non-inverting 1-in/1-out buffer exists.
+  {
+    auto mixed = makeLongWireCircuit();
+    auto& mt = *mixed.timing;
+    mt.buffer_main_type_index = -1;
+    mt.buffer_main_type_candidate_indices.clear();
+    mt.flat_libcell_names = {"IBUF_X1", "TBUF_X1", "CLKBUF_X1", "BUF_X2"};
+    mt.flat_libcell_info = {
+        {"IBUF_X1", 0, 1, 0},
+        {"TBUF_X1", 1, 1, 0},
+        {"CLKBUF_X1", 2, 1, 0},
+        {"BUF_X2", 3, 2, 0},
+    };
+    mt.flat_libcell_width = {2000.0, 3000.0, 2000.0, 2500.0};
+    mt.flat_libcell_height = {1000.0, 1000.0, 1000.0, 1000.0};
+    mt.cell_id_2_libpin_id_start = {0, 2, 5, 7, 9};
+    mt.flat_lib_pin_names = {"A", "Y", "A", "EN", "Y", "A", "Y", "A", "Y"};
+    mt.flat_lib_pin_cap = {0.004, 0.0, 0.004, 0.003, 0.0, 0.004, 0.0, 0.008, 0.0};
+    mt.cell_id_2_arc_id_start = {0, 1, 3, 4, 5};
+    mt.flat_libarc_info = {
+        {"A", "Y", 0, 0, -1, 0},   // IBUF_X1: negative_unate (inverter!)
+        {"A", "Y", 1, 0, 1, 0},    // TBUF_X1: 3-pin tri-state
+        {"EN", "Y", 1, 1, 0, 0},
+        {"A", "Y", 2, 0, 1, 0},    // CLKBUF_X1: clock buffer
+        {"A", "Y", 3, 0, 1, 0},    // BUF_X2: valid 1-in/1-out positive_unate buffer
+    };
+    mt.flat_libarc_check_types = {0, 0, 0, 0, 0};
+    mt.flat_libarc_is_latch_data = {false, false, false, false, false};
+    mt.r_delay_luts = {
+        makeTimingLut(20.0, 0.05, 100.0),
+        makeTimingLut(20.0, 0.05, 100.0),
+        makeTimingLut(20.0, 0.05, 100.0),
+        makeTimingLut(20.0, 0.05, 100.0),
+        makeTimingLut(18.0, 0.05, 60.0),
+    };
+    mt.f_delay_luts = mt.r_delay_luts;
+    mt.r_trans_luts = {
+        makeTimingLut(10.0, 0.1, 120.0),
+        makeTimingLut(10.0, 0.1, 120.0),
+        makeTimingLut(10.0, 0.1, 120.0),
+        makeTimingLut(10.0, 0.1, 120.0),
+        makeTimingLut(10.0, 0.1, 80.0),
+    };
+    mt.f_trans_luts = mt.r_trans_luts;
+
+    const auto fast_lib = ops::build_fast_buffer_drive_library(mixed.geom, mt, mt.r_unit, mt.c_unit);
+    TORCH_CHECK(fast_lib.drives.size() == 1 && fast_lib.drives[0].master_name == "BUF_X2",
+                "PO-PHYSYN-04: build_fast_buffer_drive_library must admit ONLY verified BUF_X2, got size=",
+                fast_lib.drives.size());
+
+    // Remove BUF_X2: only inverting/tristate/clock cells remain -> must throw cleanly!
+    mt.flat_libcell_names.pop_back();
+    mt.flat_libcell_info.pop_back();
+    mt.flat_libcell_width.pop_back();
+    mt.flat_libcell_height.pop_back();
+    mt.cell_id_2_libpin_id_start.pop_back();
+    mt.cell_id_2_arc_id_start.pop_back();
+    bool threw_empty = false;
+    try {
+      (void)ops::build_fast_buffer_drive_library(mixed.geom, mt, mt.r_unit, mt.c_unit);
+    } catch (const std::runtime_error&) {
+      threw_empty = true;
+    }
+    TORCH_CHECK(threw_empty,
+                "PO-PHYSYN-04: build_fast_buffer_drive_library must throw when only IBUF/TBUF/CLKBUF exist");
+  }
+
   std::filesystem::remove_all(rdir);
   std::cout << "test_buffering_filter PASSED\n";
   return 0;

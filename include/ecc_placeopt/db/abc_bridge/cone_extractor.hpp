@@ -54,7 +54,7 @@ struct ConeExtractOptions {
   float max_arrival_spread_ps = 2000.0f;
   /// When true, fail-closed if any external combinational path re-enters the cone
   /// (PO -> outside combinational logic -> PI), preventing combinational cycles after resyn.
-  bool require_convex_boundary = false;
+  bool require_convex_boundary = true;
   /// Optional writable region. Protect every gate outside it, including traversal through it.
   const std::unordered_set<ieco::InstId>* allowed_insts = nullptr;
 };
@@ -105,6 +105,20 @@ bool isProtectedHfnRepeater(const ieco::DesignView& design,
 
 /// Returns exact count of alive drivers on `nid` (IO input ports + output pins).
 uint32_t countNetDrivers(const ieco::DesignView& design, ieco::NetId nid);
+
+/// Returns true if `nid` must NOT be restructured or buffered: dead/invalid net, DEF or STA
+/// clock net, dont_touch net, net touching any STA clock pin or bidirectional `PinDir::kInout`
+/// pin, multi-driver net, or net driven by a tri-state master.
+bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
+                                     const ieco::TimingView& timing,
+                                     ieco::NetId nid);
+
+/// Returns true iff `rpn` is non-empty and every alive non-supply signal `PinDir::kInput` pin on
+/// `inst` is referenced as a `kPort` operand in `rpn` (and no `PinDir::kInout` pin is present).
+/// Prevents silently dropping auxiliary control/enable/scan input pins during AIG extraction.
+bool allConnectedInputsCoveredByRpn(const ieco::DesignView& design,
+                                    ieco::InstId inst,
+                                    std::span<const ieco::LogicTermToken> rpn);
 
 /// Returns true iff an external combinational path (traversing ALL excluded combinational
 /// gates including FIXED/protected/dontTouch, stopping only at sequential/clock/IO boundaries)

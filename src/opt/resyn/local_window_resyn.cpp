@@ -142,6 +142,7 @@ bool isWindowEligibleInst(const ieco::DesignView& design, const ieco::TimingView
   int out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     if (dir == ieco::PinDir::kOutput) {
@@ -149,22 +150,19 @@ bool isWindowEligibleInst(const ieco::DesignView& design, const ieco::TimingView
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      // P0.7: Protect dont_touch input nets as well as output nets!
-      if (inet == ieco::kInvalidId || !design.isNetAlive(inet) || design.isClockNet(inet) ||
-          design.isDontTouchNet(inet)) {
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-      design.isDontTouchNet(onet)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
     return false;
   }
   if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
   const auto rpn = timing.masterOutputFunction(mid, design.pinTermName(out_pin));
-  return !rpn.empty();
+  return abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
 
 ieco::NetId instOutputNet(const ieco::DesignView& design, ieco::InstId inst) {

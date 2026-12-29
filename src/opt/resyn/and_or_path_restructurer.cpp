@@ -495,6 +495,7 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
   int out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     if (dir == ieco::PinDir::kOutput) {
@@ -502,22 +503,21 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      // P0.7: Protect dont_touch input nets as well as output nets!
-      if (inet == ieco::kInvalidId || !design.isNetAlive(inet) || design.isClockNet(inet) ||
-          design.isDontTouchNet(inet)) {
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-      design.isDontTouchNet(onet)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
     return false;
   }
   if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
   out_term = design.pinTermName(out_pin);
-  return !out_term.empty();
+  if (out_term.empty()) return false;
+  const auto rpn = timing.masterOutputFunction(mid, out_term);
+  return rpn.empty() || abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
 
 // Generalized single-output driver check for Path-B receiver
@@ -545,6 +545,7 @@ bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
   int out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     if (dir == ieco::PinDir::kOutput) {
@@ -552,21 +553,21 @@ bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      if (inet == ieco::kInvalidId || !design.isNetAlive(inet) || design.isClockNet(inet) ||
-          design.isDontTouchNet(inet)) {
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-      design.isDontTouchNet(onet)) {
+  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
     return false;
   }
   if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
   out_term = design.pinTermName(out_pin);
-  return !out_term.empty();
+  if (out_term.empty()) return false;
+  const auto rpn = timing.masterOutputFunction(mid, out_term);
+  return rpn.empty() || abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
 
 // Normalize each input to positive unate. A monotone read-once AND/OR tree
@@ -2177,11 +2178,11 @@ struct ParityLibrary {
   }
 };
 
-bool classifyParityGate(const ieco::DesignView& design, const CellCandidates& candidates,
-                        ieco::InstId inst, bool& is_xnor, ieco::NetId& out_net,
-                        std::vector<ieco::NetId>& in_nets) {
+bool classifyParityGate(const ieco::DesignView& design, const ieco::TimingView& timing,
+                        const CellCandidates& candidates, ieco::InstId inst, bool& is_xnor,
+                        ieco::NetId& out_net, std::vector<ieco::NetId>& in_nets) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstFixed(inst) ||
-      design.isInstProtected(inst))
+      design.isInstDontTouch(inst) || design.isInstProtected(inst))
     return false;
   const auto* ci = candidates.info(design.instMaster(inst));
   if (!ci || !ci->has_truth_table || ci->output_term.empty()) return false;
@@ -2201,11 +2202,11 @@ bool classifyParityGate(const ieco::DesignView& design, const CellCandidates& ca
   uint32_t out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId n = design.pinNet(p);
-    if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n) ||
-        design.isDontTouchNet(n))
+    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n))
       return false;
     if (dir == ieco::PinDir::kOutput) {
       out_net = n;
@@ -2220,12 +2221,13 @@ bool classifyParityGate(const ieco::DesignView& design, const CellCandidates& ca
 // Parity gate classifier that ALSO recognizes complementary-data MUX2/MUXI2
 // gates `MUX(S, ~A, A) == A ^ S` and `MUX(S, A, ~A) == ~(A ^ S)` (common in multiplier & ALU
 // carry-select/parity chains) purely from Liberty truth tables and 1-input inverter topology.
-bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const CellCandidates& candidates,
-                                 ieco::InstId inst, bool& is_xnor, ieco::NetId& out_net,
+bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const ieco::TimingView& timing,
+                                 const CellCandidates& candidates, ieco::InstId inst,
+                                 bool& is_xnor, ieco::NetId& out_net,
                                  std::vector<ieco::NetId>& in_nets) {
-  if (classifyParityGate(design, candidates, inst, is_xnor, out_net, in_nets)) return true;
+  if (classifyParityGate(design, timing, candidates, inst, is_xnor, out_net, in_nets)) return true;
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstFixed(inst) ||
-      design.isInstProtected(inst)) {
+      design.isInstDontTouch(inst) || design.isInstProtected(inst)) {
     return false;
   }
   const auto* ci = candidates.info(design.instMaster(inst));
@@ -2241,11 +2243,11 @@ bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const CellCandi
   uint32_t out_cnt = 0u;
   for (ieco::PinId p : design.instPins(inst)) {
     if (!design.isPinAlive(p)) continue;
+    if (timing.isClockPin(p)) return false;
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId n = design.pinNet(p);
-    if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n) ||
-        design.isDontTouchNet(n)) {
+    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
       return false;
     }
     if (dir == ieco::PinDir::kOutput) {
@@ -2341,14 +2343,14 @@ bool tryParityTreeRestructure(
       bool is_x = false;
       ieco::NetId on = ieco::kInvalidId;
       std::vector<ieco::NetId> ins;
-      if (!classifyParityGate(design, candidates, path_insts[i], is_x, on, ins)) {
+      if (!classifyParityGate(design, timing, candidates, path_insts[i], is_x, on, ins)) {
         ++i;
         continue;
       }
       bool run_has_xor3 = (ins.size() == 3u);
       size_t j = i + 1;
       while (j < path_insts.size() &&
-             classifyParityGate(design, candidates, path_insts[j], is_x, on, ins)) {
+             classifyParityGate(design, timing, candidates, path_insts[j], is_x, on, ins)) {
         if (ins.size() == 3u) run_has_xor3 = true;
         ++j;
       }
@@ -2410,7 +2412,7 @@ bool tryParityTreeRestructure(
             bool gx = false;
             ieco::NetId gon = ieco::kInvalidId;
             std::vector<ieco::NetId> gins;
-            if (!classifyParityGate(design, candidates, gi, gx, gon, gins)) {
+            if (!classifyParityGate(design, timing, candidates, gi, gx, gon, gins)) {
               chain_valid = false;
               break;
             }
@@ -2431,7 +2433,7 @@ bool tryParityTreeRestructure(
             bool gx = false;
             ieco::NetId gon = ieco::kInvalidId;
             std::vector<ieco::NetId> gins;
-            if (!classifyParityGate(design, candidates, gi, gx, gon, gins)) {
+            if (!classifyParityGate(design, timing, candidates, gi, gx, gon, gins)) {
               chain_valid = false;
               break;
             }
@@ -6639,8 +6641,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       for (ieco::PinId p : design.instPins(id)) {
         if (!design.isPinAlive(p)) continue;
         const ieco::NetId n = design.pinNet(p);
-        if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n) ||
-            design.isDontTouchNet(n)) {
+        if (timing.isClockPin(p) || abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
           nets_ok = false;
           break;
         }
@@ -6919,8 +6920,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
         continue;
       }
       const ieco::NetId out_net = design.pinNet(out_pin);
-      if (out_net == ieco::kInvalidId || !design.isNetAlive(out_net) ||
-          design.isClockNet(out_net) || design.isDontTouchNet(out_net)) {
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net)) {
         continue;
       }
       const float oslk = timing.pinWorstSlack(out_pin, ieco::CornerMode::kLate);
@@ -7006,7 +7006,8 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
         bool root_is_xn = false;
         ieco::NetId root_on = ieco::kInvalidId;
         std::vector<ieco::NetId> root_ins;
-        if (classifyParityOrCompMuxGate(design, candidates, inst, root_is_xn, root_on, root_ins)) {
+        if (classifyParityOrCompMuxGate(design, timing, candidates, inst, root_is_xn, root_on,
+                                        root_ins)) {
           for (ieco::NetId in_n : root_ins) {
             const ieco::PinId drv = design.netDriverPin(in_n);
             if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) {
@@ -7022,7 +7023,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
             bool d_xn = false;
             ieco::NetId d_on = ieco::kInvalidId;
             std::vector<ieco::NetId> d_ins;
-            if (classifyParityOrCompMuxGate(design, candidates, di, d_xn, d_on, d_ins)) {
+            if (classifyParityOrCompMuxGate(design, timing, candidates, di, d_xn, d_on, d_ins)) {
               is_parity_root = true;
               break;
             }
@@ -7182,8 +7183,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       for (ieco::PinId p : design.instPins(t.inst)) {
         if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput) continue;
         const ieco::NetId n = design.pinNet(p);
-        if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n) ||
-            design.isDontTouchNet(n)) {
+        if (timing.isClockPin(p) || abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
           pins_ok = false;
           break;
         }
@@ -7306,7 +7306,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               bool gxnor = false;
               ieco::NetId gon = ieco::kInvalidId;
               std::vector<ieco::NetId> gins;
-              if (!classifyParityOrCompMuxGate(design, candidates, g, gxnor, gon, gins)) {
+              if (!classifyParityOrCompMuxGate(design, timing, candidates, g, gxnor, gon, gins)) {
                 return false;
               }
               p_in_stack.insert(g);

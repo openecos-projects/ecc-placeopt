@@ -40,6 +40,11 @@ ops::CandidateSetInputs live_inputs(PlaceObj& model, const MacroPlaceDBTiming& t
   input.net_names = &db.net_names;
   input.clock_net_names = &db.clock_net_names;
   input.clock_pins = &storage.clock_pins;
+  if (!db.pin_direct.empty()) {
+    input.pin_direct = &db.pin_direct;
+  } else if (db.rawdb() && !db.rawdb()->pin_direct.empty()) {
+    input.pin_direct = &db.rawdb()->pin_direct;
+  }
   input.num_movable_nodes = db.num_movable_nodes();
   input.num_terminals = db.num_terminals;
   input.net_flat_topo_sort = live.net_flat_topo_sort;

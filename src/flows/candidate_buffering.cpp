@@ -42,6 +42,7 @@ ops::CandidateSetInputs candidate_set_inputs(
   input.pin_names = &rawdb->pin_names;
   input.clock_net_names = &db.clock_net_names;
   input.clock_pins = &storage.clock_pins;
+  input.pin_direct = !db.pin_direct.empty() ? &db.pin_direct : &rawdb->pin_direct;
   input.num_movable_nodes = db.num_movable_nodes();
   input.num_terminals = db.num_terminals;
   input.net_flat_topo_sort = live.net_flat_topo_sort;

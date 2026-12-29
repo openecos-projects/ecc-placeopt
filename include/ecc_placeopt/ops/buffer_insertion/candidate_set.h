@@ -80,6 +80,9 @@ struct CandidateSetInputs {
   const std::vector<std::string>* pin_names = nullptr;
   const std::vector<std::string>* clock_net_names = nullptr;
   const std::vector<int32_t>* clock_pins = nullptr;
+  const std::vector<std::string>* pin_direct = nullptr;
+  const std::vector<std::string>* dont_touch_net_names = nullptr;
+  const std::vector<int32_t>* dont_touch_net_ids = nullptr;
   int64_t num_movable_nodes = 0, num_terminals = 0;
   /// live topology: per-net slices of topology nodes, parent per node, node
   /// coordinates in placement units and rounded DBU

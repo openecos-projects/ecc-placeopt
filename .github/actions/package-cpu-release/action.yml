@@ -1,14 +1,15 @@
 name: Build and Audit ecc-placeopt CPU Release
 description: >-
-  Builds ecc-tools (EccToolsPlaceopt), builds ecc-placeopt Release CPU, runs
-  CTest, packages the standalone portable tarball, and runs the portability
-  and Tcl_Init smoke audit. Expects manylinux_2_34_x86_64 container.
+  Builds ecc-tools (EccToolsPlaceopt, IECO_ENABLE_OPENSTA=ON / cpu-opensta),
+  builds ecc-placeopt Release CPU, runs CTest, packages the standalone portable
+  tarball, and runs the portability, cpu-opensta manifest/license, and
+  opensta + ista_inc + Tcl_Init smoke audit. Expects manylinux_2_34_x86_64 container.
 
 inputs:
   ecc_tools_ref:
     description: Git ref of openecos-projects/ecc-tools to build EccToolsPlaceopt from
     required: false
-    default: main
+    default: dec1ec5b2bc87558cb9205f14c8d89d98ce314ba
   torch_version:
     description: Official PyTorch C++ LibTorch version (C++11 ABI)
     required: false
@@ -200,14 +201,20 @@ runs:
     - name: Resolve ecc-tools commit
       id: ecctools-ref
       shell: bash
+      env:
+        ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref }}
       run: |
         set -euo pipefail
-        sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "${{ inputs.ecc_tools_ref }}" | awk 'NR==1{print $1}')"
+        if [[ ! "$ECC_TOOLS_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid ecc_tools_ref: ${ECC_TOOLS_REF}"
+          exit 1
+        fi
+        sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ECC_TOOLS_REF" | awk 'NR==1{print $1}')"
         if [ -z "$sha" ]; then
-          sha="${{ inputs.ecc_tools_ref }}"
+          sha="$ECC_TOOLS_REF"
         fi
         echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-        echo "Resolved openecos-projects/ecc-tools@${{ inputs.ecc_tools_ref }} -> ${sha}"
+        echo "Resolved openecos-projects/ecc-tools@${ECC_TOOLS_REF} -> ${sha}"
 
     - name: Restore built EccToolsPlaceopt cache
       id: ecctools-cache
@@ -216,9 +223,9 @@ runs:
         path: |
           .deps/ecc-tools-src
           .deps/ecc-tools-build
-        key: ecctools-placeopt-opensta-on-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+        key: ecctools-placeopt-opensta-on-v2-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
 
-    - name: Build EccToolsPlaceopt from openecos-projects/ecc-tools
+    - name: Build EccToolsPlaceopt from openecos-projects/ecc-tools (IECO_ENABLE_OPENSTA=ON)
       if: steps.ecctools-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
@@ -262,7 +269,16 @@ runs:
         path: |
           .deps/ecc-tools-src
           .deps/ecc-tools-build
-        key: ecctools-placeopt-opensta-on-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+        key: ecctools-placeopt-opensta-on-v2-manylinux_2_34-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
+    - name: Verify EccToolsPlaceopt OpenSTA build identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
+        cfg="${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
+        grep -Fx 'IECO_ENABLE_OPENSTA:BOOL=ON' "${bld_dir}/CMakeCache.txt" >/dev/null
+        grep -Fx 'set(EccToolsPlaceopt_OPENSTA_ENABLED "TRUE")' "$cfg" >/dev/null
 
     - name: Configure and build ecc-placeopt (Release CPU)
       shell: bash
@@ -278,6 +294,7 @@ runs:
 
         cmake -G Ninja -S . -B build-release-cpu \
           -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_LIBDIR=lib \
           -DCMAKE_PREFIX_PATH="$boost_root" \
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
@@ -348,11 +365,15 @@ runs:
         pkg_root="${audit_dir}/${pkg_name}"
         bin="${pkg_root}/bin/ecc-placeopt"
 
-        echo "==> 1. Verifying zero /nix/store references in PT_INTERP and RPATH"
+        echo "==> 1. Verifying FHS PT_INTERP, package-relative RPATHs, and zero /nix/store references"
         interp="$(patchelf --print-interpreter "$bin")"
         echo "    PT_INTERP: ${interp}"
-        if printf '%s\n' "$interp" | grep -F '/nix/store/' >/dev/null; then
-          echo "::error::PT_INTERP references /nix/store/: ${interp}"
+        expected_interp="/lib64/ld-linux-x86-64.so.2"
+        if [ "$(uname -m)" = "aarch64" ]; then
+          expected_interp="/lib/ld-linux-aarch64.so.1"
+        fi
+        if [ "$interp" != "$expected_interp" ]; then
+          echo "::error::Expected FHS PT_INTERP '${expected_interp}', got '${interp}'"
           exit 1
         fi
         for elf in "$bin" "${pkg_root}"/lib/ecc-placeopt/*.so*; do
@@ -362,22 +383,113 @@ runs:
             echo "::error::RPATH of ${elf} references /nix/store/: ${rp}"
             exit 1
           fi
+          if [ -z "$rp" ] || ! printf '%s\n' "$rp" | grep -E '^\$ORIGIN(:|\b|/)' >/dev/null; then
+            echo "::error::RPATH of ${elf} is not \$ORIGIN-relative: '${rp}'"
+            exit 1
+          fi
         done
 
-        echo "==> 2. Verifying zero libpython and zero unresolved libraries under env -i"
+        echo "==> 2. Verifying zero libpython, zero CUDA libs, cpu-opensta manifest, GLIBC <= 2.34, and self-contained DSO closure"
         ldd_out="$(env -i PATH=/usr/bin:/bin ldd "$bin")"
-        if printf '%s\n' "$ldd_out" | grep -E '(libpython|libtorch_python|pybind11|not found|/nix/store/)' >/dev/null; then
+        if printf '%s\n' "$ldd_out" | grep -iE '(libpython|libtorch_python|pybind11|libcuda|not found|/nix/store/)' >/dev/null; then
           echo "::error::Forbidden or unresolved dynamic dependency in ${bin}:"
           printf '%s\n' "$ldd_out"
           exit 1
         fi
+        python3 - "$pkg_root" "$bin" <<'PY'
+        import hashlib
+        import json
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
 
-        echo "==> 3. Verifying required licenses, manifest, FLUTE LUTs, and bundled Tcl 8.6"
+        pkg_root = Path(sys.argv[1]).resolve()
+        bin_path = Path(sys.argv[2]).resolve()
+        manifest_path = pkg_root / "share/ecc-placeopt/build-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        assert manifest.get("schema_version") == 1, f"unexpected schema_version: {manifest}"
+        assert manifest.get("opensta_linked") is True, f"expected opensta_linked=true: {manifest}"
+        assert manifest.get("sta_backend") == "opensta", f"expected sta_backend=opensta: {manifest}"
+        assert manifest.get("timing_backend_capabilities") == ["opensta", "ista_inc"], (
+            f"expected timing_backend_capabilities=['opensta', 'ista_inc']: {manifest}"
+        )
+        assert manifest.get("profile") == "cpu-opensta", f"expected profile='cpu-opensta': {manifest}"
+        assert manifest.get("cuda_enabled") is False, f"expected cuda_enabled=false: {manifest}"
+        assert manifest.get("bundle_runtime") is True, f"expected bundle_runtime=true: {manifest}"
+        assert manifest.get("bundle_glibc") is False, f"expected bundle_glibc=false: {manifest}"
+        assert manifest.get("ecc_tools_placeopt_api_version") == 2, (
+            f"expected ecc_tools_placeopt_api_version=2: {manifest}"
+        )
+        actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        assert manifest.get("elf_sha256") == actual_sha, (
+            f"elf_sha256 mismatch: manifest={manifest.get('elf_sha256')} actual={actual_sha}"
+        )
+
+        glibc_re = re.compile(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?")
+        gcc_re = re.compile(r"GCC_(\d+)\.(\d+)(?:\.(\d+))?")
+        # PEP 600 / manylinux_2_34 host baseline runtime (glibc core + libgcc_s.so).
+        # Host libgcc_s.so.1 is audited below to keep required GCC_* symbols <= 4.3.0.
+        host_base_re = re.compile(
+            r"^(?:ld-linux|lib(?:c|m|mvec|dl|pthread|rt|util|resolv|anl|BrokenLocale|gcc_s)\.so|libnss_)"
+        )
+        elfs = [bin_path] + sorted(
+            p for p in (pkg_root / "lib/ecc-placeopt").glob("*.so*") if p.is_file() and not p.is_symlink()
+        )
+        for p in elfs[1:]:
+            if host_base_re.match(p.name):
+                raise SystemExit(
+                    f"::error::Forbidden host baseline library bundled with bundle_glibc=false: {p.name}"
+                )
+        max_glibc = (0, 0, 0)
+        max_gcc = (0, 0, 0)
+        for elf in elfs:
+            ver_out = subprocess.check_output(["readelf", "--version-info", str(elf)], text=True)
+            for m in glibc_re.finditer(ver_out):
+                ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                if ver > max_glibc:
+                    max_glibc = ver
+                if ver[:2] > (2, 34):
+                    raise SystemExit(f"::error::{elf} requires GLIBC_{m.group(1)}.{m.group(2)} > 2.34")
+            for m in gcc_re.finditer(ver_out):
+                ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                if ver > max_gcc:
+                    max_gcc = ver
+                if ver > (4, 3, 0):
+                    raise SystemExit(f"::error::{elf} requires GCC_{m.group(1)}.{m.group(2)}.{m.group(3) or 0} > 4.3.0")
+            ldd_res = subprocess.check_output(
+                ["env", "-i", "PATH=/usr/bin:/bin", "ldd", str(elf)], text=True
+            )
+            for line in ldd_res.splitlines():
+                if "not found" in line:
+                    raise SystemExit(f"::error::Unresolved library in {elf}: {line}")
+                m = re.match(r"^\s*(\S+)\s+=>\s+(/\S+)\s+\(0x", line)
+                if not m:
+                    continue
+                soname, resolved = m.group(1), Path(m.group(2)).resolve()
+                if host_base_re.match(soname):
+                    continue
+                if not resolved.is_relative_to(pkg_root):
+                    raise SystemExit(
+                        f"::error::{elf} resolves non-host-baseline library {soname} outside bundle: {resolved}"
+                    )
+        print(
+            f"Verified build-manifest.json (opensta_linked=true, sta_backend=opensta, profile=cpu-opensta), "
+            f"self-contained closure across {len(elfs)} ELFs, "
+            f"max GLIBC={max_glibc[0]}.{max_glibc[1]}.{max_glibc[2]}, "
+            f"max GCC={max_gcc[0]}.{max_gcc[1]}.{max_gcc[2]}"
+        )
+        PY
+
+        echo "==> 3. Verifying required licenses (including OpenSTA GPLv3), manifest, FLUTE LUTs, and bundled Tcl 8.6"
         for rel in \
           "share/ecc-placeopt/build-manifest.json" \
           "share/ecc-placeopt/licenses/LICENSE" \
           "share/ecc-placeopt/licenses/NOTICE" \
           "share/ecc-placeopt/licenses/LICENSE.flute" \
+          "share/ecc-placeopt/licenses/LICENSE.opensta" \
+          "share/ecc-placeopt/licenses/NOTICE.opensta" \
           "share/ecc-placeopt/flute/lut.ICCAD2015/POWV9.dat" \
           "share/ecc-placeopt/flute/lut.ICCAD2015/POST9.dat" \
           "share/ecc-placeopt/xplace/flute/POWV9.dat" \
@@ -386,8 +498,10 @@ runs:
           test -s "${pkg_root}/${rel}" || { echo "::error::Missing required artifact file: ${rel}"; exit 1; }
         done
         grep -F 'MIT License' "${pkg_root}/share/ecc-placeopt/licenses/LICENSE" >/dev/null
+        grep -F 'GNU GENERAL PUBLIC LICENSE' "${pkg_root}/share/ecc-placeopt/licenses/LICENSE.opensta" >/dev/null
+        grep -F 'Version 3' "${pkg_root}/share/ecc-placeopt/licenses/LICENSE.opensta" >/dev/null
 
-        echo "==> 4. Verifying clean env -i --version, --help, OpenSTA notice, and Tcl_Init + SDC smoke"
+        echo "==> 4. Verifying clean env -i --version, --help, OpenSTA + Tcl_Init smoke, and ista_inc fallback smoke"
         env -i PATH=/usr/bin:/bin "$bin" --version
         env -i PATH=/usr/bin:/bin "$bin" --help >/dev/null
 
@@ -488,22 +602,55 @@ runs:
           --design smoke \
           --lib "${smoke_dir}/cells.lib" \
           --sdc "${smoke_dir}/design.sdc" \
-          --output-def "${smoke_dir}/out.def" 2>&1)"; then
+          --telemetry-json "${smoke_dir}/telemetry_opensta.json" \
+          --output-def "${smoke_dir}/out_opensta.def" 2>&1)"; then
           printf '%s\n' "$smoke_out"
           echo "::error::Sterile env -i OpenSTA smoke run failed"
           exit 1
         fi
         printf '%s\n' "$smoke_out"
         if ! printf '%s\n' "$smoke_out" | grep -F 'Notice: linked with OpenSTA (GPLv3).' >/dev/null; then
-          echo "::error::Expected OpenSTA startup notice ('Notice: linked with OpenSTA (GPLv3).') not found"
+          echo "::error::Expected GPLv3 OpenSTA startup notice in cpu-opensta build"
           exit 1
         fi
         if printf '%s\n' "$smoke_out" | grep -F "Can't find a usable init.tcl" >/dev/null; then
           echo "::error::Tcl_Init failed to locate bundled init.tcl under sterile env -i"
           exit 1
         fi
-        test -s "${smoke_dir}/out.def"
-        echo "==> Portability, OpenSTA notice, and Tcl_Init smoke audit PASSED"
+        test -s "${smoke_dir}/out_opensta.def"
+        python3 - "${smoke_dir}/telemetry_opensta.json" <<'PY'
+        import json, sys
+        tel = json.loads(open(sys.argv[1], encoding="utf-8").read())
+        assert tel.get("ok") is True, f"opensta smoke telemetry ok != True: {tel}"
+        assert tel.get("sta_backend") == "opensta", f"opensta smoke telemetry sta_backend != opensta: {tel}"
+        assert tel.get("stopped_after") == "preplace", f"opensta smoke telemetry stopped_after != preplace: {tel}"
+        PY
+
+        if ! ista_out="$(env -i PATH=/usr/bin:/bin \
+          "$bin" \
+          --mode place_opt_unified \
+          --sta-backend ista_inc \
+          --stop-after preplace \
+          --db-config "${smoke_dir}/db.json" \
+          --def "${smoke_dir}/design.def" \
+          --design smoke \
+          --lib "${smoke_dir}/cells.lib" \
+          --sdc "${smoke_dir}/design.sdc" \
+          --telemetry-json "${smoke_dir}/telemetry_ista.json" \
+          --output-def "${smoke_dir}/out_ista.def" 2>&1)"; then
+          printf '%s\n' "$ista_out"
+          echo "::error::Sterile env -i ista_inc fallback smoke run failed"
+          exit 1
+        fi
+        test -s "${smoke_dir}/out_ista.def"
+        python3 - "${smoke_dir}/telemetry_ista.json" <<'PY'
+        import json, sys
+        tel = json.loads(open(sys.argv[1], encoding="utf-8").read())
+        assert tel.get("ok") is True, f"ista_inc smoke telemetry ok != True: {tel}"
+        assert tel.get("sta_backend") == "ista_inc", f"ista_inc smoke telemetry sta_backend != ista_inc: {tel}"
+        assert tel.get("stopped_after") == "preplace", f"ista_inc smoke telemetry stopped_after != preplace: {tel}"
+        PY
+        echo "==> Portability, cpu-opensta manifest/license gate, and opensta + ista_inc + Tcl_Init smoke audit PASSED"
 
     - name: Print sccache stats
       if: always()

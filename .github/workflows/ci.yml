@@ -6,7 +6,7 @@ on:
       ecc_tools_ref:
         description: Git ref of openecos-projects/ecc-tools
         required: false
-        default: main
+        default: dec1ec5b2bc87558cb9205f14c8d89d98ce314ba
       run_cuda:
         description: Force CUDA compile check
         required: false
@@ -147,7 +147,7 @@ jobs:
         id: cpu
         uses: ./.github/actions/package-cpu-release
         with:
-          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'main' }}
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'dec1ec5b2bc87558cb9205f14c8d89d98ce314ba' }}
           run_tests: "true"
           build_tarball: "true"
           dist_dir: dist
@@ -159,8 +159,154 @@ jobs:
           path: |
             ${{ steps.cpu.outputs.archive_path }}
             ${{ steps.cpu.outputs.sha256_path }}
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
+
+  verify-clean-containers:
+    name: Clean Container Smoke (${{ matrix.image }})
+    needs: build-cpu
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:stable
+    steps:
+      - name: Download portable CPU tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ecc-placeopt-linux-x86_64-cpu
+          path: dist
+
+      - name: Verify tarball executes in clean non-Nix container
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c *.tar.gz.sha256)
+          mkdir -p pkg smoke
+          tar -xzf dist/ecc-placeopt-*-linux-x86_64-cpu.tar.gz --strip-components=1 -C pkg
+          cat > smoke/tech.lef <<'EOF'
+          VERSION 5.8 ;
+          BUSBITCHARS "[]" ;
+          DIVIDERCHAR "/" ;
+          UNITS DATABASE MICRONS 1000 ; END UNITS
+          SITE core CLASS CORE ; SYMMETRY Y ; SIZE 0.200 BY 1.000 ; END core
+          LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.200 ; WIDTH 0.100 ; END M1
+          END LIBRARY
+          EOF
+          cat > smoke/cells.lef <<'EOF'
+          VERSION 5.8 ;
+          BUSBITCHARS "[]" ;
+          DIVIDERCHAR "/" ;
+          MACRO BUFX1
+            CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+            PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+            PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+          END BUFX1
+          END LIBRARY
+          EOF
+          cat > smoke/cells.lib <<'EOF'
+          library (smoke_lib) {
+            delay_model : table_lookup;
+            time_unit : "1ns";
+            voltage_unit : "1V";
+            current_unit : "1mA";
+            capacitive_load_unit (1, pf);
+            pulling_resistance_unit : "1kohm";
+            lu_table_template (t2x2) {
+              variable_1 : input_net_transition;
+              variable_2 : total_output_net_capacitance;
+              index_1 ("0.01, 0.20");
+              index_2 ("0.001, 0.10");
+            }
+            cell (BUFX1) {
+              area : 0.4;
+              pin (A) { direction : input; capacitance : 0.005; }
+              pin (Y) {
+                direction : output; function : "A"; max_capacitance : 0.10; max_transition : 0.30;
+                timing () {
+                  related_pin : "A"; timing_sense : positive_unate;
+                  cell_rise (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                  rise_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+                  cell_fall (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                  fall_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+                }
+              }
+            }
+          }
+          EOF
+          cat > smoke/design.def <<'EOF'
+          VERSION 5.8 ;
+          DIVIDERCHAR "/" ;
+          BUSBITCHARS "[]" ;
+          DESIGN smoke ;
+          UNITS DISTANCE MICRONS 1000 ;
+          DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+          ROW R0 core 1000 1000 N DO 10 BY 1 STEP 200 0 ;
+          COMPONENTS 1 ;
+            - u0 BUFX1 + PLACED ( 1200 1000 ) N ;
+          END COMPONENTS
+          PINS 2 ;
+            - in + NET n_in + DIRECTION INPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 1000 ) N ;
+            - out + NET n_out + DIRECTION OUTPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 4000 1000 ) N ;
+          END PINS
+          NETS 2 ;
+            - n_in ( PIN in ) ( u0 A ) ;
+            - n_out ( u0 Y ) ( PIN out ) ;
+          END NETS
+          END DESIGN
+          EOF
+          cat > smoke/design.sdc <<'EOF'
+          create_clock -name clk -period 10.0
+          set_max_transition 0.30 [current_design]
+          EOF
+          cat > smoke/db.json <<'EOF'
+          {
+            "INPUT": {
+              "tech_lef_path": "/smoke/tech.lef",
+              "lef_paths": ["/smoke/cells.lef"],
+              "def_path": "/smoke/design.def"
+            }
+          }
+          EOF
+          docker run --rm \
+            -w /smoke \
+            -v "$PWD/pkg:/pkg:ro" \
+            -v "$PWD/smoke:/smoke" \
+            "${{ matrix.image }}" \
+            sh -eu -c '
+              test ! -e /nix
+              /pkg/bin/ecc-placeopt --version
+              opensta_log="$(/pkg/bin/ecc-placeopt \
+                --mode place_opt_unified \
+                --sta-backend opensta \
+                --stop-after preplace \
+                --db-config /smoke/db.json \
+                --def /smoke/design.def \
+                --design smoke \
+                --lib /smoke/cells.lib \
+                --sdc /smoke/design.sdc \
+                --telemetry-json /smoke/telemetry_opensta.json \
+                --output-def /smoke/out_opensta.def 2>&1)"
+              printf "%s\n" "$opensta_log"
+              printf "%s\n" "$opensta_log" | grep -F "Notice: linked with OpenSTA (GPLv3)." >/dev/null
+              test -s /smoke/out_opensta.def
+              test -s /smoke/telemetry_opensta.json
+              /pkg/bin/ecc-placeopt \
+                --mode place_opt_unified \
+                --sta-backend ista_inc \
+                --stop-after preplace \
+                --db-config /smoke/db.json \
+                --def /smoke/design.def \
+                --design smoke \
+                --lib /smoke/cells.lib \
+                --sdc /smoke/design.sdc \
+                --telemetry-json /smoke/telemetry_ista.json \
+                --output-def /smoke/out_ista.def
+              test -s /smoke/out_ista.def
+              test -s /smoke/telemetry_ista.json
+            '
 
   build-cuda:
     name: CUDA Compile Check (CUDA 12.8)
@@ -331,12 +477,17 @@ jobs:
 
       - name: Resolve ecc-tools commit
         id: ecctools-ref
+        env:
+          ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref || 'dec1ec5b2bc87558cb9205f14c8d89d98ce314ba' }}
         run: |
           set -euo pipefail
-          ref="${{ inputs.ecc_tools_ref || 'main' }}"
-          sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ref" | awk 'NR==1{print $1}')"
+          if [[ ! "$ECC_TOOLS_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid ecc_tools_ref: ${ECC_TOOLS_REF}"
+            exit 1
+          fi
+          sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ECC_TOOLS_REF" | awk 'NR==1{print $1}')"
           if [ -z "$sha" ]; then
-            sha="$ref"
+            sha="$ECC_TOOLS_REF"
           fi
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
@@ -347,9 +498,9 @@ jobs:
           path: |
             .deps/ecc-tools-src
             .deps/ecc-tools-build
-          key: ecctools-placeopt-opensta-on-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+          key: ecctools-placeopt-opensta-on-v2-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
 
-      - name: Build EccToolsPlaceopt (Ubuntu 24.04, GCC 13)
+      - name: Build EccToolsPlaceopt (Ubuntu 24.04, GCC 13, IECO_ENABLE_OPENSTA=ON)
         if: steps.ecctools-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -392,7 +543,14 @@ jobs:
           path: |
             .deps/ecc-tools-src
             .deps/ecc-tools-build
-          key: ecctools-placeopt-opensta-on-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+          key: ecctools-placeopt-opensta-on-v2-ubuntu2404-gcc13-x86_64-${{ steps.ecctools-ref.outputs.sha }}
+
+      - name: Verify EccToolsPlaceopt OpenSTA build identity (CUDA)
+        run: |
+          set -euo pipefail
+          bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
+          grep -Fx 'IECO_ENABLE_OPENSTA:BOOL=ON' "${bld_dir}/CMakeCache.txt" >/dev/null
+          grep -Fx 'set(EccToolsPlaceopt_OPENSTA_ENABLED "TRUE")' "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake" >/dev/null
 
       - name: Configure and compile CUDA kernels and binaries (compile-only check)
         run: |

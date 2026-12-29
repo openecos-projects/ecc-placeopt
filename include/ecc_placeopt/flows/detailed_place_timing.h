@@ -8,6 +8,7 @@
 
 #include <ecc_placeopt/config/placeopt_config.h>
 #include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
+#include <ecc_placeopt/ops/routability/exact_egr_rc.h>
 
 #include <torch/torch.h>
 
@@ -66,6 +67,7 @@ struct StarTdpAdjointOutputs {
   double tau_ps = 10.0;
   double slack_margin_ps = 200.0;
   bool egr_calibrated = false;
+  bool egr_cache_hit = false;
   double egr_c_scale = 1.0;
 };
 
@@ -189,13 +191,9 @@ struct DpExactEgrCacheKey {
   uint64_t sizing_sig = 0;
   uint64_t rc_model_sig = 0;
   uint64_t route_epoch = 0;
+  ops::ExactEgrRcInputs rc_inputs{};
 
-  bool operator==(const DpExactEgrCacheKey& o) const {
-    return db == o.db && topology_generation == o.topology_generation &&
-           num_pins == o.num_pins && num_nets == o.num_nets &&
-           sizing_sig == o.sizing_sig && rc_model_sig == o.rc_model_sig &&
-           route_epoch == o.route_epoch;
-  }
+  bool operator==(const DpExactEgrCacheKey&) const = default;
 };
 
 /// Bump the DP ExactEgr route/RC invalidation epoch and clear cached scale tensors

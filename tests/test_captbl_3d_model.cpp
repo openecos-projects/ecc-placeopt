@@ -3,6 +3,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -362,6 +363,14 @@ END_BASIC_CAP_TABLE
   check(approx(m2.sheet_res.thermal_c1_per_c, 3.126e-3, 1e-9) &&
             approx(m2.sheet_res.thermal_c2_per_c2, 2.349e-6, 1e-12),
         "Per-layer ThermalC1 and ThermalC2 must parse cleanly");
+
+  const double extreme = std::numeric_limits<double>::max();
+  CapTableViaData via;
+  via.resistance_ohm = 4.0;
+  via.thermal_c2_per_c2 = 1e-6;
+  check(m2.sheet_res.atTemperature(extreme) == 0.0 && via.resistanceAtTemperature(extreme) == 0.0 &&
+            std::isfinite(model.layerResOhmPerM(1, extreme)) &&
+            std::isfinite(model.viaResOhm(0, 1, extreme)), "thermal overflow must not propagate");
 
   // At T = 25 C: drawn width 0.10um => 0.1175 / 0.10 = 1.175 Ohm/um = 1.175e6 Ohm/m
   const double r_drawn_25 = model.layerResOhmPerM(1, 25.0, ResistanceWidthConvention::kDrawnWidth);

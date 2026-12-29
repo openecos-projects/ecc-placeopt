@@ -2,6 +2,7 @@
 
 #include <ecc_placeopt/basic_place.h>
 #include <ecc_placeopt/cell_padding.h>
+#include <ecc_placeopt/flows/unified_flow_types.hpp>
 #include <ecc_placeopt/ops/gpugr/gpugr.h>
 #include <ecc_placeopt/ops/gr_parasitics/gr_parasitics.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
@@ -11,18 +12,22 @@
 
 #include "ExactEgr.hpp"
 #include "FastEgr.hpp"
+#include "PlaceoptSession.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -60,16 +65,19 @@ struct FastEgrAdapterState {
   bool has_node_size_sig = false;
   torch::Tensor last_pos;
 
+  // The sizer overlay is independent of GP topology and CLI overrides.
+  struct StarSizerConfig {
+    ExactEgrRcInputs::File file;
+    nlohmann::json json;
+    std::string captbl_file;
+    double late_temp_c = 25.0;
+  } star_sizer;
+
   // Cached layout specification and per-layer RC table for StarTdp 3D ExactEgr calibration
   struct ExactEgrStarCache {
     bool initialized = false;
     bool available = false;
-    int32_t min_layer_idx = -1;
-    int32_t max_layer_idx = -1;
-    std::string bottom_layer;
-    std::string top_layer;
-    std::string sizer_config;
-    std::string captbl_file;
+    ExactEgrRcInputs inputs;
     int64_t num_nets = 0;
     int64_t num_pins = 0;
     irt::ExactEgrConfig ecfg;
@@ -814,22 +822,13 @@ std::string to_upper_ascii(std::string s) {
   return s;
 }
 
-void overlay_sizer_json_gr_rc(const std::string& sizer_config_path, GRRCParameters& gr_rc) {
-  if (sizer_config_path.empty()) return;
-  std::ifstream ifs(sizer_config_path);
-  if (!ifs.is_open()) return;
-  nlohmann::json j;
-  try {
-    ifs >> j;
-  } catch (const std::exception&) {
-    return;
-  }
+void overlay_sizer_json_gr_rc(const nlohmann::json& j, GRRCParameters& gr_rc, bool use_lef_rc) {
   if (!j.contains("setup_stage") || !j["setup_stage"].is_object()) return;
   const auto& st = j["setup_stage"];
   if (!st.contains("global_routing_rc") || !st["global_routing_rc"].is_object()) return;
   const auto& gr = st["global_routing_rc"];
 
-  if (gr.contains("layers") && gr["layers"].is_object()) {
+  if (!use_lef_rc && gr.contains("layers") && gr["layers"].is_object()) {
     std::unordered_map<std::string, const nlohmann::json*> upper_layers;
     for (auto it = gr["layers"].begin(); it != gr["layers"].end(); ++it) {
       if (it.value().is_object()) upper_layers[to_upper_ascii(it.key())] = &it.value();
@@ -875,34 +874,171 @@ void overlay_sizer_json_gr_rc(const std::string& sizer_config_path, GRRCParamete
   }
 }
 
+ExactEgrRcInputs::File fingerprint(const std::string& path) {
+  ExactEgrRcInputs::File file{path};
+  if (!path.empty()) {
+    std::error_code ec;
+    file.size = std::filesystem::file_size(path, ec);
+    file.modified = std::filesystem::last_write_time(path, ec);
+    // Metadata can survive an in-place rewrite. Hash both the selector and
+    // the selected table before either the DP or StarTdp cache is consulted.
+    std::ifstream input(path, std::ios::binary);
+    uint64_t hash = 14695981039346656037ULL;
+    std::array<char, 65536> bytes;
+    while (input) {
+      input.read(bytes.data(), bytes.size());
+      const auto count = input.gcount();
+      for (std::streamsize i = 0; i < count; ++i) {
+        hash ^= static_cast<unsigned char>(bytes[i]);
+        hash *= 1099511628211ULL;
+      }
+    }
+    if (input.eof() && !input.bad()) file.content_hash = hash;
+  }
+  return file;
+}
+
+std::string route_layer(const std::optional<int32_t>& index, const nlohmann::json& sizer,
+                        const char* key, const std::string& fallback) {
+  if (index && *index >= 0) return std::to_string(*index);
+  const auto it = sizer.find(key);
+  if (it != sizer.end()) {
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number_integer() && *it >= 0) return it->dump();
+  }
+  return fallback;
+}
+
+}  // namespace
+
+ExactEgrRcInputs resolve_exact_egr_rc_inputs(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb) {
+  const auto& d = cfg.discrete;
+  auto& sizer = get_adapter_state(placedb).star_sizer;
+  ExactEgrRcInputs inputs;
+  inputs.sizer = fingerprint(d.s5b1_cone_opt_sizer_config);
+  if (sizer.file != inputs.sizer) {
+    nlohmann::json j;
+    if (!inputs.sizer.path.empty()) {
+      std::ifstream in(inputs.sizer.path);
+      if (!in) throw std::runtime_error("cannot read sizer configuration: " + inputs.sizer.path);
+      in >> j;
+    }
+    flows::UnifiedFlowConfig rc;
+    flows::applySizerCapTableConfig(j, rc);
+    sizer = {inputs.sizer, std::move(j), rc.captbl_file.string(), rc.late_temperature_c};
+  }
+  inputs.captbl = fingerprint(d.s5b1_cone_opt_captbl_file.empty()
+                                  ? sizer.captbl_file : d.s5b1_cone_opt_captbl_file);
+  inputs.late_temp_c = d.s5b1_cone_opt_late_temperature_c.value_or(sizer.late_temp_c);
+  inputs.strict_captbl = d.s5b1_cone_opt_strict_captbl;
+  inputs.gr_setup_use_lef_rc = d.s5b1_cone_opt_gr_setup_use_lef_rc;
+  inputs.bottom_layer = route_layer(d.s5b1_cone_opt_min_route_layer, sizer.json,
+                                    "min_route_layer", resolve_bottom_layer(cfg));
+  inputs.top_layer = route_layer(d.s5b1_cone_opt_max_route_layer, sizer.json,
+                                 "max_route_layer", resolve_top_layer(cfg));
+  return inputs;
+}
+
+GRRCParameters build_star_gr_rc(const DesignInputsConfig& design,
+                                const std::vector<parasitics::LayerGeometry>& layers,
+                                const nlohmann::json& sizer, const ExactEgrRcInputs& inputs,
+                                parasitics::CapTable3DModel& model, double fallback_r, double fallback_c) {
+  std::vector<std::string> names, lefs;
+  for (const auto& layer : layers) names.push_back(layer.name);
+  std::set<std::filesystem::path> seen;
+  auto add_lef = [&](const std::filesystem::path& path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    auto resolved = std::filesystem::weakly_canonical(path, ec);
+    if (ec) resolved = path.lexically_normal();
+    if (seen.insert(resolved).second) lefs.push_back(resolved.string());
+  };
+  add_lef(design.tech_lef_path);
+  for (const auto& path : design.lef_paths) add_lef(path);
+
+  GRRCParameters rc;
+  try {
+    rc = GRRCParameters::from_lefs(lefs, names);
+  } catch (const std::exception&) {
+    // Allow the JSON, scalar and CapTable fallbacks to fill missing LEF values.
+    rc = GRRCParameters::from_lefs({}, names);
+    rc.drawn_width_um = GRRCParameters::widths_from_lefs(lefs, names);
+  }
+  overlay_sizer_json_gr_rc(sizer, rc, inputs.gr_setup_use_lef_rc);
+  const bool use_table = model.isLoaded() && !inputs.gr_setup_use_lef_rc;
+  if (use_table) {
+    // ExactEGR supplies MINWIDTH. Match technology WIDTH by layer name, since
+    // the routing snapshot and the active routing stack can differ in order.
+    const auto tech = ecc_placeopt_native::queryRoutingResourceSnapshot();
+    if (tech.valid && tech.dbu_per_micron > 0) {
+      for (const auto& layer : tech.routing_layers) {
+        const auto pos = std::find(names.begin(), names.end(), layer.name);
+        if (pos != names.end() && layer.width_dbu > 0) {
+          rc.drawn_width_um[pos - names.begin()] =
+              static_cast<double>(layer.width_dbu) / tech.dbu_per_micron;
+        }
+      }
+    }
+    auto geometry = layers;
+    for (size_t i = 0; i < geometry.size(); ++i) {
+      if (rc.drawn_width_um[i] > 0.0) geometry[i].width_um = rc.drawn_width_um[i];
+    }
+    model.bindLayerGeometry(geometry);
+  }
+  auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto layer = static_cast<int32_t>(i);
+    auto& r = rc.resistance_per_um[i];
+    auto& c = rc.capacitance_per_um[i];
+    if (!positive(r)) r = fallback_r;
+    if (!positive(c)) c = fallback_c;
+    if (use_table) {
+      const double metal = model.layerResOhmPerM(layer, inputs.late_temp_c) * 1e-6;
+      // The teacher uses nominal utilization. Segments use the live grid when available.
+      const double cap = model.capPerMicronForUtilFf(layer, 0.5, 0.5, 0.5, false) * 1e-3;
+      if (positive(metal)) r = metal;
+      if (positive(cap)) c = cap;
+    }
+    if (i < rc.via_resistance.size()) {
+      auto& via = rc.via_resistance[i];
+      if (!positive(via)) via = 2.0;
+      if (use_table) {
+        const double vr = model.viaResOhm(layer, layer + 1, inputs.late_temp_c);
+        if (positive(vr)) via = vr;
+      }
+    }
+  }
+  return rc;
+}
+
+namespace {
+
 bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-                           FastEgrAdapterState::ExactEgrStarCache& cache) {
-  const int32_t min_l_idx = cfg.discrete.s5b1_cone_opt_min_route_layer;
-  const int32_t max_l_idx = cfg.discrete.s5b1_cone_opt_max_route_layer;
-  const std::string bl = resolve_bottom_layer(cfg);
-  const std::string tl = resolve_top_layer(cfg);
-  const std::string sc = cfg.discrete.s5b1_cone_opt_sizer_config;
-  const std::string cf = cfg.discrete.s5b1_cone_opt_captbl_file;
+                           FastEgrAdapterState& state) {
+  auto& cache = state.star_egr_cache;
+  const auto inputs = resolve_exact_egr_rc_inputs(cfg, placedb);
   const int64_t nn = placedb.num_nets();
   const int64_t np = static_cast<int64_t>(placedb.pin2net_map.size());
-
-  if (cache.initialized && cache.min_layer_idx == min_l_idx && cache.max_layer_idx == max_l_idx &&
-      cache.bottom_layer == bl && cache.top_layer == tl &&
-      cache.sizer_config == sc && cache.captbl_file == cf &&
-      cache.num_nets == nn && cache.num_pins == np) {
+  if (cache.initialized && cache.inputs == inputs && cache.num_nets == nn && cache.num_pins == np) {
     return cache.available;
   }
 
   cache = FastEgrAdapterState::ExactEgrStarCache{};
-  cache.initialized = true;
-  cache.min_layer_idx = min_l_idx;
-  cache.max_layer_idx = max_l_idx;
-  cache.bottom_layer = bl;
-  cache.top_layer = tl;
-  cache.sizer_config = sc;
-  cache.captbl_file = cf;
+  cache.inputs = inputs;
   cache.num_nets = nn;
   cache.num_pins = np;
+
+  // Validate before any fallback and never cache a failed strict load.
+  const auto& cf = inputs.captbl.path;
+  if (!cf.empty()) {
+    std::string error;
+    if (!cache.captbl_model.loadFromFile(cf, &error)) {
+      const std::string message = "failed to load late CapTable '" + cf + "': " + error;
+      if (inputs.strict_captbl) throw std::runtime_error("strict_captbl: " + message);
+      std::cerr << "[StarTdp-ExactEGR] Warning: " << message << " (using fallback RC)\n";
+    }
+  }
+  cache.initialized = true;
 
   if (!placedb.timing ||
       placedb.net_names.size() != static_cast<size_t>(nn) ||
@@ -917,53 +1053,42 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
   ecfg.enable_pin_access_blockage = false;
   ecfg.reroute_rounds = 2;
   ecfg.num_threads = std::max(1, cfg.device.num_threads);
-  ecfg.bottom_routing_layer = bl;
-  ecfg.top_routing_layer = tl;
 
+  // ExactEGR accepts names only. Discover the full stack without any bounds,
+  // then extract the bounded spec with canonical names, including layer zero.
   irt::ExactEgrDesignSpec raw_spec;
+  int32_t bot_l = 0, top_l = 0;
   try {
     raw_spec = irt::ExactEgrSession::extractSpecFromIdb(ecfg);
+    if (raw_spec.layers.size() < 3) return false;
+    const auto nl = static_cast<int32_t>(raw_spec.layers.size());
+    auto index = [&](const std::string& value, int32_t fallback) {
+      if (value.empty()) return fallback;
+      int32_t idx = -1;
+      const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), idx);
+      if (ec == std::errc{} && end == value.data() + value.size()) {
+        return idx >= 0 && idx < nl ? idx : -1;
+      }
+      for (int32_t i = 0; i < nl; ++i) {
+        if (to_upper_ascii(raw_spec.layers[i].name) == to_upper_ascii(value)) return i;
+      }
+      return -1;
+    };
+    top_l = index(inputs.top_layer, nl - 1);
+    bot_l = index(inputs.bottom_layer, ecfg.skip_bottom_layer && top_l > 0 ? 1 : 0);
+    if (bot_l < 0 || top_l < bot_l) return false;
+    if (!inputs.bottom_layer.empty() || !inputs.top_layer.empty()) {
+      ecfg.bottom_routing_layer = raw_spec.layers[bot_l].name;
+      ecfg.top_routing_layer = raw_spec.layers[top_l].name;
+      if (bot_l == 0) ecfg.skip_bottom_layer = false;
+      raw_spec = irt::ExactEgrDesignSpec{};  // Release the unbounded netlist before re-extraction.
+      raw_spec = irt::ExactEgrSession::extractSpecFromIdb(ecfg);
+      if (static_cast<int32_t>(raw_spec.layers.size()) != nl) return false;
+    }
   } catch (const std::exception&) {
-    cache.available = false;
     return false;
   }
-  if (raw_spec.layers.size() < 3) {
-    cache.available = false;
-    return false;
-  }
-
-  // Resolve active layer index range matching ExactEgrConfig / s5b1 route layer bounds.
-  // Note: min_l_idx == 0 can be an unresolved default before applyRouteLayers, so when a
-  // named bottom layer (`bl`, e.g. "MET2") is present and min_l_idx <= 0, prefer `bl`.
-  const int32_t nl = static_cast<int32_t>(raw_spec.layers.size());
-  int32_t bot_l = (ecfg.skip_bottom_layer && nl > 1) ? 1 : 0;
-  int32_t top_l = nl - 1;
-  if (min_l_idx > 0 && min_l_idx < nl) {
-    bot_l = min_l_idx;
-    ecfg.bottom_routing_layer = raw_spec.layers[static_cast<size_t>(min_l_idx)].name;
-  } else if (!bl.empty()) {
-    for (int32_t i = 0; i < nl; ++i) {
-      if (to_upper_ascii(raw_spec.layers[static_cast<size_t>(i)].name) == to_upper_ascii(bl)) {
-        bot_l = i;
-        ecfg.bottom_routing_layer = raw_spec.layers[static_cast<size_t>(i)].name;
-      }
-    }
-  } else if (min_l_idx == 0 && !ecfg.skip_bottom_layer) {
-    bot_l = 0;
-    ecfg.bottom_routing_layer = raw_spec.layers[0].name;
-  }
-  if (max_l_idx >= 0 && max_l_idx < nl) {
-    top_l = max_l_idx;
-    ecfg.top_routing_layer = raw_spec.layers[static_cast<size_t>(max_l_idx)].name;
-  } else if (!tl.empty()) {
-    for (int32_t i = 0; i < nl; ++i) {
-      if (to_upper_ascii(raw_spec.layers[static_cast<size_t>(i)].name) == to_upper_ascii(tl)) {
-        top_l = i;
-        ecfg.top_routing_layer = raw_spec.layers[static_cast<size_t>(i)].name;
-      }
-    }
-  }
-  if (bot_l > top_l) std::swap(bot_l, top_l);
+  const auto nl = static_cast<int32_t>(raw_spec.layers.size());
   cache.bot_active_layer = bot_l;
   cache.top_active_layer = top_l;
   cache.gcell_pitch_dbu = std::max<int32_t>(1000, raw_spec.row_height * std::max<int32_t>(1, ecfg.gcell_row_mult));
@@ -988,46 +1113,17 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
   cache.layout_spec = std::move(raw_spec);
   cache.ecfg = ecfg;
 
-  // Build per-layer GRRCParameters: Tech LEF -> sizer_ecc.json overlay -> scalar fallback
-  std::vector<std::string> layer_names;
-  layer_names.reserve(static_cast<size_t>(nl));
-  for (const auto& ls : cache.layout_spec.layers) layer_names.push_back(ls.name);
-
-  GRRCParameters gr_rc;
-  gr_rc.layer_names = layer_names;
-  gr_rc.resistance_per_um.assign(static_cast<size_t>(nl), std::numeric_limits<double>::quiet_NaN());
-  gr_rc.capacitance_per_um.assign(static_cast<size_t>(nl), std::numeric_limits<double>::quiet_NaN());
-  gr_rc.via_resistance.assign(static_cast<size_t>(std::max(0, nl - 1)), std::numeric_limits<double>::quiet_NaN());
-
-  if (!cfg.io.design_inputs.lef_paths.empty()) {
-    std::vector<std::string> lef_strs;
-    lef_strs.reserve(cfg.io.design_inputs.lef_paths.size());
-    for (const auto& lp : cfg.io.design_inputs.lef_paths) lef_strs.push_back(lp.string());
-    try {
-      gr_rc = GRRCParameters::from_lefs(lef_strs, layer_names);
-    } catch (const std::exception&) {
-      // Keep NaN defaults and let sizer overlay / scalar fallback fill them.
-    }
+  const double dbu_um = std::max(1.0, static_cast<double>(cache.layout_spec.micron_dbu));
+  std::vector<parasitics::LayerGeometry> layers;
+  layers.reserve(cache.layout_spec.layers.size());
+  for (const auto& ly : cache.layout_spec.layers) {
+    layers.push_back({ly.name, ly.min_width > 0 ? ly.min_width / dbu_um : 0.0,
+                      ly.pitch > 0 ? ly.pitch / dbu_um : 0.0, static_cast<bool>(ly.horizontal)});
   }
-  overlay_sizer_json_gr_rc(sc, gr_rc);
-
-  const double fb_r = (placedb.r_unit > 0.0) ? placedb.r_unit : 0.65;
-  const double fb_c = (placedb.c_unit > 0.0) ? placedb.c_unit : 0.00025;
-  for (int32_t i = 0; i < nl; ++i) {
-    if (!std::isfinite(gr_rc.resistance_per_um[static_cast<size_t>(i)]) ||
-        gr_rc.resistance_per_um[static_cast<size_t>(i)] <= 0.0) {
-      gr_rc.resistance_per_um[static_cast<size_t>(i)] = fb_r;
-    }
-    if (!std::isfinite(gr_rc.capacitance_per_um[static_cast<size_t>(i)]) ||
-        gr_rc.capacitance_per_um[static_cast<size_t>(i)] < 0.0) {
-      gr_rc.capacitance_per_um[static_cast<size_t>(i)] = fb_c;
-    }
-  }
-  for (size_t i = 0; i < gr_rc.via_resistance.size(); ++i) {
-    if (!std::isfinite(gr_rc.via_resistance[i]) || gr_rc.via_resistance[i] <= 0.0) {
-      gr_rc.via_resistance[i] = 2.0;
-    }
-  }
+  const double fb_r = std::isfinite(placedb.r_unit) && placedb.r_unit > 0.0 ? placedb.r_unit : 0.65;
+  const double fb_c = std::isfinite(placedb.c_unit) && placedb.c_unit > 0.0 ? placedb.c_unit : 0.00025;
+  auto gr_rc = build_star_gr_rc(cfg.io.design_inputs, layers, state.star_sizer.json, inputs,
+                                cache.captbl_model, fb_r, fb_c);
 
   double min_r = std::numeric_limits<double>::infinity();
   double max_r = 0.0;
@@ -1046,37 +1142,6 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
   cache.min_c_bound = 0.5 * min_c;
   cache.max_c_bound = 2.5 * max_c;
   cache.gr_rc = std::move(gr_rc);
-
-  // Load standalone flow-wide CapTable3DModel for GP/StarTdp when configured.
-  if (!cf.empty()) {
-    std::string cap_err;
-    if (cache.captbl_model.loadFromFile(cf, &cap_err)) {
-      const double dbu_um = std::max(1.0, static_cast<double>(cache.layout_spec.micron_dbu));
-      std::vector<parasitics::LayerGeometry> lgeom;
-      lgeom.reserve(cache.layout_spec.layers.size());
-      for (const auto& ly : cache.layout_spec.layers) {
-        parasitics::LayerGeometry lg;
-        lg.name = ly.name;
-        lg.is_horizontal = ly.horizontal;
-        lg.width_um = (ly.min_width > 0) ? (static_cast<double>(ly.min_width) / dbu_um) : 0.0;
-        lg.pitch_um = (ly.pitch > 0) ? (static_cast<double>(ly.pitch) / dbu_um) : 0.0;
-        lgeom.push_back(std::move(lg));
-      }
-      if (!lgeom.empty()) {
-        cache.captbl_model.bindLayerGeometry(lgeom);
-        // Use authoritative `.captbl` PROCESS_VARIATION VIA resistance for GP/StarTdp too
-        // (astra_rc_m3 §9.1: replaces 1.8 ohm JSON fallback with exact 2.0 ohm table value).
-        for (size_t vi = 0; vi < cache.gr_rc.via_resistance.size(); ++vi) {
-          const double vr = cache.captbl_model.viaResOhm(static_cast<int32_t>(vi),
-                                                         static_cast<int32_t>(vi + 1));
-          if (vr > 0.0) cache.gr_rc.via_resistance[vi] = vr;
-        }
-      }
-    } else {
-      std::cerr << "[StarTdp-ExactEGR] Warning: " << cap_err
-                << " (falling back to LEF + congestion_cap_mult)\n";
-    }
-  }
 
   const auto clk_ids = ignored_clock_net_ids(placedb);
   cache.clock_nets.insert(clk_ids.begin(), clk_ids.end());
@@ -1112,7 +1177,7 @@ torch::Tensor try_forward_exact_egr_3d_area_adjust(
   if (!cfg.discrete.s5b1_cone_opt_use_exact_egr) return {};
   auto& st = get_adapter_state(placedb);
   auto& cache = st.star_egr_cache;
-  if (!ensure_star_egr_cache(cfg, placedb, cache)) return {};
+  if (!ensure_star_egr_cache(cfg, placedb, st)) return {};
 
   const auto t0 = std::chrono::steady_clock::now();
   const int64_t nn = placedb.num_nets();
@@ -1354,7 +1419,7 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   ExactEgrStarTdpCalibration out;
   auto& st = get_adapter_state(placedb);
   auto& cache = st.star_egr_cache;
-  if (!ensure_star_egr_cache(cfg, placedb, cache)) return out;
+  if (!ensure_star_egr_cache(cfg, placedb, st)) return out;
 
   const auto t0 = std::chrono::steady_clock::now();
   const int64_t nn = placedb.num_nets();
@@ -1516,8 +1581,8 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   const bool has_cong_grid = (ginfo.x_edges.size() >= 2 && ginfo.y_edges.size() >= 2);
   // Feed live ExactEgr 3D edge utilization directly into CapTable3DModel when loaded,
   // bypassing the legacy LEF congestion_cap_mult heuristic to guarantee zero double-counting.
-  const bool use_captbl_m3 = cache.captbl_model.isLoaded() && has_cong_grid &&
-                             cview.nx > 0 && cview.ny > 0 && nl > 0;
+  const bool use_captbl_m3 = !cache.inputs.gr_setup_use_lef_rc && cache.captbl_model.isLoaded() &&
+                             has_cong_grid && cview.nx > 0 && cview.ny > 0 && nl > 0;
   if (use_captbl_m3) {
     parasitics::Grid3DUtil ugrid;
     ugrid.num_layers = nl;
@@ -1576,7 +1641,7 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
     cache.captbl_model.updateUtilizationGrid(ugrid);
   }
   auto congestion_cap_mult = [&](int32_t full_layer, int32_t mx_dbu, int32_t my_dbu) -> double {
-    if (!has_cong_grid || full_layer < 0 || full_layer >= nl) return 1.0;
+    if (cache.inputs.gr_setup_use_lef_rc || !has_cong_grid || full_layer < 0 || full_layer >= nl) return 1.0;
     const int32_t ci = layer_to_cview_idx[static_cast<size_t>(full_layer)];
     if (ci < 0) return 1.0;
     const auto& lv = cview.layers[static_cast<size_t>(ci)];
@@ -1636,7 +1701,7 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
         const double len_um = static_cast<double>(dx + dy) / dbu;
         const double rl = gr_rc.resistance_per_um[static_cast<size_t>(a.layer)];
         const double cl_base = gr_rc.capacitance_per_um[static_cast<size_t>(a.layer)];
-        const double cl =
+        const double candidate_c =
             use_captbl_m3
                 ? ((cache.captbl_model.segmentCapF(static_cast<int32_t>(a.layer), a.x_dbu, a.y_dbu,
                                                    b.x_dbu, b.y_dbu, dbu, /*is_clock=*/false) *
@@ -1646,6 +1711,11 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
                                  static_cast<int32_t>(a.layer),
                                  static_cast<int32_t>((static_cast<int64_t>(a.x_dbu) + b.x_dbu) / 2),
                                  static_cast<int32_t>((static_cast<int64_t>(a.y_dbu) + b.y_dbu) / 2)));
+        const double cl = std::isfinite(candidate_c) && candidate_c > 0.0 ? candidate_c : cl_base;
+        if (use_captbl_m3) {
+          cal.min_c_bound = std::min(cal.min_c_bound, cl);
+          cal.max_c_bound = std::max(cal.max_c_bound, cl);
+        }
         if (dx > 0) {
           sum_lx += len_um; sum_rx += rl * len_um; sum_cx += cl * len_um;
           nsegs.push_back({a.x_dbu, a.y_dbu, b.x_dbu, b.y_dbu, 1,

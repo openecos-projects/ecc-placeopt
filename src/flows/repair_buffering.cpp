@@ -37,6 +37,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -55,6 +56,84 @@ void write_stage_json(const std::filesystem::path& path, const Json& j) {
 }
 
 }  // namespace
+
+ieco::OpenStaAttachConfig buildS5b1OpenStaConfig(const PlaceOptConfig& cfg) {
+  ieco::OpenStaAttachConfig ocfg;
+  for (const auto& lp : cfg.io.design_inputs.lib_paths) {
+    ocfg.max_lib_paths.push_back(lp.string());
+  }
+  ocfg.min_lib_paths = cfg.discrete.s5b1_cone_opt_min_lib_paths;
+  ocfg.link_lib_paths = cfg.discrete.s5b1_cone_opt_link_lib_paths;
+  ocfg.delay_calc = cfg.discrete.s5b1_cone_opt_delay_calc;
+  ocfg.min_sdc_path = cfg.discrete.s5b1_cone_opt_min_sdc_path;
+  ocfg.sdc_path = cfg.io.design_inputs.sdc_path;
+  ocfg.top_module_name = !cfg.discrete.s5b1_cone_opt_top_module.empty()
+                             ? cfg.discrete.s5b1_cone_opt_top_module
+                             : cfg.io.base_design_name;
+  ocfg.thread_count = std::max(1, cfg.discrete.s5b1_cone_opt_sta_threads);
+  ocfg.propagate_all_clocks = false;
+  return ocfg;
+}
+
+bool attachS5b1Ista(ieco::TimingView& timing, const SizingBufferingConfig& discrete) {
+  if (!timing.attachFromCurrentIsta()) return false;
+  const auto& libs = discrete.s5b1_cone_opt_min_lib_paths;
+  if (!libs.empty() && !timing.hasDualCorner() &&
+      (!timing.loadMinCornerLiberty(libs) || !timing.hasDualCorner())) {
+    throw std::runtime_error("S5B1 failed to load minimum corner Liberty");
+  }
+  return true;
+}
+
+UnifiedFlowConfig buildDiscreteRcFlowConfig(const SizingBufferingConfig& discrete,
+                                             const ieco::DesignView& design,
+                                             bool* loaded_sizer_rc) {
+  UnifiedFlowConfig cfg;
+  for (const auto& pattern : discrete.s5b1_cone_opt_dont_use) {
+    auto& patterns = cfg.dont_use_patterns;
+    if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) {
+      patterns.push_back(pattern);
+    }
+  }
+  const auto& path = discrete.s5b1_cone_opt_sizer_config;
+  const bool loaded = !path.empty() && loadSizerRcConfigJson(path, design, cfg);
+  if (!path.empty() && !loaded) throw std::runtime_error("cannot read sizer configuration: " + path);
+
+  // Apply explicit overrides last, including zero, then enforce the stage ceiling.
+  cfg.use_exact_egr = discrete.s5b1_cone_opt_use_exact_egr;
+  cfg.enable_early_exact_egr = cfg.use_exact_egr;
+  cfg.rt_config_file = discrete.s5b1_cone_opt_rt_config;
+  cfg.opensta_config.thread_count = std::max(1, discrete.s5b1_cone_opt_sta_threads);
+  cfg.strict_captbl = discrete.s5b1_cone_opt_strict_captbl;
+  cfg.gr_setup_use_lef_rc = discrete.s5b1_cone_opt_gr_setup_use_lef_rc;
+  if (!discrete.s5b1_cone_opt_captbl_file.empty())
+    cfg.captbl_file = discrete.s5b1_cone_opt_captbl_file;
+  if (!discrete.s5b1_cone_opt_early_captbl_file.empty())
+    cfg.early_captbl_file = discrete.s5b1_cone_opt_early_captbl_file;
+  cfg.early_captbl_resistance_only =
+      discrete.s5b1_cone_opt_early_captbl_resistance_only.value_or(cfg.early_captbl_resistance_only);
+  cfg.late_temperature_c = discrete.s5b1_cone_opt_late_temperature_c.value_or(cfg.late_temperature_c);
+  cfg.early_temperature_c = discrete.s5b1_cone_opt_early_temperature_c.value_or(cfg.early_temperature_c);
+  cfg.min_route_layer = discrete.s5b1_cone_opt_min_route_layer.value_or(cfg.min_route_layer);
+  cfg.max_route_layer = discrete.s5b1_cone_opt_max_route_layer.value_or(cfg.max_route_layer);
+  // ExactEGR reads named RT bounds before numeric indices. Preserve the
+  // presence of explicit CLI bounds (including layer zero) in split sessions.
+  const auto& layers = design.routingLayers();
+  auto bind = [&](const char* key, const std::optional<int32_t>& index) {
+    if (index && *index >= 0 && static_cast<size_t>(*index) < layers.size()) {
+      cfg.rt_overrides.try_emplace(key, layers[*index].name);
+    }
+  };
+  bind("-bottom_routing_layer", discrete.s5b1_cone_opt_min_route_layer);
+  bind("-top_routing_layer", discrete.s5b1_cone_opt_max_route_layer);
+  cfg.max_fanout = discrete.s5b1_cone_opt_max_fanout.value_or(cfg.max_fanout);
+  cfg.max_utilization = discrete.s5b1_cone_opt_cli_max_utilization.value_or(cfg.max_utilization);
+  if (discrete.s5b1_cone_opt_max_utilization > 0.0) {
+    cfg.max_utilization = std::min(cfg.max_utilization, discrete.s5b1_cone_opt_max_utilization);
+  }
+  if (loaded_sizer_rc) *loaded_sizer_rc = loaded;
+  return cfg;
+}
 
 void apply_size_only_rawdb_updates(python_interface::PlaceDB& rawdb,
                                    const std::vector<SizeOnlyRawdbUpdate>& updates,
@@ -143,17 +222,7 @@ RepairBufferingStageResult run_repair_buffering_stage(
         ieco::TimingView::isOpenStaAvailable() &&
         !cfg.io.design_inputs.lib_paths.empty() &&
         !cfg.io.design_inputs.sdc_path.empty()) {
-      ieco::OpenStaAttachConfig ocfg;
-      for (const auto& lp : cfg.io.design_inputs.lib_paths) {
-        ocfg.max_lib_paths.push_back(lp.string());
-      }
-      ocfg.sdc_path = cfg.io.design_inputs.sdc_path;
-      ocfg.top_module_name = !cfg.discrete.s5b1_cone_opt_top_module.empty()
-                                 ? cfg.discrete.s5b1_cone_opt_top_module
-                                 : cfg.io.base_design_name;
-      ocfg.thread_count = std::max(1, cfg.discrete.s5b1_cone_opt_sta_threads);
-      ocfg.propagate_all_clocks = false;
-      if (session.timing().attachFromOpenSta(ocfg)) {
+      if (session.timing().attachFromOpenSta(buildS5b1OpenStaConfig(cfg))) {
         timing_attached = true;
         used_opensta = true;
       }
@@ -168,7 +237,8 @@ RepairBufferingStageResult run_repair_buffering_stage(
         complete_cfg.io.design_inputs.timing_mode = "complete";
         start_place_timing(complete_cfg);
       }
-      timing_attached = session.timing().attachFromCurrentIsta();
+      timing_attached = do_s5b1_cone_opt ? attachS5b1Ista(session.timing(), cfg.discrete)
+                                         : session.timing().attachFromCurrentIsta();
     }
     if (!timing_attached) {
       res.status = "ok";
@@ -200,9 +270,10 @@ RepairBufferingStageResult run_repair_buffering_stage(
         }
       }
     }
-    if (!cfg.discrete.s5b1_cone_opt_dont_use.empty()) {
-      applyDontUsePatterns(design, cfg.discrete.s5b1_cone_opt_dont_use);
-    }
+    bool loaded_sizer_rc = false;
+    const auto gr_cfg = buildDiscreteRcFlowConfig(cfg.discrete, design, &loaded_sizer_rc);
+    applyDontUsePatterns(design, gr_cfg.dont_use_patterns);
+    if (gr_cfg.max_fanout > 0.0f) timing.setDesignMaxFanout(gr_cfg.max_fanout);
 
     alive_before = design.aliveInstCount();
     initial_masters_by_name.reserve(alive_before);
@@ -212,41 +283,8 @@ RepairBufferingStageResult run_repair_buffering_stage(
       }
     }
 
-    analysis::ParasiticEstimatorOptions pe_opts;
-    UnifiedFlowConfig gr_cfg;
-    gr_cfg.use_exact_egr = cfg.discrete.s5b1_cone_opt_use_exact_egr;
-    gr_cfg.enable_early_exact_egr = cfg.discrete.s5b1_cone_opt_use_exact_egr;
-    gr_cfg.min_route_layer = cfg.discrete.s5b1_cone_opt_min_route_layer;
-    gr_cfg.max_route_layer = cfg.discrete.s5b1_cone_opt_max_route_layer;
-    gr_cfg.rt_config_file = cfg.discrete.s5b1_cone_opt_rt_config;
-    gr_cfg.opensta_config.thread_count = std::max(1, cfg.discrete.s5b1_cone_opt_sta_threads);
-    bool loaded_sizer_rc = false;
-    if (!cfg.discrete.s5b1_cone_opt_sizer_config.empty()) {
-      if (loadSizerRcConfigJson(cfg.discrete.s5b1_cone_opt_sizer_config, design, gr_cfg)) {
-        pe_opts.layer_rc_override = gr_cfg.setup_layer_rc;
-        pe_opts.early_layer_rc_override = gr_cfg.hold_layer_rc;
-        pe_opts.captbl_file = !cfg.discrete.s5b1_cone_opt_captbl_file.empty()
-                                  ? std::filesystem::path(cfg.discrete.s5b1_cone_opt_captbl_file)
-                                  : gr_cfg.captbl_file;
-        pe_opts.early_captbl_file =
-            !cfg.discrete.s5b1_cone_opt_early_captbl_file.empty()
-                ? std::filesystem::path(cfg.discrete.s5b1_cone_opt_early_captbl_file)
-                : gr_cfg.early_captbl_file;
-        pe_opts.signal_res_ohm_per_m = gr_cfg.setup_place_res_ohm_per_m;
-        pe_opts.signal_cap_f_per_m = gr_cfg.setup_place_cap_f_per_m;
-        pe_opts.early_signal_res_ohm_per_m = gr_cfg.hold_place_res_ohm_per_m;
-        pe_opts.early_signal_cap_f_per_m = gr_cfg.hold_place_cap_f_per_m;
-        loaded_sizer_rc = true;
-      }
-    }
-    if (pe_opts.captbl_file.empty() && !cfg.discrete.s5b1_cone_opt_captbl_file.empty()) {
-      pe_opts.captbl_file = cfg.discrete.s5b1_cone_opt_captbl_file;
-    }
-    if (pe_opts.early_captbl_file.empty() &&
-        !cfg.discrete.s5b1_cone_opt_early_captbl_file.empty()) {
-      pe_opts.early_captbl_file = cfg.discrete.s5b1_cone_opt_early_captbl_file;
-    }
-    analysis::ParasiticEstimator parasitics(design, timing, nullptr, pe_opts);
+    analysis::ParasiticEstimator parasitics(design, timing, nullptr,
+                                            buildParasiticEstimatorOptions(gr_cfg));
     EarlyExactEgrScope early_gr(session, parasitics, gr_cfg, /*route_clock_nets=*/false,
                                 is_s5b1_w1 ? "s5b1_w1" : "s5b1");
     if (!early_gr.active()) {
@@ -297,7 +335,7 @@ RepairBufferingStageResult run_repair_buffering_stage(
     // Compute clock-sink-proportional pre-CTS utilization reserve BEFORE S5B1 W1
     // ForwardSlew and RepairDesign so DRV repair cannot consume CTS clock-buffer whitespace
     // on FF/ICG-heavy dense dies (matches place_opt_unified).
-    const double s5b1_base_max_u = cfg.discrete.s5b1_cone_opt_max_utilization;
+    const double s5b1_base_max_u = gr_cfg.max_utilization;
     const double s5b1_chip_max_u = std::min(0.98, s5b1_base_max_u + 0.02);
     double s5b1_cts_reserve_du = 0.0;
     double s5b1_growth_ceiling = s5b1_base_max_u;
@@ -343,6 +381,10 @@ RepairBufferingStageResult run_repair_buffering_stage(
         rd_opts.max_fanout_override = static_cast<float>(*overrides.max_fanout);
       } else if (is_s5b1_w1 && cfg.discrete.s5b1_cone_opt_deferred_midplace) {
         rd_opts.max_fanout_override = 32.0f;
+      }
+      if (gr_cfg.max_fanout > 0.0f &&
+          (rd_opts.max_fanout_override <= 0.0f || rd_opts.max_fanout_override > gr_cfg.max_fanout)) {
+        rd_opts.max_fanout_override = gr_cfg.max_fanout;
       }
       if (s5b1_base_max_u > 0.0) {
         rd_opts.max_utilization = s5b1_growth_ceiling;
@@ -508,7 +550,7 @@ RepairBufferingStageResult run_repair_buffering_stage(
         res.abc_cones_committed = ar.cones_committed;
 
         opt::RepeaterTreeOptOptions rt_opts;
-        rt_opts.max_utilization = cfg.discrete.s5b1_cone_opt_max_utilization;
+        rt_opts.max_utilization = gr_cfg.max_utilization;
         rt_opts.field_port = field;
         rt_opts.use_gr_routes = false;
         // Preserve existing iDB instance identities during mid-GP repair so fine_eng's
@@ -534,7 +576,7 @@ RepairBufferingStageResult run_repair_buffering_stage(
         co_opts.per_group_band = cfg.discrete.s5b1_cone_opt_per_group_band;
         co_opts.flow_ranking = cfg.discrete.s5b1_cone_opt_flow_ranking;
         co_opts.use_gr_routes = false;
-        co_opts.max_utilization = cfg.discrete.s5b1_cone_opt_max_utilization;
+        co_opts.max_utilization = gr_cfg.max_utilization;
         co_opts.wns_focus_max_utilization = co_opts.max_utilization;
         co_opts.allow_unbuffer = false;
         co_opts.allow_logic_restructure = false;
@@ -811,7 +853,8 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
     ieco::EcoSession& session,
     double trigger_util,
     double target_util,
-    bool respect_dont_touch) {
+    bool respect_dont_touch,
+    const UnifiedFlowConfig& rc_cfg) {
   PreplaceAreaRecoveryResult out;
   if (!session.design().isAttached() || !session.timing().isAttached()) return out;
   auto& design = session.design();
@@ -828,7 +871,8 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
   const double dbu = std::max(1.0, static_cast<double>(design.dbuPerMicron()));
   const double inv_dbu2 = 1.0 / (dbu * dbu);
 
-  analysis::ParasiticEstimator parasitics(design, timing);
+  analysis::ParasiticEstimator parasitics(design, timing, nullptr,
+                                          buildParasiticEstimatorOptions(rc_cfg));
   parasitics.estimateAllPlacementRc();
   timing.updateIncremental();
   opt::CellCandidates candidates;

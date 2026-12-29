@@ -18,10 +18,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace ecc_placeopt::flows {
@@ -883,6 +885,7 @@ StarTdpAdjointOutputs evaluate_star_tdp_adjoints(
   torch::Tensor c_base, c_rise, c_fall;
   TimingGeometry geom;
   bool egr_calibrated = false;
+  bool egr_cache_hit = false;
   double egr_r_scale = 1.0;
   double egr_c_scale = 1.0;
   {
@@ -912,7 +915,8 @@ StarTdpAdjointOutputs evaluate_star_tdp_adjoints(
             static_cast<int64_t>(placedb.num_nets()),
             compute_dp_sizing_signature(data.sizing.inst_libcell_offset, c_base),
             compute_dp_rc_model_signature(cfg, placedb, elmore_op.r_unit, elmore_op.c_unit),
-            current_dp_exact_egr_route_epoch()};
+            current_dp_exact_egr_route_epoch(),
+            ops::resolve_exact_egr_rc_inputs(cfg, placedb)};
         const bool reuse_wave_cache =
             (stage_label == "post_crit_hop_wave" || stage_label == "post_crit_chain_wave")
             && g_dp_exact_egr_cache.valid
@@ -920,6 +924,7 @@ StarTdpAdjointOutputs evaluate_star_tdp_adjoints(
                 g_dp_exact_egr_cache.key, live_key, g_dp_exact_egr_cache.ref_pos_cpu,
                 pos, placedb.num_movable_nodes(), placedb.row_height);
         if (reuse_wave_cache) {
+          egr_cache_hit = true;
           for (size_t m = 1; m <= 2; ++m) {
             rc_vals.loads[m] = rc_vals.loads[m] * g_dp_exact_egr_cache.load_scale[m].to(rc_vals.loads[m].device(), rc_vals.loads[m].scalar_type());
             rc_vals.delays[m] = rc_vals.delays[m] * g_dp_exact_egr_cache.delay_scale[m].to(rc_vals.delays[m].device(), rc_vals.delays[m].scalar_type());
@@ -1112,6 +1117,7 @@ StarTdpAdjointOutputs evaluate_star_tdp_adjoints(
   out.tau_ps = tau_ps;
   out.slack_margin_ps = base_margin_ps;
   out.egr_calibrated = egr_calibrated;
+  out.egr_cache_hit = egr_cache_hit;
   out.egr_c_scale = egr_c_scale;
   return out;
 }
@@ -1196,6 +1202,8 @@ evaluate_detailed_place_guidance(
     model->use_timing_obj = prev_use_timing_obj;
   } catch (const std::exception& exc) {
     model->use_timing_obj = prev_use_timing_obj;
+    const std::string_view message(exc.what());
+    if (message.starts_with("strict_captbl:") || message.starts_with("cannot read sizer configuration:")) throw;
     std::clog << "WARNING: DetailedPlace timing weight evaluation (" << stage_label
               << ", mode=" << summary.mode << ") failed; falling back to unweighted DP: "
               << exc.what() << "\n";

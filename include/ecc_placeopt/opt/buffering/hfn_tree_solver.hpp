@@ -165,14 +165,14 @@ struct HfnCandidatePlan {
 /// Fit a single BUF/INV master's 2D dual-corner NLDM repeater model.
 bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView& timing,
                          const analysis::TechDesignScale& scale, ieco::MasterId master,
-                         bool is_inv, HfnRepeaterModel& out_model);
+                         bool is_inv, HfnRepeaterModel& out_model, uint32_t max_fanout);
 
 /// Build a compact, Pareto-diverse technology-agnostic repeater palette (both BUF and INV)
 /// calibrated from exact dual-corner NLDM cell arcs.
 std::vector<HfnRepeaterModel> buildHfnRepeaterPalette(
     const ieco::DesignView& design, const ieco::TimingView& timing,
     const analysis::TechDesignScale& scale, bool allow_inverters, bool compact_area_mode,
-    bool respect_dont_use = true);
+    bool respect_dont_use, const std::vector<uint32_t>& limits);
 
 /// Extract continuous dual-window SinkRecords and DriverModel for `net`.
 bool extractHfnProblem(ieco::NetId net, const ieco::DesignView& design,
@@ -197,6 +197,11 @@ void evaluateHfnPlanAnalytical(const HfnDriverModel& driver,
 /// running per-net full-chip OpenSTA trials. Returns winning index or -1 if none is valid.
 int selectBestHfnCandidateAnalytical(const std::vector<HfnCandidatePlan>& candidates,
                                      const HfnSolverOptions& opts);
+
+/// Validate the root and every new branch before committing a tree edit.
+bool verifyLiveHfnFanout(const ieco::DesignView& design, ieco::TimingView& timing,
+                         ieco::NetId root, const std::vector<ieco::NetId>& children,
+                         uint32_t ceiling, const std::vector<uint32_t>& limits = {});
 
 /// Fast O(|sinks| + |bufs|) live netlist polarity and sink-coverage check (zero STA calls).
 bool verifyLiveHfnTreePolarity(const ieco::DesignView& design, const ieco::TimingView& timing,

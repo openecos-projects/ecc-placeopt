@@ -1438,7 +1438,8 @@ double CapTable3DModel::viaCapF(int32_t lower_layer, int32_t upper_layer, int32_
 double CapTable3DModel::layerResOhmPerM(int32_t layer) const {
   if (!loaded_ || bound_layers_.empty()) return 0.0;
   const int32_t l = std::clamp(layer, 0, static_cast<int32_t>(bound_layers_.size()) - 1);
-  return bound_layers_[static_cast<size_t>(l)].res_ohm_per_m;
+  const double r = bound_layers_[static_cast<size_t>(l)].res_ohm_per_m;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 double CapTable3DModel::layerResOhmPerM(int32_t layer, double temp_c,
@@ -1447,17 +1448,18 @@ double CapTable3DModel::layerResOhmPerM(int32_t layer, double temp_c,
   const int32_t l = std::clamp(layer, 0, static_cast<int32_t>(bound_layers_.size()) - 1);
   const auto& bl = bound_layers_[static_cast<size_t>(l)];
   if (bl.raw_idx < 0 || static_cast<size_t>(bl.raw_idx) >= raw_layers_.size()) {
-    return bl.res_ohm_per_m;
+    return layerResOhmPerM(l);
   }
   const auto& rl = raw_layers_[static_cast<size_t>(bl.raw_idx)];
   const double r_sq = rl.sheet_res.atTemperature(temp_c);
-  if (!(r_sq > 0.0)) return bl.res_ohm_per_m;
+  if (!(r_sq > 0.0)) return layerResOhmPerM(l);
   const double width_um =
       (width_conv == ResistanceWidthConvention::kTechnologyEffectiveWidth && rl.min_width_um > 0.0)
           ? rl.min_width_um
           : ((bl.nom_width_um > 0.0) ? bl.nom_width_um : rl.min_width_um);
-  if (!(width_um > 0.0)) return bl.res_ohm_per_m;
-  return (r_sq / width_um) * 1e6;
+  if (!(width_um > 0.0)) return layerResOhmPerM(l);
+  const double r = (r_sq / width_um) * 1e6;
+  return std::isfinite(r) && r > 0.0 ? r : layerResOhmPerM(l);
 }
 
 double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer) const {
@@ -1470,7 +1472,7 @@ double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer) cons
   for (int32_t l = lo; l < hi; ++l) {
     r += via_res_step_ohm_[static_cast<size_t>(l)];
   }
-  return r;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer, double temp_c) const {
@@ -1490,7 +1492,7 @@ double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer, doub
       r += via_res_step_ohm_[static_cast<size_t>(l)];
     }
   }
-  return r;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 }  // namespace ecc_placeopt::parasitics

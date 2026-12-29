@@ -13,6 +13,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -40,7 +41,8 @@ struct SheetResistanceModel {
     if (resistance_ohm_per_sq <= 0.0) return 0.0;
     const double dt = t_c - nominal_temperature_c;
     const double scale = 1.0 + thermal_c1_per_c * dt + thermal_c2_per_c2 * dt * dt;
-    return resistance_ohm_per_sq * (scale > 0.0 ? scale : 0.0);
+    const double r = resistance_ohm_per_sq * scale;
+    return std::isfinite(r) && r > 0.0 ? r : 0.0;
   }
 };
 
@@ -121,7 +123,8 @@ struct CapTableViaData {
     if (resistance_ohm <= 0.0) return 0.0;
     const double dt = t_c - nominal_temperature_c;
     const double scale = 1.0 + thermal_c1_per_c * dt + thermal_c2_per_c2 * dt * dt;
-    return resistance_ohm * (scale > 0.0 ? scale : 0.0);
+    const double r = resistance_ohm * scale;
+    return std::isfinite(r) && r > 0.0 ? r : 0.0;
   }
 };
 

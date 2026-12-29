@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -102,6 +104,58 @@ uint32_t applyDontUsePatterns(ieco::DesignView& design,
   return marked;
 }
 
+analysis::ParasiticEstimatorOptions buildParasiticEstimatorOptions(const UnifiedFlowConfig& cfg) {
+  analysis::ParasiticEstimatorOptions pe_opts;
+  pe_opts.layer_rc_override = cfg.setup_layer_rc;
+  pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
+  pe_opts.strict_captbl = cfg.strict_captbl;
+  pe_opts.captbl_file = cfg.captbl_file;
+  pe_opts.early_captbl_file = cfg.early_captbl_file;
+  pe_opts.early_captbl_resistance_only = cfg.early_captbl_resistance_only;
+  pe_opts.late_temperature_c = cfg.late_temperature_c;
+  pe_opts.early_temperature_c = cfg.early_temperature_c;
+  pe_opts.gr_setup_use_lef_rc = cfg.gr_setup_use_lef_rc;
+  pe_opts.signal_res_ohm_per_m = cfg.setup_place_res_ohm_per_m;
+  pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
+  pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
+  pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
+  return pe_opts;
+}
+
+void applySizerCapTableConfig(const nlohmann::json& j, UnifiedFlowConfig& cfg) {
+  if (cfg.captbl_file.empty() && j.contains("captbl") && j["captbl"].is_string()) {
+    cfg.captbl_file = j["captbl"].get<std::string>();
+  }
+  if (cfg.early_captbl_file.empty() && j.contains("early_captbl") && j["early_captbl"].is_string()) {
+    cfg.early_captbl_file = j["early_captbl"].get<std::string>();
+    cfg.early_captbl_resistance_only = false;
+  }
+  if (cfg.early_captbl_file.empty() && j.contains("early_res_captbl") &&
+      j["early_res_captbl"].is_string()) {
+    cfg.early_captbl_file = j["early_res_captbl"].get<std::string>();
+    cfg.early_captbl_resistance_only = true;
+  }
+  auto readTempC = [](const nlohmann::json& obj, const char* k1, const char* k2, double& dst) {
+    for (const char* key : {k1, k2}) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) continue;
+      const double value = it->get<double>();
+      if (std::isfinite(value)) {
+        dst = value;
+        return;
+      }
+    }
+  };
+  readTempC(j, "late_temp_c", "late_temperature_c", cfg.late_temperature_c);
+  readTempC(j, "early_temp_c", "early_temperature_c", cfg.early_temperature_c);
+  if (j.contains("setup_stage") && j["setup_stage"].is_object()) {
+    readTempC(j["setup_stage"], "late_temp_c", "temperature_c", cfg.late_temperature_c);
+  }
+  if (j.contains("hold_stage") && j["hold_stage"].is_object()) {
+    readTempC(j["hold_stage"], "early_temp_c", "temperature_c", cfg.early_temperature_c);
+  }
+}
+
 bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
                            const ieco::DesignView& design,
                            UnifiedFlowConfig& cfg) {
@@ -183,39 +237,20 @@ bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
   }
   if (j.contains("dont_use") && j["dont_use"].is_array()) {
     for (const auto& item : j["dont_use"]) {
-      if (item.is_string()) cfg.dont_use_patterns.push_back(item.get<std::string>());
+      if (!item.is_string()) continue;
+      const auto& pattern = item.get_ref<const std::string&>();
+      auto& patterns = cfg.dont_use_patterns;
+      if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) {
+        patterns.push_back(pattern);
+      }
     }
   }
-  if (cfg.captbl_file.empty() && j.contains("captbl") && j["captbl"].is_string()) {
-    cfg.captbl_file = j["captbl"].get<std::string>();
-  }
-  if (cfg.early_captbl_file.empty() && j.contains("early_captbl") && j["early_captbl"].is_string()) {
-    cfg.early_captbl_file = j["early_captbl"].get<std::string>();
-    cfg.early_captbl_resistance_only = false;
-  }
-  if (cfg.early_captbl_file.empty() && j.contains("early_res_captbl") &&
-      j["early_res_captbl"].is_string()) {
-    cfg.early_captbl_file = j["early_res_captbl"].get<std::string>();
-    cfg.early_captbl_resistance_only = true;
-  }
-  auto readTempC = [](const nlohmann::json& obj, const char* k1, const char* k2, double& dst) {
-    if (obj.contains(k1) && obj[k1].is_number()) {
-      dst = obj[k1].get<double>();
-    } else if (obj.contains(k2) && obj[k2].is_number()) {
-      dst = obj[k2].get<double>();
-    }
-  };
-  readTempC(j, "late_temp_c", "late_temperature_c", cfg.late_temperature_c);
-  readTempC(j, "early_temp_c", "early_temperature_c", cfg.early_temperature_c);
-  if (j.contains("setup_stage") && j["setup_stage"].is_object()) {
-    readTempC(j["setup_stage"], "late_temp_c", "temperature_c", cfg.late_temperature_c);
-  }
-  if (j.contains("hold_stage") && j["hold_stage"].is_object()) {
-    readTempC(j["hold_stage"], "early_temp_c", "temperature_c", cfg.early_temperature_c);
-  }
+  applySizerCapTableConfig(j, cfg);
   if (cfg.max_fanout <= 0.0f && j.contains("max_fanout") && j["max_fanout"].is_number()) {
-    const float mf = j["max_fanout"].get<float>();
-    if (std::isfinite(mf) && mf > 0.0f) cfg.max_fanout = mf;
+    const double mf = j["max_fanout"].get<double>();
+    if (std::isfinite(mf) && mf > 0.0 && mf <= std::numeric_limits<float>::max()) {
+      cfg.max_fanout = static_cast<float>(mf);
+    }
   }
   if (j.contains("max_utilization") && j["max_utilization"].is_number()) {
     const double mu = j["max_utilization"].get<double>();
@@ -231,6 +266,10 @@ bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
       for (const auto& rl : rlayers) {
         if (rl.name == name) return rl.layer_index;
       }
+      int32_t idx = -1;
+      const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), idx);
+      if (ec == std::errc{} && end == name.data() + name.size() &&
+          idx >= 0 && static_cast<size_t>(idx) < rlayers.size()) return idx;
     }
     return -1;
   };
@@ -751,12 +790,13 @@ EarlyExactEgrScope::EarlyExactEgrScope(ieco::EcoSession& session,
   rcfg.route_clock_nets = route_clock_nets_;
   rcfg.max_overflow_iters = std::min<uint32_t>(cfg.gr_max_overflow_iters, 3u);
   rcfg.max_routable_signal_fanout = parasitics_.options().max_detailed_rc_fanout;
-  if (cfg.gr_setup_use_lef_rc || !cfg.setup_layer_rc.empty() || !cfg.hold_layer_rc.empty()) {
+  if (cfg.gr_setup_use_lef_rc || !cfg.setup_layer_rc.empty() || !cfg.hold_layer_rc.empty() ||
+      cfg.early_captbl_resistance_only) {
     parasitics_.configureRoutingRc(rcfg);
   }
+  rcfg.rt_overrides = cfg.rt_overrides;
   if (!cfg.rt_config_file.empty()) {
     rcfg.rt_config_file = cfg.rt_config_file.string();
-    rcfg.rt_overrides = cfg.rt_overrides;
   }
   if (!rcfg.rt_overrides.count("-thread_number") && cfg.opensta_config.thread_count > 0) {
     rcfg.rt_overrides["-thread_number"] = std::to_string(cfg.opensta_config.thread_count);

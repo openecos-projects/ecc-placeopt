@@ -8,6 +8,7 @@
 #include <ecc_placeopt/runtime/ecos_runtime.hpp>
 
 #include "ieco/eco_session.hpp"
+#include "tiny_timing_design.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -46,25 +47,15 @@ void check(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-void writeText(const fs::path& path, const std::string& text) {
-  std::ofstream out(path);
-  out << text;
-  out.close();
-  check(out.good(), "Cannot write " + path.string());
-}
-
-std::string readText(const fs::path& path) {
-  std::ifstream in(path);
-  check(in.good(), "Cannot read " + path.string());
-  return {std::istreambuf_iterator<char>(in), {}};
-}
+using test_support::readText;
+using test_support::writeText;
 
 struct Workspace {
   fs::path root;
 
   Workspace() {
-    char pattern[] = "/tmp/ecc-placeopt-v2-XXXXXX";
-    check(::mkdtemp(pattern) != nullptr, "mkdtemp failed");
+    auto pattern = (fs::temp_directory_path() / "ecc-placeopt-v2-XXXXXX").string();
+    check(::mkdtemp(pattern.data()) != nullptr, "mkdtemp failed");
     root = pattern;
   }
   ~Workspace() {
@@ -77,141 +68,7 @@ void writeDesign(const fs::path& root) {
   fs::create_directory(root / "ckpt");
   fs::create_directory(root / "resdir");
   writeText(root / "progress.jsonl", "");
-  writeText(root / "tech.lef", R"LEF(VERSION 5.8 ;
-BUSBITCHARS "[]" ;
-DIVIDERCHAR "/" ;
-UNITS
-  DATABASE MICRONS 1000 ;
-END UNITS
-SITE core
-  CLASS CORE ;
-  SYMMETRY Y ;
-  SIZE 0.200 BY 1.000 ;
-END core
-LAYER M1
-  TYPE ROUTING ;
-  DIRECTION HORIZONTAL ;
-  PITCH 0.200 ;
-  WIDTH 0.100 ;
-  RESISTANCE RPERSQ 0.5 ;
-  CAPACITANCE CPERSQDIST 0.0002 ;
-  EDGECAPACITANCE 0.00005 ;
-END M1
-LAYER M2
-  TYPE ROUTING ;
-  DIRECTION VERTICAL ;
-  PITCH 0.200 ;
-  WIDTH 0.100 ;
-  RESISTANCE RPERSQ 0.4 ;
-  CAPACITANCE CPERSQDIST 0.00018 ;
-  EDGECAPACITANCE 0.00004 ;
-END M2
-END LIBRARY
-)LEF");
-  writeText(root / "cells.lef", R"LEF(VERSION 5.8 ;
-BUSBITCHARS "[]" ;
-DIVIDERCHAR "/" ;
-
-MACRO DFFX1
-  CLASS CORE ; ORIGIN 0 0 ; SIZE 1.200 BY 1.000 ; SYMMETRY X Y ; SITE core ;
-  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END CK
-  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.30 0.4 0.40 0.6 ; END END D
-  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.05 0.4 1.15 0.6 ; END END Q
-END DFFX1
-
-END LIBRARY
-)LEF");
-  writeText(root / "cells.lib", R"LIB(library(v2) {
-  delay_model : table_lookup;
-  time_unit : "1ns";
-  voltage_unit : "1V";
-  current_unit : "1mA";
-  capacitive_load_unit (1, pf);
-  slew_derate_from_library : 1.0;
-  slew_lower_threshold_pct_rise : 20.0;
-  slew_upper_threshold_pct_rise : 80.0;
-  slew_lower_threshold_pct_fall : 20.0;
-  slew_upper_threshold_pct_fall : 80.0;
-  input_threshold_pct_rise : 50.0;
-  input_threshold_pct_fall : 50.0;
-  output_threshold_pct_rise : 50.0;
-  output_threshold_pct_fall : 50.0;
-  default_max_transition : 0.35;
-
-  lu_table_template(d2x2) {
-    variable_1 : input_net_transition;
-    variable_2 : total_output_net_capacitance;
-    index_1 ("0.01, 0.20");
-    index_2 ("0.002, 0.050");
-  }
-  lu_table_template(c2x2) {
-    variable_1 : constrained_pin_transition;
-    variable_2 : related_pin_transition;
-    index_1 ("0.01, 0.20");
-    index_2 ("0.01, 0.20");
-  }
-
-  cell(DFFX1) {
-    area : 1.20; cell_leakage_power : 8.0;
-    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
-    pin(CK) { direction : input; clock : true; capacitance : 0.006; }
-    pin(D) {
-      direction : input; capacitance : 0.004;
-      timing() {
-        related_pin : "CK"; timing_type : setup_rising;
-        rise_constraint(c2x2) { values ("0.040, 0.050", "0.050, 0.060"); }
-        fall_constraint(c2x2) { values ("0.040, 0.050", "0.050, 0.060"); }
-      }
-      timing() {
-        related_pin : "CK"; timing_type : hold_rising;
-        rise_constraint(c2x2) { values ("0.090, 0.095", "0.095, 0.100"); }
-        fall_constraint(c2x2) { values ("0.090, 0.095", "0.095, 0.100"); }
-      }
-    }
-    pin(Q) {
-      direction : output; function : "IQ"; max_capacitance : 0.080; max_transition : 0.30;
-      timing() {
-        related_pin : "CK"; timing_type : rising_edge;
-        cell_rise(d2x2) { values ("0.055, 0.110", "0.065, 0.125"); }
-        cell_fall(d2x2) { values ("0.055, 0.110", "0.065, 0.125"); }
-        rise_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
-        fall_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
-      }
-    }
-  }
-}
-)LIB");
-  writeText(root / "design.def", R"DEF(VERSION 5.8 ;
-DIVIDERCHAR "/" ;
-BUSBITCHARS "[]" ;
-DESIGN v2_top ;
-UNITS DISTANCE MICRONS 1000 ;
-DIEAREA ( 0 0 ) ( 40000 20000 ) ;
-ROW row0 core 1000 1000 N DO 180 BY 1 STEP 200 0 ;
-ROW row1 core 1000 2000 FS DO 180 BY 1 STEP 200 0 ;
-TRACKS X 100 DO 200 STEP 200 LAYER M1 M2 ;
-TRACKS Y 100 DO 100 STEP 200 LAYER M1 M2 ;
-PINS 3 ;
-- clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M2 ( -50 -50 ) ( 50 50 ) + PLACED ( 100 1100 ) N ;
-- in_a + NET in_a + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -50 -50 ) ( 50 50 ) + PLACED ( 100 3100 ) N ;
-- out_y + NET out_y + DIRECTION OUTPUT + USE SIGNAL + LAYER M2 ( -50 -50 ) ( 50 50 ) + PLACED ( 39900 13100 ) N ;
-END PINS
-COMPONENTS 2 ;
-- ff0 DFFX1 + PLACED ( 4000 1000 ) N ;
-- ff1 DFFX1 + PLACED ( 32000 2000 ) FS ;
-END COMPONENTS
-NETS 4 ;
-- clk ( PIN clk ) ( ff0 CK ) ( ff1 CK ) + USE CLOCK ;
-- in_a ( PIN in_a ) ( ff0 D ) ;
-- data ( ff0 Q ) ( ff1 D ) ;
-- out_y ( ff1 Q ) ( PIN out_y ) ;
-END NETS
-END DESIGN
-)DEF");
-  writeText(root / "design.sdc", "create_clock -name clk -period 10 [get_ports clk]\n");
-  const Json input = {{"tech_lef_path", (root / "tech.lef").string()},
-                      {"lef_paths", {(root / "cells.lef").string()}}};
-  writeText(root / "db.json", Json{{"INPUT", input}}.dump());
+  test_support::writeTinyTimingDesign(root);
   writeText(root / "data.spef", R"SPEF(*SPEF "IEEE 1481-1999"
 *DESIGN "v2_top"
 *DIVIDER /
@@ -376,6 +233,63 @@ void testManagedRun(const Cli& cli) {
     check(!rel.empty() && rel.front() != '/' && fs::is_regular_file(root / rel),
           "Artifact must be a regular file inside working dir: " + art.dump());
   }
+}
+
+void testShadowProvenance(const std::string& binary) {
+  Workspace workspace;
+  const Cli cli{workspace.root, binary};
+  const auto& root = cli.root;
+  writeDesign(root);
+  // A negative-slack, two-gate cone is required for a real shadow trial.
+  auto cells = readText(root / "cells.lef");
+  cells.insert(cells.find("END LIBRARY"), R"LEF(MACRO INVX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.600 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.4 0.55 0.6 ; END END Y
+END INVX1
+)LEF");
+  writeText(root / "cells.lef", cells);
+  auto lib = readText(root / "cells.lib");
+  lib.insert(lib.rfind('}'), R"LIB(
+  cell(INVX1) {
+    area : 0.60;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) {
+      direction : output; function : "!A"; max_capacitance : 0.080;
+      timing() {
+        related_pin : "A"; timing_sense : negative_unate;
+        cell_rise(d2x2) { values ("0.025, 0.090", "0.035, 0.105"); }
+        cell_fall(d2x2) { values ("0.025, 0.090", "0.035, 0.105"); }
+        rise_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
+        fall_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
+      }
+    }
+  }
+)LIB");
+  writeText(root / "cells.lib", lib);
+  auto def = readText(root / "design.def");
+  def.replace(def.find("COMPONENTS 2"), 12, "COMPONENTS 4");
+  def.insert(def.find("END COMPONENTS"), "- i1 INVX1 + PLACED ( 8000 1000 ) N ;\n"
+                                         "- i2 INVX1 + PLACED ( 16000 1000 ) N ;\n");
+  def.replace(def.find("NETS 4"), 6, "NETS 6");
+  def.replace(def.find("( ff1 D )"), 9, "( i1 A ) ;\n- n1 ( i1 Y ) ( i2 A ) ;\n- n2 ( i2 Y ) ( ff1 D )");
+  writeText(root / "design.def", def);
+  writeText(root / "design.sdc", "create_clock -name clk -period 0.05 [get_ports clk]\n");
+  writeText(root / "wire.captab", test_support::kThermalTable);
+  const int fd = ::open((root / "resdir").c_str(), O_RDONLY | O_DIRECTORY);
+  check(fd >= 0, "cannot open shadow result directory");
+  const auto result = cli.flow({"--mode", "place_opt_unified", "--sta-backend", "opensta",
+      "--sta-threads", "1", "--phymap-shadow", "1", "--strict-captbl", "1",
+      "--captbl", "wire.captab", "--telemetry-json", "shadow.json"},
+      {{"ECOS_TOOL_RESULT_DIR_FD", std::to_string(fd)}, {"ECOS_ATTEMPT_ID", "att-shadow"}});
+  ::close(fd);
+  result.expectSuccess("PhyMap shadow");
+  const auto report = Json::parse(readText(root / "resdir/tool-result.v1.json"));
+  const auto shadow = Json::parse(readText(root / "shadow.json"));
+  check(shadow.at("ok") && shadow.at("unchanged") && shadow.at("cones_tried") == 1 &&
+            shadow.at("rc_provenance") == "captbl_3d" &&
+            report.at("observations").at(0).at("facts").at("rc_provenance") == "captbl_3d",
+        "shadow provenance disagrees with managed result");
 }
 
 void testRejections(const Cli& cli) {
@@ -584,6 +498,7 @@ int main(int argc, char** argv) {
     const Cli cli{workspace.root, fs::absolute(argv[1]).string()};
     writeDesign(cli.root);
     testManagedRun(cli);
+    if (ieco::TimingView::isOpenStaAvailable()) testShadowProvenance(cli.binary);
     testRejections(cli);
     testConfig(cli);
     testClockAndRouting(cli);

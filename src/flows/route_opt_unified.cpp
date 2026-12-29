@@ -345,9 +345,9 @@ ieco::RoutingConfig buildRoutingConfig(const UnifiedFlowConfig& cfg, bool propag
       cfg.early_captbl_resistance_only) {
     parasitics.configureRoutingRc(rcfg);
   }
+  rcfg.rt_overrides = cfg.rt_overrides;
   if (!cfg.rt_config_file.empty()) {
     rcfg.rt_config_file = cfg.rt_config_file.string();
-    rcfg.rt_overrides = cfg.rt_overrides;
     rcfg.use_exact_egr =
         cfg.use_exact_egr &&
         !(cfg.enable_detailed_route && cfg.dr_mode == DetailedRouteMode::kResident);
@@ -1146,13 +1146,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         throw std::runtime_error("could not initialize additional Setup STA");
       }
       if (cfg.max_fanout > 0.0f) alt_sta.setDesignMaxFanout(cfg.max_fanout);
-      auto alt_opts = parasitics.options();
-      if (cfg.post_gr_setup_use_hold_rc) {
-        alt_opts.layer_rc_override = alt_opts.early_layer_rc_override;
-        alt_opts.signal_res_ohm_per_m = alt_opts.early_signal_res_ohm_per_m;
-        alt_opts.signal_cap_f_per_m = alt_opts.early_signal_cap_f_per_m;
-        alt_opts.gr_setup_use_lef_rc = false;
-      }
+      const auto alt_opts = cfg.post_gr_setup_use_hold_rc
+                                ? parasitics.holdCornerSetupOptions()
+                                : parasitics.options();
       analysis::ParasiticEstimator alt_rc(design, alt_sta, &routing, alt_opts);
       extractAllGrParasitics(routing, alt_rc);
       const auto alt_before = measureCorner(alt_sta);
@@ -3935,22 +3931,8 @@ UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
     }
   }
 
-  analysis::ParasiticEstimatorOptions pe_opts;
-  pe_opts.layer_rc_override = cfg.setup_layer_rc;
-  pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
-  pe_opts.strict_captbl = cfg.strict_captbl;
-  pe_opts.captbl_file = cfg.captbl_file;
-  pe_opts.early_captbl_file = cfg.early_captbl_file;
-  pe_opts.early_captbl_resistance_only = cfg.early_captbl_resistance_only;
-  pe_opts.late_temperature_c = cfg.late_temperature_c;
-  pe_opts.early_temperature_c = cfg.early_temperature_c;
-  pe_opts.gr_setup_use_lef_rc = cfg.gr_setup_use_lef_rc;
-  pe_opts.signal_res_ohm_per_m = cfg.setup_place_res_ohm_per_m;
-  pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
-  pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
-  pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
   try {
-    estimator.emplace(session.design(), session.timing(), nullptr, pe_opts);
+    estimator.emplace(session.design(), session.timing(), nullptr, buildParasiticEstimatorOptions(cfg));
   } catch (const std::exception& ex) {
     if (!cfg.strict_captbl || std::string_view(ex.what()).find("strict_captbl:") != 0) throw;
     telemetry.rc_provenance = "captbl_load_failed";

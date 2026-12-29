@@ -56,10 +56,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <unistd.h>
 #include <utility>
@@ -371,7 +373,8 @@ int runCli(int argc, char** argv, CliRun& run) {
       "enable-midplace-resyn-v2-shadow", "enable-midplace-resyn-v2-wire-load", "enable-post-cts-opt",
       "enable-post-place-resyn", "enable-post-place-resyn-a1", "enable-post-place-resyn-a2",
       "enable-pre-cts-useful-skew", "enable-preplace-drv", "enable-preplace-lowstack-resyn",
-      "enable-stage2b-diff-sizing", "enable-two-tier-hfn", "enable-useful-skew", "flow-kind",
+      "enable-stage2b-diff-sizing", "enable-two-tier-hfn", "enable-useful-skew", "fail-on-dr-drc",
+      "flow-kind",
       "geometry-snapshot-dir", "geometry-thumbnail", "gr-router", "gr-setup-use-lef-rc", "help",
       "hold-margin", "inflation-buffering", "l-shape-pr600-align", "late-temp-c", "lib", "link-lib",
       "macro-tcl", "max-fanout", "max-route-layer", "max-utilization", "midplace-lowstack-min-delay",
@@ -469,6 +472,9 @@ int runCli(int argc, char** argv, CliRun& run) {
       throw std::invalid_argument(std::string("--") + key + " requires a nonempty path");
     }
   }
+  if (args.count("early-captbl") && args.count("early-res-captbl")) {
+    throw std::invalid_argument("--early-captbl and --early-res-captbl are mutually exclusive");
+  }
   if (args.count("strict-captbl") && args["strict-captbl"] != "0" && args["strict-captbl"] != "1") {
     throw std::invalid_argument("--strict-captbl expects 0 or 1");
   }
@@ -540,6 +546,17 @@ int runCli(int argc, char** argv, CliRun& run) {
         if (raw.empty() || !fs::is_regular_file(fs::path(raw), ec) || ec) {
           if (flag.ends_with("captbl") && args.count("strict-captbl") && args.at("strict-captbl") == "1") {
             run.result.failure_rule = "placeopt.rc.captbl_load_error";
+            run.result.rc_provenance = "captbl_load_failed";
+            flows::UnifiedFlowTelemetry failure;
+            failure.design_name = args.at("design");
+            failure.ok = false;
+            failure.completed = false;
+            failure.rc_provenance = run.result.rc_provenance;
+            failure.failure_reason = "strict_captbl: " + flag + " file does not exist: '" + raw + "'";
+            for (const char* role : {"telemetry-json", "ppa"}) {
+              if (args.count(role)) run.writeReport(role, args.at(role), failure.toJsonString(2));
+            }
+            throw std::invalid_argument(failure.failure_reason);
           }
           throw std::invalid_argument(flag + " file does not exist: '" + raw + "'");
         }
@@ -586,21 +603,37 @@ int runCli(int argc, char** argv, CliRun& run) {
       }
       if (args.count("spef")) requireExistingFile(args["spef"], "--spef");
       if (args.count("min-spef")) requireExistingFile(args["min-spef"], "--min-spef");
+      std::optional<double> cli_late_temp_c, cli_early_temp_c, cli_max_utilization;
+      std::optional<float> cli_max_fanout;
       if (args.count("late-temp-c")) {
-        (void)parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
+        cli_late_temp_c = parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
       }
       if (args.count("early-temp-c")) {
-        (void)parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
+        cli_early_temp_c = parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
       }
       if (args.count("hold-margin")) {
         (void)parseStrictFiniteDouble(args["hold-margin"], "--hold-margin");
       }
       if (args.count("max-fanout")) {
         const double mf = parseStrictFiniteDouble(args["max-fanout"], "--max-fanout");
-        if (mf < 0.0) {
-          throw std::invalid_argument("--max-fanout must be >= 0");
+        if (mf < 0.0 || mf > std::numeric_limits<float>::max()) {
+          throw std::invalid_argument("--max-fanout must be a finite nonnegative float");
+        }
+        cli_max_fanout = static_cast<float>(mf);
+      }
+      if (args.count("max-utilization")) {
+        cli_max_utilization = parseStrictFiniteDouble(args["max-utilization"], "--max-utilization");
+        if (*cli_max_utilization <= 0.0 || *cli_max_utilization > 1.0) {
+          throw std::invalid_argument("--max-utilization expects a fraction in (0, 1]");
         }
       }
+      auto applyCliOverrides = [&](flows::UnifiedFlowConfig& cfg) {
+        if (cli_late_temp_c) cfg.late_temperature_c = *cli_late_temp_c;
+        if (cli_early_temp_c) cfg.early_temperature_c = *cli_early_temp_c;
+        if (cli_max_utilization) cfg.max_utilization = *cli_max_utilization;
+        if (cli_max_fanout) cfg.max_fanout = *cli_max_fanout;
+      };
+      applyCliOverrides(ucfg);
       if (args.count("pre-cts-uskew-max-pull-ps")) {
         (void)parseStrictFiniteDouble(args["pre-cts-uskew-max-pull-ps"],
                                       "--pre-cts-uskew-max-pull-ps");
@@ -887,12 +920,6 @@ int runCli(int argc, char** argv, CliRun& run) {
         ucfg.early_captbl_file = args["early-res-captbl"];
         ucfg.early_captbl_resistance_only = true;
       }
-      if (args.count("late-temp-c")) {
-        ucfg.late_temperature_c = parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
-      }
-      if (args.count("early-temp-c")) {
-        ucfg.early_temperature_c = parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
-      }
       if (args.count("hold-margin")) {
         ucfg.hold_margin_s =
             static_cast<float>(parseStrictFiniteDouble(args["hold-margin"], "--hold-margin") * 1e-9);
@@ -914,17 +941,6 @@ int runCli(int argc, char** argv, CliRun& run) {
       }
       if (args.count("cap-margin")) {
         ucfg.cap_margin = parseMarginFraction(args["cap-margin"], "--cap-margin");
-      }
-      if (args.count("max-fanout")) {
-        ucfg.max_fanout = static_cast<float>(parseStrictFiniteDouble(args["max-fanout"], "--max-fanout"));
-      }
-      if (args.count("max-utilization")) {
-        const auto& raw = args["max-utilization"];
-        size_t parsed = 0;
-        ucfg.max_utilization = std::stod(raw, &parsed);
-        if (parsed != raw.size() || !(ucfg.max_utilization > 0.0 && ucfg.max_utilization <= 1.0)) {
-          throw std::invalid_argument("--max-utilization expects a fraction in (0, 1]");
-        }
       }
       ucfg.min_corner_lib_paths = cli_min_libs;
       ucfg.dont_use_patterns = cli_dont_use;
@@ -1152,15 +1168,29 @@ int runCli(int argc, char** argv, CliRun& run) {
       // The split midplace session runs before the post-placement session.
       // Resolve explicit CLI overrides after each session's sizer RC JSON load so
       // CLI flags always take precedence over JSON defaults.
-      auto applyRouteLayers = [&](const ieco::DesignView& dv, flows::UnifiedFlowConfig& cfg) {
-        auto apply = [&](const char* key, int32_t& layer) {
+      std::optional<int32_t> cli_min_layer, cli_max_layer;
+      std::string cli_bottom_name, cli_top_name;
+      bool session_config_resolved = false;
+      auto resolveSessionConfig = [&](const ieco::DesignView& dv, flows::UnifiedFlowConfig& cfg) {
+        if (args.count("sizer-config") &&
+            !flows::loadSizerRcConfigJson(args["sizer-config"], dv, cfg)) {
+          throw std::runtime_error("cannot read sizer configuration: " + args["sizer-config"]);
+        }
+        auto apply = [&](const char* key, int32_t& layer, std::optional<int32_t>& index,
+                         std::string& name) {
           if (!args.count(key)) return;
           const auto idx = resolveLayerIdx(args[key], dv);
-          if (idx < 0) throw std::invalid_argument(std::string("invalid --") + key + " " + args[key]);
+          if (idx < 0 || static_cast<size_t>(idx) >= dv.routingLayers().size()) {
+            throw std::invalid_argument(std::string("invalid --") + key + " " + args[key]);
+          }
           layer = idx;
+          index = idx;
+          name = dv.routingLayers()[static_cast<size_t>(idx)].name;
         };
-        apply("min-route-layer", cfg.min_route_layer);
-        apply("max-route-layer", cfg.max_route_layer);
+        apply("min-route-layer", cfg.min_route_layer, cli_min_layer, cli_bottom_name);
+        apply("max-route-layer", cfg.max_route_layer, cli_max_layer, cli_top_name);
+        if (cli_min_layer) cfg.rt_overrides.try_emplace("-bottom_routing_layer", cli_bottom_name);
+        if (cli_max_layer) cfg.rt_overrides.try_emplace("-top_routing_layer", cli_top_name);
         if (cfg.max_route_layer >= 0 && cfg.max_route_layer < cfg.min_route_layer) {
           throw std::invalid_argument("max-route-layer is below min-route-layer");
         }
@@ -1182,21 +1212,11 @@ int runCli(int argc, char** argv, CliRun& run) {
           const std::string lname = layerNameForIdx(cfg.max_route_layer);
           if (!lname.empty()) cfg.rt_overrides["-top_routing_layer"] = lname;
         }
-        if (args.count("late-temp-c")) {
-          cfg.late_temperature_c = std::stod(args["late-temp-c"]);
-        }
-        if (args.count("early-temp-c")) {
-          cfg.early_temperature_c = std::stod(args["early-temp-c"]);
-        }
-        if (args.count("max-utilization")) {
-          cfg.max_utilization = ucfg.max_utilization;
-        }
-        if (args.count("max-fanout")) {
-          cfg.max_fanout = ucfg.max_fanout;
-        }
+        applyCliOverrides(cfg);
+        session_config_resolved = true;
       };
 
-      if (args.count("phymap-shadow")) {
+      auto runPhyMapShadow = [&] {
         const auto& limit = args.at("phymap-shadow");
         if (limit.empty() || limit.find_first_not_of("0123456789") != std::string::npos ||
             std::stoull(limit) == 0 || std::stoull(limit) > UINT32_MAX ||
@@ -1210,24 +1230,12 @@ int runCli(int argc, char** argv, CliRun& run) {
         }
         auto& dv = shadow.design();
         auto& tv = shadow.timing();
-        if (args.count("sizer-config") &&
-            !flows::loadSizerRcConfigJson(args["sizer-config"], dv, ucfg)) {
-          throw std::runtime_error("cannot read sizer configuration");
-        }
+        resolveSessionConfig(dv, ucfg);
         flows::applyDontUsePatterns(dv, ucfg.dont_use_patterns);
         if (ucfg.max_fanout > 0) tv.setDesignMaxFanout(ucfg.max_fanout);
-        analysis::ParasiticEstimatorOptions rc;
-        rc.layer_rc_override = ucfg.setup_layer_rc;
-        rc.early_layer_rc_override = ucfg.hold_layer_rc;
-        rc.strict_captbl = ucfg.strict_captbl;
-        rc.captbl_file = ucfg.captbl_file;
-        rc.early_captbl_file = ucfg.early_captbl_file;
-        rc.signal_res_ohm_per_m = ucfg.setup_place_res_ohm_per_m;
-        rc.signal_cap_f_per_m = ucfg.setup_place_cap_f_per_m;
-        rc.early_signal_res_ohm_per_m = ucfg.hold_place_res_ohm_per_m;
-        rc.early_signal_cap_f_per_m = ucfg.hold_place_cap_f_per_m;
-        analysis::ParasiticEstimator pe(dv, tv, nullptr, rc);
+        analysis::ParasiticEstimator pe(dv, tv, nullptr, flows::buildParasiticEstimatorOptions(ucfg));
         pe.estimateAllPlacementRc();
+        run.result.rc_provenance = pe.rcProvenance().summary();
         tv.updateIncremental();
         tv.rebuildAllDrvSets();
         const auto hash = dv.computeStructureHash();
@@ -1256,6 +1264,7 @@ int runCli(int argc, char** argv, CliRun& run) {
             before.cap_violations == after.cap_violations &&
             before.fanout_violations == after.fanout_violations;
         Params::Json result = {{"mode", "phymap-shadow"}, {"design", ucfg.design_name},
+          {"rc_provenance", run.result.rc_provenance},
           {"ok", summary.ok}, {"error", summary.error}, {"unchanged", unchanged},
           {"cones_tried", summary.cones_tried}, {"cones_accepted", summary.cones_accepted},
           {"cec_passed", summary.cones_cec_passed}, {"passed_guards", summary.cones_passed_guards},
@@ -1279,8 +1288,7 @@ int runCli(int argc, char** argv, CliRun& run) {
           exportSnapshots(run, args);
         }
         run.event("phymap-shadow", "stage_end");
-        return 0;
-      }
+      };
 
       // Single-process GP + Midplace Resyn + Fine GP/DP when --config <dreamplace.json>
       // is provided and we start before kLegalize (zero DEF/Verilog file handoffs!).
@@ -1301,11 +1309,21 @@ int runCli(int argc, char** argv, CliRun& run) {
       telemetry.design_name = ucfg.design_name;
       telemetry.sta_backend = run.result.sta_backend;
 
+      // Bounded GP can finish without any timing-driven optimization or RC extraction.
+      auto validateBoundedRc = [&](ieco::EcoSession& session, const flows::UnifiedFlowConfig& cfg) {
+        // Midplace always constructs the unified estimator before it can stop.
+        if (cfg.stop_after != Stage::kPreplace && cfg.stop_after != Stage::kCoarsePlace) return;
+        analysis::ParasiticEstimator pe(session.design(), session.timing(), nullptr,
+                                        flows::buildParasiticEstimatorOptions(cfg));
+        telemetry.rc_provenance = pe.rcProvenance().summary();
+      };
+
       auto runPlacement = [&]() -> Stage {
         // Phase 0: Preplace remove_buffers + optional Low-Stack Top-30% Resyn on live iDB BEFORE GP
         // (Running low-stack decomposition BEFORE Coarse GP ensures all newly split 1-2in gates
         //  are cleanly spread across the die before HFN and Fine GP ever see them!)
-        if ((ucfg.enable_preplace_remove_buffers || ucfg.enable_preplace_lowstack_resyn) &&
+        if ((ucfg.enable_preplace_remove_buffers || ucfg.enable_preplace_lowstack_resyn ||
+             ucfg.stop_after == Stage::kPreplace) &&
             (ucfg.resume_from == flows::UnifiedStage::kNone ||
              ucfg.resume_from == flows::UnifiedStage::kPreplace)) {
           checkCancellation();
@@ -1314,8 +1332,11 @@ int runCli(int argc, char** argv, CliRun& run) {
           ieco::EcoSession pre_sess;
           if (pre_sess.design().attachFromCurrentIdm() &&
               attachUnifiedTiming(pre_sess, false)) {
-            if (!ucfg.dont_use_patterns.empty()) {
-              flows::applyDontUsePatterns(pre_sess.design(), ucfg.dont_use_patterns);
+            auto pre_cfg = ucfg;
+            resolveSessionConfig(pre_sess.design(), pre_cfg);
+            validateBoundedRc(pre_sess, pre_cfg);
+            if (!pre_cfg.dont_use_patterns.empty()) {
+              flows::applyDontUsePatterns(pre_sess.design(), pre_cfg.dont_use_patterns);
             }
             if (ucfg.enable_preplace_lowstack_resyn) {
               // Run BEFORE removeRedundantBuffers so synthesis high-fanout buffer trees stay
@@ -1332,7 +1353,7 @@ int runCli(int argc, char** argv, CliRun& run) {
               ls_opts.pick_min_delay = ucfg.preplace_lowstack_min_delay;
               const double pre_util = analysis::computePlaceableUtilization(pre_sess.design());
               ls_opts.max_utilization =
-                  std::min<double>(ucfg.max_utilization - 0.06,
+                  std::min<double>(pre_cfg.max_utilization - 0.06,
                                    std::max<double>(0.84, pre_util + 0.06));
               const auto ls_res = opt::runLowStackConeResyn(pre_sess, ls_opts);
               if (!ls_res.ok) {
@@ -1344,7 +1365,8 @@ int runCli(int argc, char** argv, CliRun& run) {
               rb_opts.respect_dont_touch = ucfg.respect_dont_touch;
               opt::removeRedundantBuffers(pre_sess, nullptr, rb_opts);
             }
-            flows::recoverPreplaceOverUtilization(pre_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+            flows::recoverPreplaceOverUtilization(
+                pre_sess, 0.96, 0.95, pre_cfg.respect_dont_touch, pre_cfg);
             pre_sess.design().reconnectSupplies();
             if (ucfg.stop_after == Stage::kPreplace) {
               pre_sess.timing().updateIncremental();
@@ -1363,6 +1385,20 @@ int runCli(int argc, char** argv, CliRun& run) {
           run.event("preplace", "stage_end");
         }
         if (ucfg.stop_after == Stage::kPreplace) return Stage::kPreplace;
+
+        // Resuming directly at coarse GP skips the preplace timing session. Resolve
+        // numeric CLI layers before either FastEGR or ExactEGR sees a layer name.
+        if (!session_config_resolved &&
+            (args.count("sizer-config") || args.count("min-route-layer") || args.count("max-route-layer") ||
+             ucfg.stop_after == Stage::kCoarsePlace)) {
+          ieco::EcoSession probe;
+          if (!probe.design().attachFromCurrentIdm()) {
+            throw std::runtime_error("failed to attach GP design for sizer configuration");
+          }
+          auto gp_cfg = ucfg;
+          resolveSessionConfig(probe.design(), gp_cfg);
+          validateBoundedRc(probe, gp_cfg);
+        }
 
         // Phase 1: Coarse GP on live iDB -> Midplace Resyn/HFN -> Fine GP + Legalize + DP
         CliConfigLoadRequest load_req;
@@ -1482,8 +1518,6 @@ int runCli(int argc, char** argv, CliRun& run) {
             if (args.count("coneopt-independent-topology-waves"))
               pcfg.discrete.s5b1_cone_opt_independent_topology_waves =
                   ucfg.coneopt_independent_topology_waves;
-            pcfg.discrete.s5b1_cone_opt_max_utilization =
-                std::min(pcfg.discrete.s5b1_cone_opt_max_utilization, ucfg.max_utilization);
             pcfg.discrete.s5b1_cone_opt_slack_loss_cones = ucfg.coneopt_slack_loss_cones;
             if (args.count("cone-opt-windows") || args.count("s5b1-cone-opt-windows")) {
               const std::string& raw_wins = args.count("cone-opt-windows")
@@ -1506,24 +1540,6 @@ int runCli(int argc, char** argv, CliRun& run) {
             pcfg.discrete.s5b1_cone_opt_use_opensta =
                 (ucfg.timing_backend == ieco::TimingBackendKind::kOpenSta);
             pcfg.discrete.s5b1_cone_opt_top_module = ucfg.design_name;
-            pcfg.discrete.s5b1_cone_opt_sta_threads =
-                std::max(1, ucfg.opensta_config.thread_count);
-            if (args.count("sizer-config")) {
-              pcfg.discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
-            }
-            if (!ucfg.rt_config_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_rt_config = ucfg.rt_config_file.string();
-            }
-            if (!ucfg.captbl_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
-            }
-            if (!ucfg.early_captbl_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
-            }
-            pcfg.discrete.s5b1_cone_opt_min_route_layer = ucfg.min_route_layer;
-            pcfg.discrete.s5b1_cone_opt_max_route_layer = ucfg.max_route_layer;
-            pcfg.discrete.s5b1_cone_opt_use_exact_egr =
-                ucfg.use_exact_egr && ucfg.enable_early_exact_egr;
             pcfg.discrete.s5b1_cone_opt_deferred_midplace = ucfg.deferred_midplace_opt;
             if (ucfg.deferred_midplace_opt) {
               pcfg.discrete.s5b1_cone_opt_full_vt_sweep = true;
@@ -1531,7 +1547,6 @@ int runCli(int argc, char** argv, CliRun& run) {
               pcfg.discrete.s5b1_cone_opt_max_buffer_fraction =
                   std::max(pcfg.discrete.s5b1_cone_opt_max_buffer_fraction, 0.12);
             }
-            pcfg.discrete.s5b1_cone_opt_dont_use = ucfg.dont_use_patterns;
             pcfg.discrete.s5b1_cone_opt_slew_margin = ucfg.slew_margin;
             pcfg.discrete.s5b1_cone_opt_cap_margin = ucfg.cap_margin;
             if (!has_inf_buf) {
@@ -1544,29 +1559,34 @@ int runCli(int argc, char** argv, CliRun& run) {
           // Always wire StarTdp 3D ExactEgr calibration & route-layer metadata for Fine GP.
           pcfg.timing.star.exact_egr_rc_calibration =
               ucfg.use_exact_egr && ucfg.enable_early_exact_egr;
-          if (args.count("sizer-config") && pcfg.discrete.s5b1_cone_opt_sizer_config.empty()) {
-            pcfg.discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
+          auto& discrete = pcfg.discrete;
+          discrete.s5b1_cone_opt_min_lib_paths = ucfg.min_corner_lib_paths;
+          discrete.s5b1_cone_opt_link_lib_paths = ucfg.opensta_config.link_lib_paths;
+          discrete.s5b1_cone_opt_delay_calc = ucfg.opensta_config.delay_calc;
+          discrete.s5b1_cone_opt_min_sdc_path = ucfg.opensta_config.min_sdc_path;
+          discrete.s5b1_cone_opt_dont_use = ucfg.dont_use_patterns;
+          discrete.s5b1_cone_opt_max_fanout = cli_max_fanout;
+          discrete.s5b1_cone_opt_cli_max_utilization = cli_max_utilization;
+          discrete.s5b1_cone_opt_sta_threads = std::max(1, ucfg.opensta_config.thread_count);
+          discrete.s5b1_cone_opt_use_exact_egr = pcfg.timing.star.exact_egr_rc_calibration;
+          if (args.count("sizer-config")) discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
+          if (!ucfg.rt_config_file.empty()) discrete.s5b1_cone_opt_rt_config = ucfg.rt_config_file.string();
+          if (!ucfg.captbl_file.empty()) discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
+          if (!ucfg.early_captbl_file.empty()) {
+            discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
+            discrete.s5b1_cone_opt_early_captbl_resistance_only = ucfg.early_captbl_resistance_only;
           }
-          if (!ucfg.captbl_file.empty() && pcfg.discrete.s5b1_cone_opt_captbl_file.empty()) {
-            pcfg.discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
+          discrete.s5b1_cone_opt_late_temperature_c = cli_late_temp_c;
+          discrete.s5b1_cone_opt_early_temperature_c = cli_early_temp_c;
+          discrete.s5b1_cone_opt_strict_captbl = ucfg.strict_captbl;
+          discrete.s5b1_cone_opt_gr_setup_use_lef_rc = ucfg.gr_setup_use_lef_rc;
+          if (cli_min_layer) {
+            pcfg.routability.fast_egr_bottom_routing_layer = cli_bottom_name;
+            discrete.s5b1_cone_opt_min_route_layer = cli_min_layer;
           }
-          if (!ucfg.early_captbl_file.empty() &&
-              pcfg.discrete.s5b1_cone_opt_early_captbl_file.empty()) {
-            pcfg.discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
-          }
-          if (args.count("min-route-layer") &&
-              pcfg.routability.fast_egr_bottom_routing_layer.empty()) {
-            pcfg.routability.fast_egr_bottom_routing_layer = args["min-route-layer"];
-          }
-          if (args.count("max-route-layer") &&
-              pcfg.routability.fast_egr_top_routing_layer.empty()) {
-            pcfg.routability.fast_egr_top_routing_layer = args["max-route-layer"];
-          }
-          if (ucfg.min_route_layer > 0) {
-            pcfg.discrete.s5b1_cone_opt_min_route_layer = ucfg.min_route_layer;
-          }
-          if (ucfg.max_route_layer >= 0) {
-            pcfg.discrete.s5b1_cone_opt_max_route_layer = ucfg.max_route_layer;
+          if (cli_max_layer) {
+            pcfg.routability.fast_egr_top_routing_layer = cli_top_name;
+            discrete.s5b1_cone_opt_max_route_layer = cli_max_layer;
           }
           if (disable_gp_routability) {
             pcfg.routability.routability_opt_flag = false;
@@ -1664,13 +1684,11 @@ int runCli(int argc, char** argv, CliRun& run) {
             if (lens_sess.design().attachFromCurrentIdm() &&
                 attachUnifiedTiming(lens_sess, false)) {
               flows::UnifiedFlowConfig lens_cfg = ucfg;
-              if (args.count("sizer-config")) {
-                flows::loadSizerRcConfigJson(args["sizer-config"], lens_sess.design(), lens_cfg);
-              }
-              applyRouteLayers(lens_sess.design(), lens_cfg);
+              resolveSessionConfig(lens_sess.design(), lens_cfg);
               if (!flows::runPhysicalLensLowStackResyn(lens_sess, lens_cfg, phase2))
                 throw std::runtime_error("failed to run physical-lens resynthesis");
-              flows::recoverPreplaceOverUtilization(lens_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+              flows::recoverPreplaceOverUtilization(
+                  lens_sess, 0.96, 0.95, lens_cfg.respect_dont_touch, lens_cfg);
               lens_sess.flushAllAndDetach();
             } else {
               throw std::runtime_error("failed to attach physical-lens lowstack iECO session");
@@ -1713,12 +1731,7 @@ int runCli(int argc, char** argv, CliRun& run) {
             if (mp_sess.design().attachFromCurrentIdm() &&
                 attachUnifiedTiming(mp_sess, false)) {
               flows::UnifiedFlowConfig mp_cfg = ucfg;
-              if (args.count("sizer-config")) {
-                flows::loadSizerRcConfigJson(args["sizer-config"], mp_sess.design(), mp_cfg);
-              }
-              applyRouteLayers(mp_sess.design(), mp_cfg);
-              ucfg.min_route_layer = mp_cfg.min_route_layer;
-              ucfg.max_route_layer = mp_cfg.max_route_layer;
+              resolveSessionConfig(mp_sess.design(), mp_cfg);
               mp_cfg.resume_from = flows::UnifiedStage::kMidplace;
               mp_cfg.stop_after = flows::UnifiedStage::kMidplace;
               mp_cfg.telemetry_json_path.clear();
@@ -1732,7 +1745,8 @@ int runCli(int argc, char** argv, CliRun& run) {
                 throw std::runtime_error("split midplace failed: " + mp_tel.failure_reason);
               }
               checkCancellation();
-              flows::recoverPreplaceOverUtilization(mp_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+              flows::recoverPreplaceOverUtilization(
+                  mp_sess, 0.96, 0.95, mp_cfg.respect_dont_touch, mp_cfg);
               mp_sess.flushAllAndDetach();
             } else {
               throw std::runtime_error("failed to attach split midplace iECO session");
@@ -1849,10 +1863,7 @@ int runCli(int argc, char** argv, CliRun& run) {
             !attachUnifiedTiming(session, resume_propagated)) {
           throw std::runtime_error("failed to attach iECO session");
         }
-        if (args.count("sizer-config")) {
-          flows::loadSizerRcConfigJson(args["sizer-config"], session.design(), ucfg);
-        }
-        applyRouteLayers(session.design(), ucfg);
+        resolveSessionConfig(session.design(), ucfg);
         checkCancellation();
         run.result.solver_started = true;
         // Only publish the final report with the split stages and export results included.
@@ -1904,13 +1915,24 @@ int runCli(int argc, char** argv, CliRun& run) {
       };
 
       try {
+        if (args.count("phymap-shadow")) {
+          runPhyMapShadow();
+          return 0;
+        }
         runUnified();
         checkCancellation();
       } catch (const std::exception& error) {
+        // Preserve the shadow solver's own diagnostic report on non-RC failures.
+        if (args.count("phymap-shadow") && !std::string_view(error.what()).starts_with("strict_captbl:")) {
+          throw;
+        }
         telemetry.ok = false;
         telemetry.completed = false;
         telemetry.cancelled = runtime::isCancelRequested() || telemetry.cancelled;
         if (telemetry.failure_reason.empty()) telemetry.failure_reason = error.what();
+        if (telemetry.failure_reason.starts_with("strict_captbl:")) {
+          telemetry.rc_provenance = "captbl_load_failed";
+        }
         finalizeTelemetry();
         writeReports();
         throw;

@@ -23,7 +23,7 @@ struct RepairDesignOptions {
   bool pre_placement = false;
   float slew_margin = 0.0f;  // fraction [0..0.5), e.g. 0.15 => tighten limit by 15%
   float cap_margin = 0.0f;   // fraction [0..0.5)
-  float max_fanout_override = 0.0f;  // > 0 overrides SDC/Liberty max_fanout
+  float max_fanout_override = 0.0f;  // > 0 further limits SDC/Liberty max_fanout
   double max_wire_length_m = 0.0;    // > 0 breaks wires exceeding this length (meters)
   double max_utilization = 0.95;
   bool respect_dont_use = true;

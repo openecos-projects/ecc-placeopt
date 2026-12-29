@@ -525,8 +525,20 @@ struct SizingBufferingConfig {
   std::string s5b1_cone_opt_rt_config;
   std::string s5b1_cone_opt_captbl_file;
   std::string s5b1_cone_opt_early_captbl_file;
-  int32_t s5b1_cone_opt_min_route_layer = -1;
-  int32_t s5b1_cone_opt_max_route_layer = -1;
+  // Unset values inherit the sizer JSON, including its early table mode.
+  std::optional<bool> s5b1_cone_opt_early_captbl_resistance_only;
+  std::optional<double> s5b1_cone_opt_late_temperature_c;
+  std::optional<double> s5b1_cone_opt_early_temperature_c;
+  bool s5b1_cone_opt_strict_captbl = false;
+  bool s5b1_cone_opt_gr_setup_use_lef_rc = false;
+  std::optional<int32_t> s5b1_cone_opt_min_route_layer;
+  std::optional<int32_t> s5b1_cone_opt_max_route_layer;
+  std::optional<float> s5b1_cone_opt_max_fanout;
+  std::optional<double> s5b1_cone_opt_cli_max_utilization;
+  std::vector<std::string> s5b1_cone_opt_min_lib_paths;
+  std::vector<std::string> s5b1_cone_opt_link_lib_paths;
+  std::string s5b1_cone_opt_delay_calc = "dmp_ceff_elmore";
+  std::string s5b1_cone_opt_min_sdc_path;
   bool s5b1_cone_opt_use_exact_egr = true;
   std::vector<std::string> s5b1_cone_opt_dont_use;
   float s5b1_cone_opt_slew_margin = 0.0f;

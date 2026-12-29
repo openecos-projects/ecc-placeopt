@@ -14,6 +14,7 @@
 
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/buffering/buffered_net.hpp"
+#include "ecc_placeopt/opt/buffering/fanout_limits.hpp"
 #include "ieco/eco_transaction.hpp"
 
 namespace ecc_placeopt::opt {
@@ -346,6 +347,7 @@ struct BufferSpec {
   ieco::MasterId mid = ieco::kInvalidId;
   std::string in_term;
   std::string out_term;
+  uint32_t max_fanout = 0;
   float in_cap_f = 3e-15f;
   float max_cap_f = 1e-13f;
   float drive_res_ohm = 500.0f;
@@ -360,7 +362,8 @@ struct BufferSpec {
 std::vector<BufferSpec> collectBufferLadder(const ieco::DesignView& design,
                                             const ieco::TimingView& timing,
                                             const analysis::TechDesignScale& scale,
-                                            bool respect_dont_use) {
+                                            bool respect_dont_use,
+                                            const std::vector<uint32_t>& limits) {
   std::vector<BufferSpec> raw;
   const uint32_t nm = design.numMasters();
   const float default_delay = std::max(scale.d_fo4, 20e-12f);
@@ -404,6 +407,8 @@ std::vector<BufferSpec> collectBufferLadder(const ieco::DesignView& design,
     const auto sz = design.masterSize(mid);
     BufferSpec bs;
     bs.mid = mid;
+    bs.max_fanout = limits[mid];
+    if (!bs.max_fanout) continue;
     bs.in_term = std::move(in_t);
     bs.out_term = std::move(out_t);
     bs.in_cap_f = cin;
@@ -423,15 +428,14 @@ std::vector<BufferSpec> collectBufferLadder(const ieco::DesignView& design,
     return a.area_dbu2 < b.area_dbu2;
   });
 
-  // 3D Pareto prune: drop buffers strictly dominated by an earlier smaller-Cin buffer
-  // having >= 98% max_cap AND <= 102% drive resistance AND <= 102% area.
+  // Retain larger-Cin buffers when their fanout limit permits wider branches.
   std::vector<BufferSpec> ladder;
   ladder.reserve(raw.size());
   for (const auto& b : raw) {
     bool dominated = false;
     for (const auto& a : ladder) {
-      if (a.max_cap_f >= b.max_cap_f * 0.98f && a.drive_res_ohm <= b.drive_res_ohm * 1.02f &&
-          a.area_dbu2 <= b.area_dbu2 * 1.02) {
+      if (a.max_fanout >= b.max_fanout && a.max_cap_f >= b.max_cap_f * 0.98f &&
+          a.drive_res_ohm <= b.drive_res_ohm * 1.02f && a.area_dbu2 <= b.area_dbu2 * 1.02) {
         dominated = true;
         break;
       }
@@ -489,35 +493,35 @@ float predictBufferOutSlew(const BufferSpec& b, float load_cap_f, float in_slew_
 /// Load-matched repeater selection (OpenROAD findTargetCell + resizeToTargetSlew parity):
 /// pick the smallest-Cin buffer in `ladder` whose margined max_cap covers `load_cap_f`
 /// and whose predicted NLDM output slew meets `target_slew_s`.
-const BufferSpec& selectBufferForLoad(const std::vector<BufferSpec>& ladder,
+const BufferSpec* selectBufferForLoad(const std::vector<BufferSpec>& ladder,
                                       float load_cap_f, float target_slew_s,
                                       float cap_scale, float ref_in_slew_s,
-                                      bool prefer_strong, const ieco::TimingView& timing) {
-  float max_ladder_cap = 0.0f;
-  for (const auto& b : ladder) max_ladder_cap = std::max(max_ladder_cap, b.max_cap_f);
-  const float min_cap_floor = prefer_strong ? (0.25f * max_ladder_cap) : 0.0f;
-
-  const BufferSpec* best_feasible = nullptr;
-  const BufferSpec* best_fallback = &ladder.back();
-  float best_fallback_slew = std::numeric_limits<float>::infinity();
-
+                                      bool prefer_strong, const ieco::TimingView& timing,
+                                      size_t fanout) {
+  const BufferSpec* strongest = nullptr;
   for (const auto& b : ladder) {
-    if (b.max_cap_f < min_cap_floor && b.mid != ladder.back().mid) continue;
+    if (fanout > b.max_fanout) continue;
+    if (!strongest || b.max_cap_f > strongest->max_cap_f) strongest = &b;
+  }
+  if (!strongest) return nullptr;
+  const float min_cap_floor = prefer_strong ? (0.25f * strongest->max_cap_f) : 0.0f;
+  const BufferSpec* best_fallback = strongest;
+  float best_fallback_slew = std::numeric_limits<float>::infinity();
+  for (const auto& b : ladder) {
+    if (fanout > b.max_fanout || b.max_cap_f < min_cap_floor) continue;
     const float out_s = predictBufferOutSlew(b, load_cap_f, ref_in_slew_s, timing);
     const bool cap_ok = (b.max_cap_f * cap_scale * 0.88f >= load_cap_f);
     const bool slew_ok = (!std::isfinite(target_slew_s) || target_slew_s <= 0.0f ||
                           out_s <= target_slew_s);
     if (cap_ok && slew_ok) {
-      best_feasible = &b;
-      break;  // ladder is sorted by ascending in_cap_f
+      return &b;  // ladder is sorted by ascending in_cap_f
     }
     if (cap_ok && out_s < best_fallback_slew) {
       best_fallback_slew = out_s;
       best_fallback = &b;
     }
   }
-  if (best_feasible) return *best_feasible;
-  return *best_fallback;
+  return best_fallback;
 }
 
 /// Build reverse-topological ordering of alive signal nets (outputs -> inputs),
@@ -739,7 +743,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
   res.cap_vios_before = gm_before.cap_violations;
   res.fanout_vios_before = gm_before.fanout_violations;
 
-  const auto ladder = collectBufferLadder(dv, tv, scale, opts.respect_dont_use);
+  const auto ceiling = detail::boundedFanout(opts.max_fanout_override,
+                                             detail::boundedFanout(tv.designMaxFanoutLimit()));
+  const auto limits = opts.allow_buffering
+                          ? detail::repeaterFanoutLimits(dv, tv, false, opts.respect_dont_use, ceiling)
+                          : std::vector<uint32_t>(dv.numMasters(), ceiling);
+  const auto ladder = collectBufferLadder(dv, tv, scale, opts.respect_dont_use, limits);
+  uint32_t max_buffer_fanout = 0;
+  for (const auto& b : ladder) max_buffer_fanout = std::max(max_buffer_fanout, b.max_fanout);
   const float slew_rc_factor = calibrateSlewRcFactor(ladder, tv, scale);
   float r_strongest_buf = std::numeric_limits<float>::max();
   for (const auto& b : ladder) r_strongest_buf = std::min(r_strongest_buf, b.drive_res_ohm);
@@ -985,9 +996,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       const bool is_pre_cts_multi_sink_icg =
           is_icg_net && !tv.isPropagatedClock() && (sink_cnt > 4u);
       const float raw_max_cap = tv.pinMaxCapLimit(drv);
-      const float raw_max_fo =
-          (opts.max_fanout_override > 0.0f) ? opts.max_fanout_override : tv.pinMaxFanoutLimit(drv);
-      const float eff_max_fo = std::isfinite(raw_max_fo) ? raw_max_fo : 1e9f;
+      const auto eff_max_fo = detail::boundedFanout(tv.pinMaxFanoutLimit(drv), ceiling);
 
       const float raw_cap_measured = tv.netTotalCap(nid, ieco::CornerMode::kLate);
       const float cap = detail::forecastPreCtsIcgLoadCapF(
@@ -1066,7 +1075,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       const auto vflags = detail::classifyDrvViolation(
           cap, eff_net_cap, raw_max_cap, net_cap_scale, d_slw, d_mslw, worst_ld_ratio, slew_scale);
       const bool cap_v = vflags.margined_cap || vflags.raw_cap;
-      const bool fo_v = !is_cts_clk_net && (static_cast<float>(sink_cnt) > eff_max_fo);
+      const bool fo_v = !is_cts_clk_net && (sink_cnt > eff_max_fo);
       const bool drv_slew_v = vflags.margined_drv_slew || vflags.raw_drv_slew;
       const bool load_slew_v = vflags.margined_load_slew || vflags.raw_load_slew;
 
@@ -1186,9 +1195,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       const float eff_max_cap = std::isfinite(raw_max_cap)
                                     ? (raw_max_cap * net_cap_scale)
                                     : std::numeric_limits<float>::infinity();
-      const float raw_max_fo =
-          (opts.max_fanout_override > 0.0f) ? opts.max_fanout_override : tv.pinMaxFanoutLimit(drv);
-      const float eff_max_fo = std::isfinite(raw_max_fo) ? raw_max_fo : 1e9f;
+      const auto eff_max_fo = detail::boundedFanout(tv.pinMaxFanoutLimit(drv), ceiling);
       const float raw_drv_max_slew = tv.pinMaxSlewLimit(drv);
       const float eff_drv_max_slew =
           (std::isfinite(raw_drv_max_slew) && raw_drv_max_slew > 0.0f)
@@ -1244,7 +1251,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           const float raw_net_cap = std::max(0.0f, vn.frozen_raw_cap + ledger_dc);
           const float net_cap = std::max(0.0f, vn.frozen_eff_cap + ledger_dc);
           const bool need_cap = std::isfinite(net_cap) && net_cap > eff_max_cap;
-          const bool fo_viol = !is_cts_clk_net && (static_cast<float>(sinks.size()) > eff_max_fo);
+          const bool fo_viol = !is_cts_clk_net && (sinks.size() > eff_max_fo);
 
           if (!upstream_invalidated) {
             drv_out_term = std::string(dv.pinTermName(drv));
@@ -1431,22 +1438,23 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           const ieco::MasterId chosen_cand =
               (best_exact != ieco::kInvalidId) ? best_exact : best_partial;
           if (chosen_cand != ieco::kInvalidId) {
-            ieco::EcoTransaction rtx(dv);
             const bool use_abacus = (abacus && abacus->active() && !opts.pre_placement);
-            if (use_abacus) abacus->beginTx();
-            bool resize_ok = dv.replaceMaster(drv_inst, chosen_cand);
             std::vector<ieco::InstId> moved_insts;
-            if (resize_ok && use_abacus) {
-              if (!abacus->resizeCell(drv_inst, dv.masterSize(chosen_cand).w)) {
-                resize_ok = false;
-              } else {
+            const auto place_resize = [&] {
+              if (!use_abacus) return true;
+              abacus->beginTx();
+              if (abacus->resizeCell(drv_inst, dv.masterSize(chosen_cand).w)) {
                 abacus->applyPendingToDb(&moved_insts);
-                if (!abacus->verifyTouchedSubrows()) resize_ok = false;
+                if (abacus->verifyTouchedSubrows()) {
+                  abacus->commitTx();
+                  return true;
+                }
               }
-            }
-            if (resize_ok) {
-              if (use_abacus) abacus->commitTx();
-              rtx.commit();
+              abacus->rollbackTx();
+              return false;
+            };
+            if (detail::tryResizeWithFanoutGuard(dv, tv, drv_inst, chosen_cand, ceiling,
+                                                 place_resize)) {
               live_cell_area_dbu2 +=
                   static_cast<double>(dv.masterSize(chosen_cand).area()) - cur_area;
               parasitics.refreshNet(nid, /*force_reestimate_spef=*/true);
@@ -1476,9 +1484,6 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               ++res.resized_drivers;
               driver_resized_this_net = true;
               pass_changed = true;
-            } else {
-              if (use_abacus) abacus->rollbackTx();
-              rtx.rollback();
             }
           }
         }
@@ -1502,7 +1507,8 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           pass_net_cap_delta.count(nid) ? pass_net_cap_delta.at(nid) : 0.0f;
       const float cur_cap = std::max(0.0f, vn.frozen_raw_cap + cur_ledger_dc);
       const bool cur_cap_viol = std::isfinite(cur_cap) && cur_cap > target_max_cap;
-      const bool cur_fo_viol = !is_cts_clk_net && (static_cast<float>(sinks.size()) > eff_max_fo);
+      const auto root_limit = detail::boundedFanout(tv.pinMaxFanoutLimit(drv), ceiling);
+      const bool cur_fo_viol = !is_cts_clk_net && sinks.size() > root_limit;
 
       bool cur_drv_slew_viol = false;
       float r_drvr = r_strongest_buf;
@@ -1544,8 +1550,8 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       const float net_drv_slack = active_drv_late_slack;
       const bool use_strong_rep =
           !opts.pre_placement && std::isfinite(net_drv_slack) && net_drv_slack < 0.0f;
-      const uint32_t target_sub_fo =
-          std::max<uint32_t>(2u, static_cast<uint32_t>(std::floor(eff_max_fo)));
+      if (!root_limit || (sinks.size() > root_limit && max_buffer_fanout < 2)) continue;
+      const auto target_sub_fo = std::min(root_limit, max_buffer_fanout);
       const uint32_t rem_budget_raw =
           (res.inserted_buffers < max_buf_budget) ? (max_buf_budget - res.inserted_buffers) : 0u;
       const double avail_area =
@@ -1557,7 +1563,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       }
       if (!std::isfinite(min_buf_area)) min_buf_area = 0.0;
       const uint32_t area_buf_cap =
-          (min_buf_area > 0.0) ? static_cast<uint32_t>(std::floor(avail_area / min_buf_area))
+          (min_buf_area > 0.0) ? static_cast<uint32_t>(std::min<double>(rem_budget_raw, avail_area / min_buf_area))
                                : rem_budget_raw;
       const uint32_t rem_budget = std::min(rem_budget_raw, area_buf_cap);
       if (rem_budget == 0) continue;
@@ -1565,22 +1571,21 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       ieco::BufferTreePlan plan;
       plan.net = nid;
 
-      if ((sinks.size() > 16 || cur_fo_viol) && rem_budget > 0) {
+      if (sinks.size() > 16 || sinks.size() > target_sub_fo) {
         const double wire_c_per_dbu =
             std::max(0.0, parasitics.effectiveSignalCapFPerM()) / dbu_per_m;
         const int32_t stripe_h = std::max(1, dv.rowHeightDbu() * 4);
         const bool any_slew_v = cur_drv_slew_viol || cur_load_slew_viol;
-        const uint32_t fanout_cap =
-            any_slew_v ? std::clamp<uint32_t>(target_sub_fo, 6u, 10u)
-                       : std::clamp<uint32_t>(target_sub_fo, 6u, 16u);
+        const uint32_t fanout_cap = std::min(max_buffer_fanout, any_slew_v ? 10u : 16u);
         const float cap_frac = any_slew_v ? 0.55f : 0.75f;
-        const auto& ref_buf = selectBufferForLoad(
+        const auto* ref_buf = selectBufferForLoad(
             ladder, std::min(cur_cap, target_max_cap),
             std::isfinite(vn.worst_load_slew_lim) ? vn.worst_load_slew_lim * slew_scale
                                                   : eff_drv_max_slew,
-            cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+            cap_scale, ref_buf_in_slew, use_strong_rep, tv, 1);
+        if (!ref_buf) continue;
         const float cluster_cap_lim =
-            std::min(target_max_cap * cap_frac, ref_buf.max_cap_f * cap_scale * cap_frac);
+            std::min(target_max_cap * cap_frac, ref_buf->max_cap_f * cap_scale * cap_frac);
 
         struct SinkSortKey {
           ieco::PinId pin = ieco::kInvalidId;
@@ -1640,14 +1645,15 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             ++i;
           }
           if (grp.empty()) break;
-          const auto& leaf_bs = selectBufferForLoad(
+          const auto* leaf_bs = selectBufferForLoad(
               ladder, grp_est_cap,
               std::isfinite(grp_min_slew) ? (grp_min_slew * slew_scale) : eff_drv_max_slew,
-              cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+              cap_scale, ref_buf_in_slew, use_strong_rep, tv, grp.size());
           const ieco::PointDbu cen{static_cast<int32_t>(sx / static_cast<int64_t>(grp.size())),
                                    static_cast<int32_t>(sy / static_cast<int64_t>(grp.size()))};
           ieco::PointDbu safe_loc = cen;
-          if (!resolveMacroSafeLocation(cen, leaf_bs.width_dbu, dv, macro_obs, abacus,
+          if (!leaf_bs ||
+              !resolveMacroSafeLocation(cen, leaf_bs->width_dbu, dv, macro_obs, abacus,
                                         live_routing,
                                         opts.enable_macro_crossing_guard && !opts.pre_placement,
                                         safe_loc, res.macro_guard_relocations,
@@ -1657,7 +1663,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             break;
           }
           ieco::BufferTreeNode bn;
-          bn.master = leaf_bs.mid;
+          bn.master = leaf_bs->mid;
           bn.location = safe_loc;
           bn.loads = std::move(grp);
           level_nodes.push_back(plan.nodes.size());
@@ -1665,10 +1671,10 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         }
 
         // Build balanced upper trunk levels until root fanout & cap are both within limits!
-        while ((level_nodes.size() > fanout_cap ||
-                static_cast<float>(level_nodes.size()) * ref_buf.in_cap_f * 1.5f >
+        while ((level_nodes.size() > std::min(root_limit, fanout_cap) ||
+                static_cast<float>(level_nodes.size()) * ref_buf->in_cap_f * 1.5f >
                     target_max_cap * 0.85f) &&
-               level_nodes.size() > 1 && plan.nodes.size() < rem_budget) {
+               fanout_cap >= 2 && level_nodes.size() > 1 && plan.nodes.size() < rem_budget) {
           std::vector<size_t> next_level;
           for (size_t k = 0; k < level_nodes.size() && plan.nodes.size() < rem_budget;
                k += fanout_cap) {
@@ -1689,15 +1695,17 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               min_y = std::min(min_y, cloc.y); max_y = std::max(max_y, cloc.y);
             }
             const double est_wl = static_cast<double>(max_x - min_x) + static_cast<double>(max_y - min_y);
-            const float trunk_cap = static_cast<float>(children.size()) * ref_buf.in_cap_f +
+            const float trunk_cap = static_cast<float>(children.size()) * ref_buf->in_cap_f +
                                     static_cast<float>(1.2 * est_wl * wire_c_per_dbu);
-            const auto& trunk_bs = selectBufferForLoad(
-                ladder, trunk_cap, eff_drv_max_slew, cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+            const auto* trunk_bs = selectBufferForLoad(
+                ladder, trunk_cap, eff_drv_max_slew, cap_scale, ref_buf_in_slew, use_strong_rep,
+                tv, children.size());
             const ieco::PointDbu cen{
                 static_cast<int32_t>(sx / static_cast<int64_t>(children.size())),
                 static_cast<int32_t>(sy / static_cast<int64_t>(children.size()))};
             ieco::PointDbu safe_loc = cen;
-            if (!resolveMacroSafeLocation(cen, trunk_bs.width_dbu, dv, macro_obs, abacus,
+            if (!trunk_bs ||
+                !resolveMacroSafeLocation(cen, trunk_bs->width_dbu, dv, macro_obs, abacus,
                                           live_routing,
                                           opts.enable_macro_crossing_guard && !opts.pre_placement,
                                           safe_loc, res.macro_guard_relocations,
@@ -1708,7 +1716,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               break;
             }
             ieco::BufferTreeNode tn;
-            tn.master = trunk_bs.mid;
+            tn.master = trunk_bs->mid;
             tn.location = safe_loc;
             tn.children = std::move(children);
             next_level.push_back(plan.nodes.size());
@@ -1888,14 +1896,15 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
 
               const float buf_load_cap =
                   static_cast<float>(buf_dist_m * wire_cap_per_m + ref_cap);
-              const auto* bs_ptr = &selectBufferForLoad(
-                  ladder, buf_load_cap, max_slew_marg, cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+              const auto* bs_ptr = selectBufferForLoad(
+                  ladder, buf_load_cap, max_slew_marg, cap_scale, ref_buf_in_slew, use_strong_rep, tv, cur_fo);
 
               ieco::PointDbu safe_loc = desired_loc;
               uint32_t step_reloc = 0;
               uint32_t step_skip = 0;
               uint32_t step_cong_reloc = 0;
-              if (!resolveMacroSafeLocation(desired_loc, bs_ptr->width_dbu, dv, macro_obs, abacus,
+              if (!bs_ptr ||
+                  !resolveMacroSafeLocation(desired_loc, bs_ptr->width_dbu, dv, macro_obs, abacus,
                                             live_routing,
                                             opts.enable_macro_crossing_guard && !opts.pre_placement,
                                             safe_loc, step_reloc, step_skip, step_cong_reloc)) {
@@ -1913,8 +1922,9 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                     from_loc, to_loc, safe_loc, dbu_per_m, wire_cap_per_m, ref_cap);
                 actual_down_m = snapped.actual_down_m;
                 next_seg_len_m = snapped.actual_up_m;
-                bs_ptr = &selectBufferForLoad(ladder, snapped.actual_load_cap_f, max_slew_marg,
-                                              cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+                bs_ptr = selectBufferForLoad(ladder, snapped.actual_load_cap_f, max_slew_marg,
+                                              cap_scale, ref_buf_in_slew, use_strong_rep, tv, cur_fo);
+                if (!bs_ptr) break;
               }
               const auto& bs = *bs_ptr;
 
@@ -2014,11 +2024,12 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               const float br_slew_lim =
                   std::isfinite(br.max_load_slew_s) ? (br.max_load_slew_s * slew_scale)
                                                     : eff_drv_max_slew;
-              const auto* bs_ptr = &selectBufferForLoad(
+              const auto* bs_ptr = selectBufferForLoad(
                   ladder, static_cast<float>(br.cap_f), br_slew_lim, cap_scale, ref_buf_in_slew,
-                  use_strong_rep, tv);
+                  use_strong_rep, tv, br.fanout);
               ieco::PointDbu safe_loc = node->loc;
-              if (!resolveMacroSafeLocation(node->loc, bs_ptr->width_dbu, dv, macro_obs, abacus,
+              if (!bs_ptr ||
+                  !resolveMacroSafeLocation(node->loc, bs_ptr->width_dbu, dv, macro_obs, abacus,
                                             live_routing,
                                             opts.enable_macro_crossing_guard && !opts.pre_placement,
                                             safe_loc, res.macro_guard_relocations,
@@ -2029,8 +2040,9 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                 const auto snapped = detail::recomputeSnappedSegmentLoad(
                     node->loc, node->loc, safe_loc, dbu_per_m,
                     std::max(0.0, parasitics.effectiveSignalCapFPerM()), br.cap_f);
-                bs_ptr = &selectBufferForLoad(ladder, snapped.actual_load_cap_f, br_slew_lim,
-                                              cap_scale, ref_buf_in_slew, use_strong_rep, tv);
+                bs_ptr = selectBufferForLoad(ladder, snapped.actual_load_cap_f, br_slew_lim,
+                                              cap_scale, ref_buf_in_slew, use_strong_rep, tv, br.fanout);
+                if (!bs_ptr) return;
               }
               const auto& bs = *bs_ptr;
               br.node = BufferedNet::makeBuffer(bs.mid, safe_loc, std::move(br.node), bs.in_cap_f,
@@ -2087,18 +2099,19 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           const float tgt_slew = std::isfinite(vn.worst_load_slew_lim)
                                      ? (vn.worst_load_slew_lim * slew_scale)
                                      : eff_drv_max_slew;
-          const auto& bs = selectBufferForLoad(ladder, cur_cap, tgt_slew, cap_scale, ref_buf_in_slew,
-                                               /*prefer_strong=*/true, tv);
+          const auto* bs = selectBufferForLoad(ladder, cur_cap, tgt_slew, cap_scale, ref_buf_in_slew,
+                                               /*prefer_strong=*/true, tv, sinks.size());
+          if (!bs) continue;
           const bool cin_safe =
-              !std::isfinite(target_max_cap) || (bs.in_cap_f < target_max_cap * 0.90f);
-          if (cin_safe && bs.in_cap_f < cur_cap * 0.70f) {
+              !std::isfinite(target_max_cap) || (bs->in_cap_f < target_max_cap * 0.90f);
+          if (cin_safe && bs->in_cap_f < cur_cap * 0.70f) {
             ieco::PointDbu safe_loc = near_drv;
-            if (resolveMacroSafeLocation(near_drv, bs.width_dbu, dv, macro_obs, abacus,
+            if (resolveMacroSafeLocation(near_drv, bs->width_dbu, dv, macro_obs, abacus,
                                          live_routing,
                                          opts.enable_macro_crossing_guard && !opts.pre_placement,
                                          safe_loc, res.macro_guard_relocations,
                                          res.macro_guard_skips, res.congestion_relocations)) {
-              bnet = BufferedNet::makeBuffer(bs.mid, safe_loc, bnet, bs.in_cap_f, bs.stage_delay_s);
+              bnet = BufferedNet::makeBuffer(bs->mid, safe_loc, bnet, bs->in_cap_f, bs->stage_delay_s);
               ++planned_bufs;
             }
           }
@@ -2128,6 +2141,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         naming.net_name_prefix = "rd_net";
         const auto edits = dv.applyBufferTree(plan, naming);
         bool tree_ok = edits.ok && !edits.insertions.empty();
+        // Truncated and wire-driven plans can leave direct loads on the root.
+        tree_ok = tree_ok && detail::withinFanout(dv, tv, nid, ceiling, limits);
+        for (const auto& ins : edits.insertions) {
+          if (!tree_ok || !ins.ok() || !detail::withinFanout(dv, tv, ins.output_net, ceiling, limits)) {
+            tree_ok = false;
+            break;
+          }
+        }
         std::vector<ieco::InstId> moved_insts;
         if (tree_ok && use_abacus) {
           for (const auto& ins : edits.insertions) {

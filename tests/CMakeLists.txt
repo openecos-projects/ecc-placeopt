@@ -42,6 +42,10 @@ target_link_libraries(test_cli_and_config_parity PRIVATE ecc_placeopt_core)
 set_target_properties(test_cli_and_config_parity PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME cli_and_config_parity COMMAND test_cli_and_config_parity $<TARGET_FILE:ecc-placeopt>)
 
+add_test(NAME no_python_runtime_cli_and_config_parity
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_cli_and_config_parity>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 add_executable(test_placeopt_v2_contracts test_placeopt_v2_contracts.cpp)
 target_link_libraries(test_placeopt_v2_contracts PRIVATE ecc_placeopt_core)
 set_target_properties(test_placeopt_v2_contracts PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")

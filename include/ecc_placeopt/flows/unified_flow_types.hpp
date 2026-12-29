@@ -8,16 +8,14 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
+#include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/opt/repair/setup_search.hpp"
 #include "ecc_placeopt/opt/repair/vg_probe_policy.hpp"
 #include "ieco/eco_session.hpp"
-
-namespace ecc_placeopt::analysis {
-class ParasiticEstimator;
-}  // namespace ecc_placeopt::analysis
 
 namespace ecc_placeopt::flows {
 
@@ -271,6 +269,11 @@ StageTelemetry captureStageTelemetry(const ieco::EcoSession& session,
 /// Apply wildcard (`*`, `?`) dont_use patterns to DesignView masters.
 uint32_t applyDontUsePatterns(ieco::DesignView& design,
                               const std::vector<std::string>& patterns);
+
+analysis::ParasiticEstimatorOptions buildParasiticEstimatorOptions(const UnifiedFlowConfig& cfg);
+
+/// Resolve design-independent CapTable settings for native STA and StarTdp.
+void applySizerCapTableConfig(const nlohmann::json& json, UnifiedFlowConfig& cfg);
 
 /// Populate setup/hold calibrated layer RC, hold_margin, and dont_use from sizer_ecc.json.
 bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,

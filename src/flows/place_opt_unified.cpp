@@ -1035,17 +1035,7 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
 
   (void)syncClockNetFlagsFromTiming(design, timing);
 
-  analysis::ParasiticEstimatorOptions pe_opts;
-  pe_opts.layer_rc_override = cfg.setup_layer_rc;
-  pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
-  pe_opts.strict_captbl = cfg.strict_captbl;
-  pe_opts.captbl_file = cfg.captbl_file;
-  pe_opts.early_captbl_file = cfg.early_captbl_file;
-  pe_opts.signal_res_ohm_per_m = cfg.setup_place_res_ohm_per_m;
-  pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
-  pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
-  pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
-  analysis::ParasiticEstimator parasitics(design, timing, nullptr, pe_opts);
+  analysis::ParasiticEstimator parasitics(design, timing, nullptr, buildParasiticEstimatorOptions(cfg));
   // Attach live 3D ExactEgr BEFORE Phase-2 SpatialHFN so HFN anchor placement sees the
   // real routing-congestion overflow field (instead of routing == nullptr) and clock nets
   // are already aligned via syncClockNetFlagsFromTiming().
@@ -1243,7 +1233,8 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
       const auto phase2_cts_res =
           computePreCtsUtilizationReserve(design, timing, cfg.max_utilization);
       const double phase2_max_util =
-          std::clamp(phase2_cts_res.growth_ceiling, 0.01, cfg.max_utilization);
+          std::clamp(phase2_cts_res.growth_ceiling, std::min(0.01, cfg.max_utilization),
+                     cfg.max_utilization);
       const double cur_phase2_util = analysis::computePlaceableUtilization(design);
       // Drive Phase-2 cone scope continuously from the active failing-cone frontier
       // and live CTS-reserved pre-CTS utilization headroom (preserving explicit user

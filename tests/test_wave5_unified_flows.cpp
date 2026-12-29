@@ -43,6 +43,7 @@
 #include "ecc_placeopt/opt/candidates/vt_groups.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
+#include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
 #include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
@@ -607,6 +608,529 @@ void testResizeProbeBudget(const ecc_placeopt::opt::CellCandidates& candidates,
   ResizeProbeBudget legacy(1, false, nullptr);
   check(legacy.claim(true, {slow, saturated}) && !legacy.available(true),
         "other phases retain their original attempt count");
+}
+
+void testBufferingCeilings(const TestFixtures& f) {
+  using namespace ecc_placeopt;
+  loadDesignIntoIdm(f);
+  {
+    ieco::EcoSession session;
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    check(dv.attachFromCurrentIdm() && tv.attachFromCurrentIsta(), "attach ceiling fixture");
+    analysis::ParasiticEstimator pe(dv, tv);
+    auto refresh = [&] {
+      dv.reconnectSupplies();
+      pe.estimateAllPlacementRc();
+      tv.updateIncremental();
+    };
+    refresh();
+    const auto net = dv.findNet("n_hfn");
+    const auto first_new = dv.numNetSlots();
+    check(dv.netPins(net).size() == 11, "expected ten original sinks");
+    auto checkFanout = [&] {
+      check(dv.netPins(net).size() <= 4, "original driver exceeds fanout three");
+      for (auto n = first_new; n < dv.numNetSlots(); ++n) {
+        if (dv.isNetAlive(n)) check(dv.netPins(n).size() <= 4, "new driver exceeds fanout three");
+      }
+    };
+    const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+    opt::RepairDesignOptions repair;
+    repair.max_passes = 1;
+    repair.max_buffers = 64;
+    const std::unordered_set<ieco::NetId> allowed{net};
+    repair.allowed_nets = &allowed;
+    {
+      ieco::EcoTransaction tx(dv);
+      tv.setDesignMaxFanout(1e20f);
+      repair.max_fanout_override = 1e20f;
+      check(tv.pinMaxFanoutLimit(dv.netDriverPin(net)) > 4.3e9f,
+            "fixture did not exercise out-of-range fanout conversion");
+      repair.max_wire_length_m = 1e-6;
+      const auto result = opt::runRepairDesign(session, pe, scale, nullptr, repair);
+      check(result.inserted_buffers > 0, "huge fanout skipped wire-length repair");
+      tx.rollback();
+    }
+    refresh();
+    tv.setDesignMaxFanout(3.0f);
+    check(tv.pinMaxFanoutLimit(dv.netDriverPin(net)) == 3.0f, "tight pin constraint missing");
+    {
+      ieco::EcoTransaction tx(dv);
+      repair.max_fanout_override = 32.0f;
+      repair.max_wire_length_m = 0;
+      const auto result = opt::runRepairDesign(session, pe, scale, nullptr, repair);
+      check(result.inserted_buffers > 0, "loose override masked pin fanout");
+      checkFanout();
+      tx.rollback();
+    }
+    refresh();
+    opt::SpatialHfnOptions hfn;
+    hfn.enable_drv_net_entry = false;
+    hfn.enable_two_tier_area_hfn = true;
+    hfn.ultra_dense_util_threshold = 0.0;
+    hfn.hfn_fanout_threshold = 8;
+    hfn.max_utilization = analysis::computePlaceableUtilization(dv) + 1e-6;
+    const auto blocked = opt::runSpatialHfnSynthesis(session, pe, hfn);
+    check(blocked.nets_rebuilt == 0 && blocked.buffers_inserted == 0 &&
+              analysis::computePlaceableUtilization(dv) <= hfn.max_utilization,
+          "first HFN tree exceeded hard utilization");
+    hfn.max_utilization = 0.80;
+    const auto rebuilt = opt::runSpatialHfnSynthesis(session, pe, hfn);
+    check(rebuilt.ultra_dense_mode && rebuilt.nets_rebuilt > 0 && rebuilt.util_after <= 0.80,
+          "tight HFN ceiling prevented a feasible split");
+    checkFanout();
+    opt::CellCandidates candidates;
+    candidates.build(dv, tv, true);
+    analysis::LocalConeEvaluator eval(session, pe, nullptr);
+    opt::ConeOptOptions cone;
+    cone.max_utilization = cone.wns_focus_max_utilization = analysis::computePlaceableUtilization(dv);
+    cone.enforce_area_budget = true;
+    cone.max_area_growth_fraction = 0.25;
+    {
+      ieco::EcoTransaction tx(dv);
+      auto relaxed = cone;
+      relaxed.max_utilization = relaxed.wns_focus_max_utilization = 0.80;
+      (void)opt::runConeOpt(eval, scale, candidates, nullptr, relaxed);
+      check(analysis::computePlaceableUtilization(dv) > cone.max_utilization + 1e-10,
+            "relaxed ConeOpt control did not find a feasible growth edit");
+      tx.rollback();
+      refresh();
+    }
+    (void)opt::runConeOpt(eval, scale, candidates, nullptr, cone);
+    check(analysis::computePlaceableUtilization(dv) <= cone.max_utilization + 1e-10,
+          "ConeOpt exceeded the W1 utilization ceiling");
+    session.flushAllAndDetach();
+  }
+  ecc_placeopt_native::resetData();
+}
+
+void testOpenStaResizeFanout() {
+  using namespace ecc_placeopt;
+  const auto f = setupFixtures("resize_fanout");
+  auto lib = makeLiberty("resize_fanout", 1.0);
+  // Keep the cap violation even in the four-sink control. Match input caps
+  // so the parent-net guard cannot veto the upsize.
+  const std::string weak_cap = "max_capacitance : 0.020";
+  lib.replace(lib.find(weak_cap), weak_cap.size(), "max_fanout : 8; max_capacitance : 0.012");
+  const auto strong = lib.find("cell(BUFX4_LVT)");
+  lib.replace(lib.find("0.012", strong), 5, "0.004");
+  lib.insert(lib.find("max_capacitance", strong), "max_fanout : 4; ");
+  writeText(f.typ_lib, lib);
+  ecc_placeopt_native::resetData();
+  check(ecc_placeopt_native::initConfig({f.db_cfg, "", ""}) &&
+            ecc_placeopt_native::initTechLef(f.tech_lef) &&
+            ecc_placeopt_native::initLef({f.cell_lef}) && ecc_placeopt_native::readDef(f.def_file),
+        "load resize fixture");
+  {
+    ieco::EcoSession session;
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    ieco::OpenStaAttachConfig cfg;
+    cfg.max_lib_paths = {f.typ_lib.string()};
+    cfg.sdc_path = f.sdc_file.string();
+    cfg.thread_count = 1;
+    check(dv.attachFromCurrentIdm() && tv.attachFromOpenSta(cfg), "attach resize fixture");
+    dv.setDontUseMaster(dv.findMaster("BUFX1_LVT"), true);
+    const auto net = dv.findNet("n_hfn");
+    const auto drv = dv.netDriverPin(net);
+    const auto inst = dv.pinInst(drv);
+    const std::unordered_set<ieco::NetId> allowed{net};
+    opt::RepairDesignOptions opts;
+    opts.allowed_nets = &allowed;
+    opts.allow_buffering = false;
+    opts.max_passes = 1;
+    analysis::ParasiticEstimator pe(dv, tv);
+    int sinks = 10;
+    for (int count : {6, 4}) {
+      while (sinks > count) {
+        const auto sink = dv.findInst("s" + std::to_string(--sinks));
+        check(dv.disconnectPin(dv.findInstPin(sink, "A")), "trim resize sinks");
+      }
+      pe.estimateAllPlacementRc();
+      tv.updateIncremental();
+      const auto cap = tv.netTotalCap(net, ieco::CornerMode::kLate);
+      check(dv.netPins(net).size() == count + 1u && tv.pinMaxFanoutLimit(drv) == 8 &&
+                cap > tv.pinMaxCapLimit(drv) && cap <= tv.masterMaxCap(dv.findMaster("BUFX4_LVT"), "Y"),
+            "expected a cap violation fixable by the stronger driver");
+      const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+      const auto result = opt::runRepairDesign(session, pe, scale, nullptr, opts);
+      if (count == 6) {
+        check(result.resized_drivers == 0 && dv.instMaster(inst) == dv.findMaster("BUFX1_HVT") &&
+                  tv.pinMaxFanoutLimit(drv) == 8, "six sinks accepted fanout-four upsize");
+      } else {
+        check(result.resized_drivers == 1 && dv.instMaster(inst) == dv.findMaster("BUFX4_LVT") &&
+                  tv.pinMaxFanoutLimit(drv) == 4, "four sinks should permit the same upsize");
+      }
+    }
+    session.flushAllAndDetach();
+  }
+  ecc_placeopt_native::resetData();
+  fs::remove_all(f.tmp_dir);
+}
+
+void testMultiOutputResizeFanout(ieco::EcoSession& session,
+                                 ecc_placeopt::analysis::ParasiticEstimator& pe) {
+  using namespace ecc_placeopt;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  const auto inst = dv.findInst("g_hfn");
+  const auto y = dv.findInstPin(inst, "Y");
+  const auto z = dv.findInstPin(inst, "Z");
+  const auto net = dv.pinNet(y);
+  const auto sibling = dv.pinNet(z);
+  const auto weak = dv.findMaster("DUALX1");
+  const auto strong = dv.findMaster("DUALX4");
+  const std::unordered_set<ieco::NetId> allowed{net};
+  opt::RepairDesignOptions opts;
+  opts.allowed_nets = &allowed;
+  opts.allow_buffering = false;
+  opts.max_passes = 1;
+  const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+  const auto cap = tv.netTotalCap(net, ieco::CornerMode::kLate);
+  check(dv.instMaster(inst) == weak && dv.netPins(net).size() == 5 &&
+            dv.netPins(sibling).size() == 7 && tv.pinMaxFanoutLimit(y) == 8 &&
+            tv.pinMaxFanoutLimit(z) == 8 && cap > tv.pinMaxCapLimit(y) &&
+            cap <= tv.masterMaxCap(strong, "Y"),
+        "expected four overloaded Y loads and six legal Z loads");
+  const auto rejected = opt::runRepairDesign(session, pe, scale, nullptr, opts);
+  check(rejected.resized_drivers == 0 && dv.instMaster(inst) == weak &&
+            dv.pinNet(y) == net && dv.pinNet(z) == sibling && dv.netPins(sibling).size() == 7 &&
+            tv.pinMaxFanoutLimit(y) == 8 && tv.pinMaxFanoutLimit(z) == 8,
+        "Y repair must roll back a new fanout violation on Z");
+
+  // Change only the sibling load. The same Y repair must now commit.
+  for (auto name : {"s8", "s9"}) {
+    check(dv.disconnectPin(dv.findInstPin(dv.findInst(name), "A")), "trim Z load");
+  }
+  pe.estimateAllPlacementRc();
+  tv.updateIncremental();
+  const auto accepted = opt::runRepairDesign(session, pe, scale, nullptr, opts);
+  check(accepted.resized_drivers == 1 && dv.instMaster(inst) == strong &&
+            tv.pinMaxFanoutLimit(y) == 8 && tv.pinMaxFanoutLimit(z) == 4,
+        "four Z loads should permit the Y repair");
+}
+
+void testNonSdcIcgResizeFanout(ieco::EcoSession& session,
+                               ecc_placeopt::analysis::ParasiticEstimator& pe) {
+  using namespace ecc_placeopt;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  const auto net = dv.findNet("n_icg");
+  const auto drv = dv.netDriverPin(net);
+  const auto inst = dv.pinInst(drv);
+  const auto weak = dv.findMaster("ICGX1");
+  const auto strong = dv.findMaster("ICGX4");
+  opt::SpatialHfnOptions opts;
+  opts.enable_drv_net_entry = false;  // Isolate resizing from residual cap buffering.
+  opts.min_drv_sinks = 4;
+  const auto cap = tv.netTotalCap(net, ieco::CornerMode::kLate);
+  check(dv.instMaster(inst) == weak && tv.isMasterClockGating(weak) &&
+            !dv.isClockNet(net) && !tv.isClockNet(net) && !tv.isClockPin(drv) &&
+            dv.netPins(net).size() == 9 && tv.pinMaxFanoutLimit(drv) == 8 &&
+            cap > tv.pinMaxCapLimit(drv) && cap <= tv.masterMaxCap(strong, "ECK"),
+        "expected an overloaded non-SDC ICG with eight legal loads");
+  const auto rejected = opt::runSpatialHfnSynthesis(session, pe, opts);
+  check(rejected.icg_upsized == 0 && rejected.buffers_inserted == 0 &&
+            dv.instMaster(inst) == weak && dv.netPins(net).size() == 9 &&
+            tv.pinMaxFanoutLimit(drv) == 8,
+        "ICG upsize must roll back a fanout-four replacement driving eight loads");
+
+  for (int i = 4; i < 8; ++i) {
+    const auto sink = dv.findInst("icg_sink" + std::to_string(i));
+    check(dv.disconnectPin(dv.findInstPin(sink, "A")), "trim ICG load");
+  }
+  pe.estimateAllPlacementRc();
+  tv.updateIncremental();
+  const auto accepted = opt::runSpatialHfnSynthesis(session, pe, opts);
+  check(accepted.icg_upsized == 1 && dv.instMaster(inst) == strong &&
+            tv.pinMaxFanoutLimit(drv) == 4, "four loads should permit the same ICG upsize");
+}
+
+void testOpenStaResizeOutputs() {
+  using namespace ecc_placeopt;
+  const auto f = setupFixtures("resize_outputs");
+  std::string lef = kCellLef;
+  auto lib = makeLiberty("resize_outputs", 1.0);
+  for (bool strong : {false, true}) {
+    const std::string suffix = strong ? "X4" : "X1";
+    const std::string width = strong ? "1.200" : "0.600";
+    const std::string cap = strong ? "0.200" : "0.012";
+    const std::string limit = strong ? "4" : "8";
+    const auto addCell = [&](const std::string& name, const std::string& pins,
+                             const std::string& model) {
+      lef.insert(lef.rfind("END LIBRARY"), "MACRO " + name + "\n  CLASS CORE ; ORIGIN 0 0 ; SIZE " +
+          width + " BY 1.000 ; SYMMETRY X Y ; SITE core ;\n" + pins + "END " + name + "\n");
+      lib.insert(lib.rfind('}'), "  cell(" + name + ") {\n    area : " + width + ";\n" + model + "  }\n");
+    };
+    const auto arc = [](const std::string& input) {
+      return "timing() { related_pin : \"" + input + R"LIB("; timing_sense : positive_unate;
+        cell_rise(d2x2) { values ("0.025, 0.170", "0.100, 0.250"); }
+        cell_fall(d2x2) { values ("0.027, 0.175", "0.107, 0.257"); }
+        rise_transition(d2x2) { values ("0.020, 0.160", "0.060, 0.220"); }
+        fall_transition(d2x2) { values ("0.020, 0.160", "0.060, 0.220"); }
+      })LIB";
+    };
+    addCell("DUAL" + suffix, R"LEF(
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+  PIN Z DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.4 0.55 0.6 ; END END Z
+)LEF", R"LIB(
+    pin(A) { direction : input; capacitance : 0.004; }
+    pin(Y) { direction : output; function : "A"; max_fanout : 8; max_capacitance : )LIB" +
+        cap + "; " + arc("A") + R"LIB( }
+    pin(Z) { direction : output; function : "A"; max_capacitance : 0.100; max_fanout : )LIB" +
+        limit + "; " + arc("A") + " }\n");
+    addCell("ICG" + suffix, R"LEF(
+  PIN CK DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END CK
+  PIN E DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END E
+  PIN ECK DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.4 0.55 0.6 ; END END ECK
+)LEF", R"LIB(
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    statetable("CK E", "ENL") { table : "L L : - : L, L H : - : H, H - : - : N"; }
+    pin(CK) { direction : input; clock : true; clock_gate_clock_pin : true; capacitance : 0.004; }
+    pin(E) { direction : input; clock_gate_enable_pin : true; capacitance : 0.004; }
+    pin(ECK) { direction : output; clock_gate_out_pin : true; function : "(CK & ENL)";
+      max_capacitance : )LIB" + cap + "; max_fanout : " + limit + "; " + arc("CK") + " }\n");
+  }
+  writeText(f.cell_lef, lef);
+  writeText(f.typ_lib, lib);
+  std::string def = kUnifiedDef;
+  def.replace(def.find("g_hfn BUFX1_HVT"), std::string("g_hfn BUFX1_HVT").size(), "g_hfn DUALX1");
+  def.insert(def.find("( s4 A )"), ";\n- n_sibling ( g_hfn Z ) ");
+  def.insert(def.find("( ff_l D )"), "( gate CK ) ");
+  def.insert(def.find("( g_hfn A )"), "( gate E ) ");
+  def.replace(def.find("COMPONENTS 24"), 13, "COMPONENTS 33");
+  def.insert(def.find("END COMPONENTS"), "- gate ICGX1 + PLACED ( 4000 5000 ) N ;\n");
+  std::string icg_net = "- n_icg ( gate ECK )";
+  for (int i = 0; i < 8; ++i) {
+    const auto name = "icg_sink" + std::to_string(i);
+    def.insert(def.find("END COMPONENTS"), "- " + name + " BUFX1_LVT + PLACED ( " +
+               std::to_string(16000 + i * 1000) + " 5000 ) N ;\n");
+    icg_net += " ( " + name + " A )";
+  }
+  def.replace(def.find("NETS 22"), 7, "NETS 25");
+  def.insert(def.find("END NETS"), icg_net + " ;\n");
+  writeText(f.def_file, def);
+  ecc_placeopt_native::resetData();
+  check(ecc_placeopt_native::initConfig({f.db_cfg, "", ""}) &&
+            ecc_placeopt_native::initTechLef(f.tech_lef) &&
+            ecc_placeopt_native::initLef({f.cell_lef}) && ecc_placeopt_native::readDef(f.def_file),
+        "load multi-output and ICG resize fixture");
+  {
+    ieco::EcoSession session;
+    ieco::OpenStaAttachConfig cfg;
+    cfg.max_lib_paths = {f.typ_lib.string()};
+    cfg.sdc_path = f.sdc_file.string();
+    cfg.thread_count = 1;
+    check(session.design().attachFromCurrentIdm() && session.timing().attachFromOpenSta(cfg),
+          "attach multi-output and ICG resize fixture");
+    analysis::ParasiticEstimator pe(session.design(), session.timing());
+    pe.estimateAllPlacementRc();
+    session.timing().updateIncremental();
+    testMultiOutputResizeFanout(session, pe);
+    testNonSdcIcgResizeFanout(session, pe);
+    session.flushAllAndDetach();
+  }
+  ecc_placeopt_native::resetData();
+  fs::remove_all(f.tmp_dir);
+}
+
+void testOpenStaBufferingCeilings() {
+  using namespace ecc_placeopt;
+  const auto f = setupFixtures("fanout");
+  std::string def = kUnifiedDef;
+  def.replace(def.find("g_hfn BUFX1_HVT"), std::string("g_hfn BUFX1_HVT").size(),
+              "g_hfn NAND2X4_LVT");
+  def.insert(def.find("( g_hfn A )"), "( g_hfn B ) ");
+  // Leave enough placement area for the 8192-load batched synthesis threshold.
+  def.replace(def.find("40000 12000"), 5, "4000000");
+  for (auto at = def.find("DO 180 BY"); at != std::string::npos; at = def.find("DO 180 BY")) {
+    def.insert(at + 6, "00");
+  }
+  writeText(f.def_file, def);
+  auto lib = makeLiberty("fanout", 1.0);
+  for (auto name : {"BUFX1_HVT", "BUFX1_LVT", "BUFX4_LVT"}) {
+    const auto cell = lib.find(std::string("cell(") + name + ")");
+    lib.insert(lib.find("max_capacitance", cell), "max_fanout : 4; ");
+  }
+  writeText(f.typ_lib, lib);
+  ecc_placeopt_native::resetData();
+  check(ecc_placeopt_native::initConfig({f.db_cfg, "", ""}) &&
+            ecc_placeopt_native::initTechLef(f.tech_lef) &&
+            ecc_placeopt_native::initLef({f.cell_lef}) && ecc_placeopt_native::readDef(f.def_file),
+        "load fanout fixture");
+  {
+    ieco::EcoSession session;
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    check(dv.attachFromCurrentIdm(), "attach fanout design");
+    ieco::OpenStaAttachConfig cfg;
+    cfg.max_lib_paths = {f.typ_lib.string()};
+    cfg.min_lib_paths = {f.min_lib.string()};
+    cfg.sdc_path = f.sdc_file.string();
+    cfg.thread_count = 1;
+    check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "dual-corner OpenSTA fanout fixture");
+    tv.setDesignMaxFanout(8);
+    analysis::ParasiticEstimatorOptions rc;
+    rc.signal_cap_f_per_m = 2e-10;
+    rc.early_signal_cap_f_per_m = 1e-10;
+    rc.early_signal_res_ohm_per_m = 4e5;
+    analysis::ParasiticEstimator pe(dv, tv, nullptr, rc);
+    const auto net = dv.findNet("n_hfn");
+    auto refresh = [&] {
+      dv.reconnectSupplies();
+      pe.estimateAllPlacementRc();
+      tv.updateIncremental();
+    };
+    auto addLoads = [&](int count) {
+      for (int i = static_cast<int>(dv.netPins(net).size()) - 1; i < count; ++i) {
+        const auto inst = dv.createInst("extra_" + std::to_string(i), dv.findMaster("BUFX1_LVT"),
+                                       {10000 + (i / 4) * 1000, 7000 + (i % 4) * 1000});
+        check(dv.connectPin(dv.findInstPin(inst, "A"), net), "add fanout sink");
+      }
+      refresh();
+      check(dv.netPins(net).size() == size_t(count) + 1, "wrong fanout sink count");
+    };
+    addLoads(16);
+    check(tv.pinMaxFanoutLimit(dv.netDriverPin(net)) == 8 &&
+              tv.pinMaxFanoutLimit(dv.findInstPin(dv.findInst("s0"), "Y")) == 4,
+          "expected distinct design and buffer limits");
+    const auto first_new = dv.numNetSlots();
+    const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+    opt::RepairDesignOptions repair;
+    const std::unordered_set<ieco::NetId> allowed{net};
+    repair.allowed_nets = &allowed;
+    repair.max_passes = 1;
+    repair.max_buffers = 64;
+    opt::SpatialHfnOptions hfn;
+    hfn.allow_inverter_tree = false;
+    hfn.enable_drv_net_entry = false;
+    hfn.enable_critical_sink_isolation = false;
+    hfn.hfn_fanout_threshold = 8;
+    auto checkTree = [&](size_t min_children) {
+      tv.updateIncremental();
+      check(dv.netPins(net).size() <= 9, "root exceeds eight loads");
+      size_t children = 0;
+      for (auto n = first_new; n < dv.numNetSlots(); ++n) {
+        if (!dv.isNetAlive(n)) continue;
+        ++children;
+        check(tv.pinMaxFanoutLimit(dv.netDriverPin(n)) == 4 && dv.netPins(n).size() <= 5,
+              "OpenSTA child exceeds Liberty fanout four");
+      }
+      check(children >= min_children, "missing four-load branches");
+    };
+    {
+      ieco::EcoTransaction tx(dv);
+      check(opt::runRepairDesign(session, pe, scale, nullptr, repair).inserted_buffers > 0,
+            "RepairDesign failed feasible 16-sink split");
+      checkTree(4);
+      tx.rollback();
+    }
+    refresh();
+    auto makeUnconstrained = [&] {
+      for (auto name : {"s0", "s1"}) {
+        check(dv.disconnectPin(dv.findInstPin(dv.findInst(name), "Y")), "disconnect timed sinks");
+      }
+      refresh();
+    };
+    auto verifyHfn = [&](int loads, bool compact) {
+      ieco::EcoTransaction tx(dv);
+      if (compact) makeUnconstrained();
+      if (loads > 16) addLoads(loads);
+      hfn.enable_two_tier_area_hfn = compact;
+      const auto result = opt::runSpatialHfnSynthesis(session, pe, hfn);
+      check(result.nets_rebuilt == 1 && result.compact_nets_rebuilt == compact,
+            "SpatialHFN failed feasible split with " + std::to_string(loads) + " sinks");
+      checkTree(loads / 4);
+      tx.rollback();
+      refresh();
+    };
+    verifyHfn(16, false);
+    verifyHfn(16, true);
+    {
+      // The same compact tree exceeds a one-buffer budget. Only OpenSTA owns
+      // this RC, so a placement estimate cannot restore it on rejection.
+      ieco::EcoTransaction tx(dv);
+      makeUnconstrained();
+      analysis::ParasiticEstimator empty(dv, tv);
+      ieco::NetRcTree tree;
+      tree.net = net;
+      tree.node_pins.push_back(dv.netDriverPin(net));
+      for (auto pin : dv.netPins(net)) {
+        if (pin == tree.node_pins.front()) continue;
+        tree.segments.push_back({0, static_cast<uint32_t>(tree.node_pins.size()), 500.0, 2e-15});
+        tree.node_pins.push_back(pin);
+      }
+      tree.node_cap_f.resize(tree.node_pins.size(), 0.0);
+      tv.setNetRcTree(tree);
+      tv.updateIncremental();
+      const auto sink = dv.findInstPin(dv.findInst("s0"), "A");
+      auto delay = [&] { return tv.elmoreDelay(sink, ieco::CornerMode::kLate, ieco::RiseFall::kRise); };
+      auto slew = [&] { return tv.pinSlew(sink, ieco::CornerMode::kLate, ieco::RiseFall::kRise); };
+      const auto before_delay = delay();
+      const auto before_slew = slew();
+      check(!empty.snapshotNetRc(net).had_rc && tv.hasNetRcTree(net) && before_delay > 0 &&
+                std::isfinite(before_slew) && before_slew > 0, "expected backend-only wire RC");
+      auto compact = hfn;
+      compact.enable_two_tier_area_hfn = true;
+      compact.max_buffers = 1;
+      const auto result = opt::runSpatialHfnSynthesis(session, empty, compact);
+      tv.updateIncremental();
+      check(result.buffers_inserted == 0 && dv.netPins(net).size() == 17 && tv.hasNetRcTree(net) &&
+                !empty.snapshotNetRc(net).had_rc && delay() == before_delay && slew() == before_slew,
+            "rejected compact tree changed backend-only delay or slew");
+      tx.rollback();
+      refresh();
+    }
+    verifyHfn(8192, false);
+    {
+      // Eight sinks meet the root limit. Only the wire-length rule requests buffering.
+      ieco::EcoTransaction tx(dv);
+      for (int i = 8; i < 16; ++i) {
+        const auto name = (i < 10 ? "s" : "extra_") + std::to_string(i);
+        check(dv.disconnectPin(dv.findInstPin(dv.findInst(name), "A")), "trim wire fixture");
+      }
+      refresh();
+      auto wire = repair;
+      wire.max_wire_length_m = 1e-6;
+      check(dv.netPins(net).size() == 9 &&
+                opt::runRepairDesign(session, pe, scale, nullptr, wire).inserted_buffers > 0,
+            "eight-load wire repair failed");
+      checkTree(2);
+      tx.rollback();
+    }
+    refresh();
+    auto single = repair;
+    single.max_fanout_override = 1;
+    check(opt::runRepairDesign(session, pe, scale, nullptr, single).inserted_buffers == 0 &&
+              dv.netPins(net).size() == 17, "repair override one permitted branching");
+    addLoads(64);
+    const auto late = tv.netTotalCap(net, ieco::CornerMode::kLate);
+    const auto early = tv.netTotalCap(net, ieco::CornerMode::kEarly);
+    check(tv.hasNetRcTree(net) && pe.snapshotNetRc(net).has_early_rc && late > early && early > 0,
+          "large net needs distinct RC corners");
+    hfn.max_buffers = 1;
+    for (bool compact : {false, true}) {
+      ieco::EcoTransaction tx(dv);
+      if (compact) makeUnconstrained();
+      hfn.enable_two_tier_area_hfn = compact;
+      check(opt::runSpatialHfnSynthesis(session, pe, hfn).buffers_inserted == 0 &&
+                dv.netPins(net).size() == 65 && tv.hasNetRcTree(net) &&
+                tv.netTotalCap(net, ieco::CornerMode::kLate) == late &&
+                tv.netTotalCap(net, ieco::CornerMode::kEarly) == early,
+            "rejected 64-sink tree lost timing RC");
+      tx.rollback();
+      refresh();
+    }
+    tv.setDesignMaxFanout(1);
+    hfn.max_buffers = 128;
+    check(opt::runRepairDesign(session, pe, scale, nullptr, repair).inserted_buffers == 0 &&
+              opt::runSpatialHfnSynthesis(session, pe, hfn).buffers_inserted == 0 &&
+              dv.netPins(net).size() == 65, "fanout one permitted branching");
+    session.flushAllAndDetach();
+  }
+  ecc_placeopt_native::resetData();
+  fs::remove_all(f.tmp_dir);
 }
 
 void testUnitComponents(const TestFixtures& f) {
@@ -2878,6 +3402,12 @@ int main() {
   try {
     testVgCudaBitExactParity();
     const auto f = setupFixtures("full");
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      testOpenStaResizeFanout();
+      testOpenStaResizeOutputs();
+      testOpenStaBufferingCeilings();
+    }
+    testBufferingCeilings(f);
     testUnitComponents(f);
     testUsefulSkewPolicies();
     if (ieco::TimingView::isOpenStaAvailable()) {

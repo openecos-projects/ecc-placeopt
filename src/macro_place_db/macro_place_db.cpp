@@ -223,6 +223,8 @@ void MacroPlaceDB::initialize_from_rawdb(PlaceOptConfig& cfg, const python_inter
   pin_direct = db.pin_direct;
   node_x.assign(db.node_x.begin(), db.node_x.end());
   node_y.assign(db.node_y.begin(), db.node_y.end());
+  unscaled_node_x_.assign(db.node_x.begin(), db.node_x.end());
+  unscaled_node_y_.assign(db.node_y.begin(), db.node_y.end());
   node_size_x.assign(db.node_size_x.begin(), db.node_size_x.end());
   node_size_y.assign(db.node_size_y.begin(), db.node_size_y.end());
   node_is_hard_macro = db.node_is_hard_macro;
@@ -418,8 +420,15 @@ void MacroPlaceDB::update_macros(PlaceOptConfig& cfg) {
     for (int64_t m : movable_macro_idx) {
       node_size_x[m] = static_cast<Real>(node_size_x[m] + 2 * halo_x);
       node_size_y[m] = static_cast<Real>(node_size_y[m] + 2 * halo_y);
-      node_x[m] = static_cast<Real>(node_x[m] - halo_x);
-      node_y[m] = static_cast<Real>(node_y[m] - halo_y);
+      if (static_cast<std::size_t>(m) < unscaled_node_x_.size()) {
+        unscaled_node_x_[m] -= halo_x;
+        unscaled_node_y_[m] -= halo_y;
+        node_x[m] = static_cast<Real>(unscaled_node_x_[m]);
+        node_y[m] = static_cast<Real>(unscaled_node_y_[m]);
+      } else {
+        node_x[m] = static_cast<Real>(node_x[m] - halo_x);
+        node_y[m] = static_cast<Real>(node_y[m] - halo_y);
+      }
     }
     for (std::size_t p = 0; p < pin2node_map.size(); ++p) {
       if (movable_macro_pins[p]) {
@@ -435,8 +444,15 @@ void MacroPlaceDB::update_macros(PlaceOptConfig& cfg) {
       const int64_t m = movable_macro_idx[k];
       node_size_x[m] = static_cast<Real>(node_size_x[m] + (is_pin_lower_x[k] * pin_halo_x + is_pin_upper_x[k] * pin_halo_x));
       node_size_y[m] = static_cast<Real>(node_size_y[m] + (is_pin_lower_y[k] * pin_halo_y + is_pin_upper_y[k] * pin_halo_y));
-      node_x[m] = static_cast<Real>(node_x[m] - is_pin_lower_x[k] * pin_halo_x);
-      node_y[m] = static_cast<Real>(node_y[m] - is_pin_lower_y[k] * pin_halo_y);
+      if (static_cast<std::size_t>(m) < unscaled_node_x_.size()) {
+        unscaled_node_x_[m] -= is_pin_lower_x[k] * pin_halo_x;
+        unscaled_node_y_[m] -= is_pin_lower_y[k] * pin_halo_y;
+        node_x[m] = static_cast<Real>(unscaled_node_x_[m]);
+        node_y[m] = static_cast<Real>(unscaled_node_y_[m]);
+      } else {
+        node_x[m] = static_cast<Real>(node_x[m] - is_pin_lower_x[k] * pin_halo_x);
+        node_y[m] = static_cast<Real>(node_y[m] - is_pin_lower_y[k] * pin_halo_y);
+      }
     }
     // pin_offset[movable_macro_pins] += is_pin_lower[np.where(macro_pin_list ==
     // movable_macro_idx[:, None])[0]] * halo: the selected pins (pin-id order)
@@ -515,14 +531,26 @@ void MacroPlaceDB::set_routing_info(const std::string& route_file) {
 }
 
 void MacroPlaceDB::scale(double shift_x, double shift_y, double scale_factor) {
-  // NumPy casts the Python float scalars to the float32 array dtype.
-  const Real sx = static_cast<Real>(shift_x), sy = static_cast<Real>(shift_y), sf = static_cast<Real>(scale_factor);
-  for (auto& v : node_x) v = (v - sx) * sf;
-  for (auto& v : node_y) v = (v - sy) * sf;
-  for (auto& v : node_size_x) v *= sf;
-  for (auto& v : node_size_y) v *= sf;
-  for (auto& v : pin_offset_x) v *= sf;
-  for (auto& v : pin_offset_y) v *= sf;
+  // Compute shifted/scaled coordinates in double before narrowing to float32
+  // so large dies (> 2^24 DBU) do not suffer catastrophic cancellation or ULP
+  // drift during (coord - shift) * scale_factor.
+  const Real sf = static_cast<Real>(scale_factor);
+  for (std::size_t i = 0; i < node_x.size(); ++i) {
+    const double vx = (i < unscaled_node_x_.size()) ? unscaled_node_x_[i] : static_cast<double>(node_x[i]);
+    node_x[i] = static_cast<Real>((vx - shift_x) * scale_factor);
+  }
+  for (std::size_t i = 0; i < node_y.size(); ++i) {
+    const double vy = (i < unscaled_node_y_.size()) ? unscaled_node_y_[i] : static_cast<double>(node_y[i]);
+    node_y[i] = static_cast<Real>((vy - shift_y) * scale_factor);
+  }
+  unscaled_node_x_.clear();
+  unscaled_node_x_.shrink_to_fit();
+  unscaled_node_y_.clear();
+  unscaled_node_y_.shrink_to_fit();
+  for (auto& v : node_size_x) v = static_cast<Real>(static_cast<double>(v) * scale_factor);
+  for (auto& v : node_size_y) v = static_cast<Real>(static_cast<double>(v) * scale_factor);
+  for (auto& v : pin_offset_x) v = static_cast<Real>(static_cast<double>(v) * scale_factor);
+  for (auto& v : pin_offset_y) v = static_cast<Real>(static_cast<double>(v) * scale_factor);
   if (timing && sf != timing_scale_factor_) {
     timing->scale(sf / timing_scale_factor_);
     timing_scale_factor_ = sf;
@@ -544,24 +572,54 @@ void MacroPlaceDB::scale(double shift_x, double shift_y, double scale_factor) {
   routing_H *= scale_factor;
   for (auto& v : macro_util_V) v *= sf;
   for (auto& v : macro_util_H) v *= sf;
-  // box_shift_factor = [sx, sy, sx, sy] in rows.dtype
-  auto shift_boxes = [&](std::vector<Real>& boxes) {
-    for (std::size_t i = 0; i < boxes.size(); ++i) boxes[i] = (boxes[i] - ((i % 2) == 0 ? sx : sy)) * sf;
-  };
-  shift_boxes(rows);
-  total_space_area *= scale_factor * scale_factor;
-  shift_boxes(flat_region_boxes);
-  for (auto* boxes : {&m2_pg_rail_boxes, &m2_pg_rail_density_boxes}) {
-    for (std::size_t i = 0; i < boxes->size(); i += 4) {
-      Real* b = boxes->data() + i;
-      const Real w = b[2] - b[0];
-      const Real h = b[3] - b[1];
-      b[0] = (b[0] - sx) * sf;
-      b[1] = (b[1] - sy) * sf;
-      b[2] = b[0] + w * sf;
-      b[3] = b[1] + h * sf;
+  auto shift_boxes = [&](std::vector<Real>& boxes, const std::vector<python_interface::PlaceDB::Rect>* raw_rects) {
+    if (raw_rects != nullptr && raw_rects->size() * 4 == boxes.size()) {
+      for (std::size_t r = 0; r < raw_rects->size(); ++r) {
+        const auto& rect = (*raw_rects)[r];
+        boxes[4 * r + 0] = static_cast<Real>((static_cast<double>(rect[0]) - shift_x) * scale_factor);
+        boxes[4 * r + 1] = static_cast<Real>((static_cast<double>(rect[1]) - shift_y) * scale_factor);
+        boxes[4 * r + 2] = static_cast<Real>((static_cast<double>(rect[2]) - shift_x) * scale_factor);
+        boxes[4 * r + 3] = static_cast<Real>((static_cast<double>(rect[3]) - shift_y) * scale_factor);
+      }
+    } else {
+      for (std::size_t i = 0; i < boxes.size(); ++i) {
+        const double shift = (i % 2) == 0 ? shift_x : shift_y;
+        boxes[i] = static_cast<Real>((static_cast<double>(boxes[i]) - shift) * scale_factor);
+      }
     }
-  }
+  };
+  shift_boxes(rows, rawdb_ ? &rawdb_->rows : nullptr);
+  total_space_area *= scale_factor * scale_factor;
+  shift_boxes(flat_region_boxes, rawdb_ ? &rawdb_->flat_region_boxes : nullptr);
+  auto shift_pg_boxes = [&](std::vector<Real>& boxes, const std::vector<python_interface::PlaceDB::Rect>* raw_rects) {
+    if (raw_rects != nullptr && raw_rects->size() * 4 == boxes.size()) {
+      for (std::size_t r = 0; r < raw_rects->size(); ++r) {
+        const auto& rect = (*raw_rects)[r];
+        const double x0 = (static_cast<double>(rect[0]) - shift_x) * scale_factor;
+        const double y0 = (static_cast<double>(rect[1]) - shift_y) * scale_factor;
+        const double w = static_cast<double>(rect[2] - rect[0]) * scale_factor;
+        const double h = static_cast<double>(rect[3] - rect[1]) * scale_factor;
+        boxes[4 * r + 0] = static_cast<Real>(x0);
+        boxes[4 * r + 1] = static_cast<Real>(y0);
+        boxes[4 * r + 2] = static_cast<Real>(x0 + w);
+        boxes[4 * r + 3] = static_cast<Real>(y0 + h);
+      }
+    } else {
+      for (std::size_t i = 0; i < boxes.size(); i += 4) {
+        Real* b = boxes.data() + i;
+        const double x0 = (static_cast<double>(b[0]) - shift_x) * scale_factor;
+        const double y0 = (static_cast<double>(b[1]) - shift_y) * scale_factor;
+        const double w = (static_cast<double>(b[2]) - static_cast<double>(b[0])) * scale_factor;
+        const double h = (static_cast<double>(b[3]) - static_cast<double>(b[1])) * scale_factor;
+        b[0] = static_cast<Real>(x0);
+        b[1] = static_cast<Real>(y0);
+        b[2] = static_cast<Real>(x0 + w);
+        b[3] = static_cast<Real>(y0 + h);
+      }
+    }
+  };
+  shift_pg_boxes(m2_pg_rail_boxes, rawdb_ ? &rawdb_->m2_pg_rail_boxes : nullptr);
+  shift_pg_boxes(m2_pg_rail_density_boxes, rawdb_ ? &rawdb_->m2_pg_rail_density_boxes : nullptr);
 }
 
 void MacroPlaceDB::apply_cell_padding(PlaceOptConfig& cfg) {
@@ -1083,13 +1141,55 @@ void MacroPlaceDB::apply(const PlaceOptConfig& cfg, const std::vector<Real>& pos
   const int32_t nm = num_movable_nodes();
   std::copy(pos_x.begin(), pos_x.begin() + nm, node_x.begin());
   std::copy(pos_y.begin(), pos_y.begin() + nm, node_y.begin());
-  const Real unscale = static_cast<Real>(1.0 / cfg.geometry.scale_factor);
-  const Real sx = static_cast<Real>(cfg.geometry.shift_factor[0]);
-  const Real sy = static_cast<Real>(cfg.geometry.shift_factor[1]);
-  std::vector<float> x(nm), y(nm);
+  const double sf = cfg.geometry.scale_factor;
+  const double sx = cfg.geometry.shift_factor[0];
+  const double sy = cfg.geometry.shift_factor[1];
+  const bool use_exact_site_mult =
+      (origin_site_width > 0 && std::abs(sf - 1.0 / static_cast<double>(origin_site_width)) <= 1e-15);
+  const int64_t origin_xl = rawdb_ ? static_cast<int64_t>(rawdb_->xl) : std::llround(sx);
+  const int64_t origin_yl = rawdb_ ? static_cast<int64_t>(rawdb_->yl) : std::llround(sy);
+  const bool can_snap_grid = (sf != 1.0 && origin_site_width > 0 && origin_row_height > 0);
+  std::vector<double> x(nm), y(nm);
   for (int32_t i = 0; i < nm; ++i) {
-    x[i] = static_cast<float>(static_cast<int64_t>(std::nearbyint(node_x[i] * unscale + sx)));
-    y[i] = static_cast<float>(static_cast<int64_t>(std::nearbyint(node_y[i] * unscale + sy)));
+    const double raw_x = use_exact_site_mult
+                             ? (static_cast<double>(node_x[i]) * static_cast<double>(origin_site_width) + sx)
+                             : (static_cast<double>(node_x[i]) / sf + sx);
+    const double raw_y = use_exact_site_mult
+                             ? (static_cast<double>(node_y[i]) * static_cast<double>(origin_site_width) + sy)
+                             : (static_cast<double>(node_y[i]) / sf + sy);
+    if (!std::isfinite(raw_x) || !std::isfinite(raw_y)) {
+      x[i] = raw_x;
+      y[i] = raw_y;
+      continue;
+    }
+    int64_t rx = std::llround(raw_x);
+    int64_t ry = std::llround(raw_y);
+    const bool is_macro = (static_cast<std::size_t>(i) < movable_macro_mask.size() && movable_macro_mask[i])
+                          || (static_cast<std::size_t>(i) < node_is_hard_macro.size() && node_is_hard_macro[i]);
+    if (can_snap_grid && !is_macro) {
+      const int64_t snapped_x =
+          origin_xl
+          + std::llround(static_cast<double>(rx - origin_xl) / static_cast<double>(origin_site_width))
+                * static_cast<int64_t>(origin_site_width);
+      const int64_t snapped_y =
+          origin_yl
+          + std::llround(static_cast<double>(ry - origin_yl) / static_cast<double>(origin_row_height))
+                * static_cast<int64_t>(origin_row_height);
+      const int64_t tol_x = std::min<int64_t>(
+          std::max<int64_t>(2, static_cast<int64_t>(std::ceil(4e-7 * std::abs(static_cast<double>(rx - origin_xl))))),
+          std::max<int64_t>(1, origin_site_width / 4));
+      const int64_t tol_y = std::min<int64_t>(
+          std::max<int64_t>(2, static_cast<int64_t>(std::ceil(4e-7 * std::abs(static_cast<double>(ry - origin_yl))))),
+          std::max<int64_t>(1, origin_row_height / 4));
+      if (cfg.gp.legalize_flag || std::abs(rx - snapped_x) <= tol_x) {
+        rx = snapped_x;
+      }
+      if (cfg.gp.legalize_flag || std::abs(ry - snapped_y) <= tol_y) {
+        ry = snapped_y;
+      }
+    }
+    x[i] = static_cast<double>(rx);
+    y[i] = static_cast<double>(ry);
   }
   if (placement_sizing_mode_ != PlacementSizingMode::PlaceOnly) {
     if (!timing) unsupported("sizing write-back without timing metadata");
@@ -1489,6 +1589,8 @@ Params::Json MacroPlaceDB::refresh_sizing_masters_in_place(PlaceOptConfig& cfg,
   node_master_names = rawdb.node_master_names;
   node_x.assign(rawdb.node_x.begin(), rawdb.node_x.end());
   node_y.assign(rawdb.node_y.begin(), rawdb.node_y.end());
+  unscaled_node_x_.assign(rawdb.node_x.begin(), rawdb.node_x.end());
+  unscaled_node_y_.assign(rawdb.node_y.begin(), rawdb.node_y.end());
   node_size_x.assign(rawdb.node_size_x.begin(), rawdb.node_size_x.end());
   node_size_y.assign(rawdb.node_size_y.begin(), rawdb.node_size_y.end());
   pin_offset_x.assign(rawdb.pin_offset_x.begin(), rawdb.pin_offset_x.end());

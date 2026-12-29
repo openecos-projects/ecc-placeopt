@@ -102,7 +102,9 @@ void distributeBlanks2BinsCPU(
         blank.yl = by;
         blank.yh = by + row_height;
 
-        bin_blanks.at(blank_bin_id).push_back(blank);
+        if (blank.xh > blank.xl) {
+          bin_blanks.at(blank_bin_id).push_back(blank);
+        }
       }
 
       const std::vector<int>& cells = bin_fixed_cells.at(i);
@@ -122,30 +124,51 @@ void distributeBlanks2BinsCPU(
           {
             if (node_xl <= blank.xl && node_xh >= blank.xh)  // erase
             {
-              bin_blanks.at(blank_bin_id)
-                  .erase(bin_blanks.at(blank_bin_id).begin() + bi);
+              blanks.erase(blanks.begin() + bi);
               --bi;
               break;
             } else if (node_xl <= blank.xl)  // one blank
             {
               blank.xl = ceilDiv((node_xh - xl), site_width) * site_width +
                          xl;                 // align blanks to sites
+              if (blank.xl >= blank.xh) {
+                blanks.erase(blanks.begin() + bi);
+                --bi;
+                break;
+              }
             } else if (node_xh >= blank.xh)  // one blank
             {
               blank.xh = floorDiv((node_xl - xl), site_width) * site_width +
                          xl;  // align blanks to sites
+              if (blank.xl >= blank.xh) {
+                blanks.erase(blanks.begin() + bi);
+                --bi;
+                break;
+              }
             } else            // two blanks
             {
-              Blank<T> new_blank = blank;
-              blank.xh = floorDiv((node_xl - xl), site_width) * site_width +
-                         xl;  // align blanks to sites
-              new_blank.xl = floorDiv((node_xh - xl), site_width) * site_width +
-                             xl;  // align blanks to sites
-              bin_blanks.at(blank_bin_id)
-                  .insert(bin_blanks.at(blank_bin_id).begin() + bi + 1,
-                          new_blank);
-              --bi;
-              break;
+              T left_xh = floorDiv((node_xl - xl), site_width) * site_width +
+                          xl;  // align left blank right edge to sites
+              T right_xl = ceilDiv((node_xh - xl), site_width) * site_width +
+                           xl;  // align right blank left edge to sites
+              const bool has_left = (left_xh > blank.xl);
+              const bool has_right = (right_xl < blank.xh);
+              if (has_left && has_right) {
+                Blank<T> new_blank = blank;
+                blank.xh = left_xh;
+                new_blank.xl = right_xl;
+                blanks.insert(blanks.begin() + bi + 1, new_blank);
+                --bi;
+                break;
+              } else if (has_left) {
+                blank.xh = left_xh;
+              } else if (has_right) {
+                blank.xl = right_xl;
+              } else {
+                blanks.erase(blanks.begin() + bi);
+                --bi;
+                break;
+              }
             }
           }
         }

@@ -264,6 +264,7 @@ class MacroPlaceDB {
   void apply_cell_padding(PlaceOptConfig& cfg);
   PlacementSizingMode placement_sizing_mode_ = PlacementSizingMode::PlaceOnly;
   std::vector<int32_t> native_cell_ids_;
+  std::vector<double> unscaled_node_x_, unscaled_node_y_;
   const python_interface::PlaceDB* rawdb_ = nullptr;
   python_interface::PlaceDB* mutable_rawdb_ = nullptr;
   const python_interface::PlaceDBTiming* rawdb_timing_ = nullptr;

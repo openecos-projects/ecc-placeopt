@@ -89,8 +89,8 @@ void independentSetMatchingCPULauncher(DetailedPlaceDB<T> db, int batch_size,
   state.node2bin_map.resize(db.num_movable_nodes);
   // make_bin2node_map(db, db.x, db.y, db.node_size_x, db.node_size_y, state);
   construct_spaces(db, db.x, db.y, state.spaces, state.num_threads);
-  state.grid_size = ceil_power2(std::max(db.num_bins_x, db.num_bins_y) / 8);
-  state.max_diamond_search_sequence = state.grid_size * state.grid_size / 2;
+  state.grid_size = std::max(2, ceil_power2(std::max(db.num_bins_x, db.num_bins_y) / 8));
+  state.max_diamond_search_sequence = std::max(1, state.grid_size * state.grid_size / 2);
   dreamplacePrint(kINFO, "diamond search grid size %d, sequence length %d\n",
                   state.grid_size, state.max_diamond_search_sequence);
 
@@ -103,6 +103,9 @@ void independentSetMatchingCPULauncher(DetailedPlaceDB<T> db, int batch_size,
   state.num_selected_markers.assign(db.num_movable_nodes, 0);
   state.search_grids =
       diamond_search_sequence(state.grid_size, state.grid_size);
+  state.max_diamond_search_sequence = std::min<int>(
+      state.max_diamond_search_sequence,
+      static_cast<int>(state.search_grids.size()));
 
   state.cost_matrices.resize(state.batch_size);
   state.solutions.resize(state.batch_size);
@@ -241,14 +244,18 @@ void independentSetMatchingCPULauncher(DetailedPlaceDB<T> db, int batch_size,
           state.num_moved += 1;
         }
       }
+      const double delta_pct =
+          (hpwls.at(0) != 0) ? ((hpwls.at(iter + 1) - hpwls.at(0)) / hpwls.at(0) * 100.0) : 0.0;
+      const double moved_pct =
+          (db.num_movable_nodes > 0) ? (state.num_moved / static_cast<double>(db.num_movable_nodes) * 100.0) : 0.0;
       dreamplacePrint(
           kINFO,
           "iteration %d, target hpwl %g, delta %g(%g%%), solved %d sets, moved "
           "%g%% cells, runtime %g ms\n",
           iter, hpwls.at(iter + 1), hpwls.at(iter + 1) - hpwls.at(0),
-          (hpwls.at(iter + 1) - hpwls.at(0)) / hpwls.at(0) * 100,
+          delta_pct,
           num_independent_sets,
-          state.num_moved / (double)db.num_movable_nodes * 100,
+          moved_pct,
           CPUTimer::getTimerPeriod() * (iter_timer_stop - iter_timer_start));
     }
 

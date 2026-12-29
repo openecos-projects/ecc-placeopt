@@ -197,12 +197,17 @@ bool overlapCheck(const T* node_size_x, const T* node_size_y, const T* x,
   // sort cells within rows
   for (int i = 0; i < num_rows; ++i) {
     auto& nodes_in_row = row_nodes.at(i);
-    // using left edge
+    // using left edge; tie-break by wider cell first so a containing fixed
+    // cell precedes narrower ones at the same left edge.
     std::sort(nodes_in_row.begin(), nodes_in_row.end(),
               [&](int node_id1, int node_id2) {
                 T x1 = getXL(node_id1);
                 T x2 = getXL(node_id2);
-                return x1 < x2 || (x1 == x2 && (node_id1 < node_id2));
+                if (x1 != x2) return x1 < x2;
+                T w1 = getXH(node_id1) - x1;
+                T w2 = getXH(node_id2) - x2;
+                if (w1 != w2) return w1 > w2;
+                return node_id1 < node_id2;
               });
     // After sorting by left edge,
     // there is a special case for fixed cells where
@@ -212,20 +217,19 @@ bool overlapCheck(const T* node_size_x, const T* node_size_y, const T* x,
     if (!nodes_in_row.empty()) {
       std::vector<int> tmp_nodes;
       tmp_nodes.reserve(nodes_in_row.size());
-      tmp_nodes.push_back(nodes_in_row.front());
-      for (int j = 1, je = nodes_in_row.size(); j < je; ++j) {
-        int node_id1 = nodes_in_row.at(j - 1);
-        int node_id2 = nodes_in_row.at(j);
-        // two fixed cells
-        if (node_id1 >= num_movable_nodes && node_id2 >= num_movable_nodes) {
-          T xh1 = getXH(node_id1);
-          T xh2 = getXH(node_id2);
-          if (xh1 < xh2) {
-            tmp_nodes.push_back(node_id2);
+      int last_fixed_id = -1;
+      T last_fixed_xh = 0;
+      for (int j = 0, je = nodes_in_row.size(); j < je; ++j) {
+        int node_id = nodes_in_row.at(j);
+        if (node_id >= num_movable_nodes) {
+          T xh_cur = getXH(node_id);
+          if (last_fixed_id >= 0 && last_fixed_xh >= xh_cur) {
+            continue;
           }
-        } else {
-          tmp_nodes.push_back(node_id2);
+          last_fixed_id = node_id;
+          last_fixed_xh = xh_cur;
         }
+        tmp_nodes.push_back(node_id);
       }
       nodes_in_row.swap(tmp_nodes);
     }
@@ -237,34 +241,52 @@ bool overlapCheck(const T* node_size_x, const T* node_size_y, const T* x,
     return (scale_factor == 1.0)? value : std::round(value / scale_factor); 
   };
   for (int i = 0; i < num_rows; ++i) {
+    int max_fixed_id = -1;
+    T max_fixed_xh = 0;
+    int max_movable_id = -1;
+    T max_movable_xh = 0;
+    auto checkPair = [&](int prev_node_id, int node_id) {
+      T prev_xl = getXL(prev_node_id);
+      T prev_yl = getYL(prev_node_id);
+      T prev_xh = getXH(prev_node_id);
+      T prev_yh = getYH(prev_node_id);
+      T cur_xl = getXL(node_id);
+      T cur_yl = getYL(node_id);
+      T cur_xh = getXH(node_id);
+      T cur_yh = getYH(node_id);
+      if (scaleBack2Integer(prev_xh) > scaleBack2Integer(cur_xl)) {
+        dreamplacePrint(
+            kERROR,
+            "row %d (%g, %g), overlap node %d (%g, %g, %g, %g) with "
+            "node %d (%g, %g, %g, %g), gap %g\n",
+            i, yl + i * row_height, yl + (i + 1) * row_height, prev_node_id,
+            prev_xl, prev_yl, prev_xh, prev_yh, node_id, cur_xl, cur_yl,
+            cur_xh, cur_yh,
+            prev_xh - cur_xl);
+        legal_flag = false;
+      }
+    };
     for (unsigned int j = 0; j < row_nodes.at(i).size(); ++j) {
-      if (j > 0) {
-        int node_id = row_nodes[i][j];
-        int prev_node_id = row_nodes[i][j - 1];
-
-        if (node_id < num_movable_nodes ||
-            prev_node_id < num_movable_nodes)  // ignore two fixed nodes
-        {
-          T prev_xl = getXL(prev_node_id);
-          T prev_yl = getYL(prev_node_id);
-          T prev_xh = getXH(prev_node_id);
-          T prev_yh = getYH(prev_node_id);
-          T cur_xl = getXL(node_id);
-          T cur_yl = getYL(node_id);
-          T cur_xh = getXH(node_id);
-          T cur_yh = getYH(node_id);
-          // detect overlap
-          if (scaleBack2Integer(prev_xh) > scaleBack2Integer(cur_xl)) {
-            dreamplacePrint(
-                kERROR,
-                "row %d (%g, %g), overlap node %d (%g, %g, %g, %g) with "
-                "node %d (%g, %g, %g, %g), gap %g\n",
-                i, yl + i * row_height, yl + (i + 1) * row_height, prev_node_id,
-                prev_xl, prev_yl, prev_xh, prev_yh, node_id, cur_xl, cur_yl,
-                cur_xh, cur_yh, 
-                prev_xh - cur_xl);
-            legal_flag = false;
-          }
+      int node_id = row_nodes[i][j];
+      T cur_xh = getXH(node_id);
+      if (node_id < num_movable_nodes) {
+        if (max_fixed_id >= 0) {
+          checkPair(max_fixed_id, node_id);
+        }
+        if (max_movable_id >= 0) {
+          checkPair(max_movable_id, node_id);
+        }
+        if (max_movable_id < 0 || cur_xh > max_movable_xh) {
+          max_movable_id = node_id;
+          max_movable_xh = cur_xh;
+        }
+      } else {
+        if (max_movable_id >= 0) {
+          checkPair(max_movable_id, node_id);
+        }
+        if (max_fixed_id < 0 || cur_xh > max_fixed_xh) {
+          max_fixed_id = node_id;
+          max_fixed_xh = cur_xh;
         }
       }
     }

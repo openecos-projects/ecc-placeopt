@@ -41,12 +41,18 @@ void make_row2node_map(const DetailedPlaceDBType& db, const typename DetailedPla
     for (int i = 0; i < db.num_sites_y; ++i)
     {
         auto& row2nodes = row2node_map[i];
-        // sort cells within rows according to left edges 
+        // sort cells within rows according to left edges; tie-break by wider
+        // cell first so a containing fixed cell precedes narrower ones at the
+        // same left edge.
         std::sort(row2nodes.begin(), row2nodes.end(), 
                 [&] (int node_id1, int node_id2) {
                     typename DetailedPlaceDBType::type x1 = vx[node_id1];
                     typename DetailedPlaceDBType::type x2 = vx[node_id2];
-                    return x1 < x2 || (x1 == x2 && node_id1 < node_id2);
+                    if (x1 != x2) return x1 < x2;
+                    typename DetailedPlaceDBType::type w1 = db.node_size_x[node_id1];
+                    typename DetailedPlaceDBType::type w2 = db.node_size_x[node_id2];
+                    if (w1 != w2) return w1 > w2;
+                    return node_id1 < node_id2;
                 });
         // After sorting by left edge, 
         // there is a special case for fixed cells where 
@@ -57,30 +63,22 @@ void make_row2node_map(const DetailedPlaceDBType& db, const typename DetailedPla
         {
             std::vector<int> tmp_nodes; 
             tmp_nodes.reserve(row2nodes.size());
-            tmp_nodes.push_back(row2nodes.front()); 
-            for (int j = 1, je = row2nodes.size(); j < je; ++j)
+            int last_fixed_id = -1;
+            typename DetailedPlaceDBType::type last_fixed_xh = 0;
+            for (int j = 0, je = row2nodes.size(); j < je; ++j)
             {
-                int node_id1 = row2nodes.at(j-1);
-                int node_id2 = row2nodes.at(j);
-                // two fixed cells 
-                if (node_id1 >= db.num_movable_nodes && node_id2 >= db.num_movable_nodes)
+                int node_id = row2nodes.at(j);
+                if (node_id >= db.num_movable_nodes)
                 {
-                    typename DetailedPlaceDBType::type xl1 = vx[node_id1]; 
-                    typename DetailedPlaceDBType::type xl2 = vx[node_id2];
-                    typename DetailedPlaceDBType::type width1 = db.node_size_x[node_id1]; 
-                    typename DetailedPlaceDBType::type width2 = db.node_size_x[node_id2]; 
-                    typename DetailedPlaceDBType::type xh1 = xl1 + width1; 
-                    typename DetailedPlaceDBType::type xh2 = xl2 + width2; 
-                    // only collect node_id2 if its right edge is righter than node_id1 
-                    if (xh1 < xh2)
+                    typename DetailedPlaceDBType::type xh_cur = vx[node_id] + db.node_size_x[node_id];
+                    if (last_fixed_id >= 0 && last_fixed_xh >= xh_cur)
                     {
-                        tmp_nodes.push_back(node_id2);
+                        continue;
                     }
+                    last_fixed_id = node_id;
+                    last_fixed_xh = xh_cur;
                 }
-                else 
-                {
-                    tmp_nodes.push_back(node_id2);
-                }
+                tmp_nodes.push_back(node_id);
             }
             row2nodes.swap(tmp_nodes);
 

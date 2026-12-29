@@ -376,6 +376,14 @@ add_test(NAME no_python_runtime_row_parity_pin_flip
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_row_parity_pin_flip>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
 
+add_executable(test_lgdp_p0_bugfixes ops/test_lgdp_p0_bugfixes.cpp)
+target_link_libraries(test_lgdp_p0_bugfixes PRIVATE ecc_placeopt_core)
+set_target_properties(test_lgdp_p0_bugfixes PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME lgdp_p0_bugfixes COMMAND test_lgdp_p0_bugfixes)
+add_test(NAME no_python_runtime_lgdp_p0_bugfixes
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_lgdp_p0_bugfixes>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 add_executable(test_global_swap_serial_parity ops/test_global_swap_serial_parity.cpp)
 target_include_directories(test_global_swap_serial_parity PRIVATE ${PROJECT_SOURCE_DIR}/src/ops)
 target_link_libraries(test_global_swap_serial_parity PRIVATE global_swap_cpp)

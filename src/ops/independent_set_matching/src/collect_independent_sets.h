@@ -545,16 +545,17 @@ int collect_independent_sets(const DetailedPlaceDBType& db, IndependentSetMatchi
         independent_set.clear();
     }
 
-	int num_independent_sets = partitioning_diamond(db, state);
-	//int num_independent_sets = partitioning_kmeans(db, state);
-	//int num_independent_sets = partitioning_parallel(db, state);
+	(void)partitioning_diamond(db, state);
+	//(void)partitioning_kmeans(db, state);
+	//(void)partitioning_parallel(db, state);
 
     // sort sets according to large to small 
     std::sort(state.independent_sets.begin(), state.independent_sets.end(), 
             [&](const std::vector<int>& s1, const std::vector<int>& s2){
             return s1.size() > s2.size(); 
             });
-    // clean small sets 
+    // clean small sets and count surviving sets
+    int num_independent_sets = 0;
     for (int i = 0; i < (int)state.independent_sets.size(); ++i)
     {
         if (i >= state.batch_size || state.independent_sets.at(i).size() < 3U)
@@ -563,7 +564,7 @@ int collect_independent_sets(const DetailedPlaceDBType& db, IndependentSetMatchi
         }
         else 
         {
-            num_independent_sets = i; 
+            num_independent_sets = i + 1; 
         }
     }
 	// shrink large sets 
@@ -596,8 +597,9 @@ int collect_independent_sets(const DetailedPlaceDBType& db, IndependentSetMatchi
         avg_set_size += state.independent_sets.at(i).size();
         max_set_size = std::max(max_set_size, (int)state.independent_sets.at(i).size());
     }
+    const int avg_set_sz = (num_independent_sets > 0) ? (avg_set_size / num_independent_sets) : 0;
     dreamplacePrint(kDEBUG, "%d sets, average set size %d, max set size %d\n", 
-            num_independent_sets, avg_set_size/num_independent_sets, max_set_size);
+            num_independent_sets, avg_set_sz, max_set_size);
 
 #ifdef DEBUG
     dreamplacePrint(kDEBUG, "#sizes = %lu, actual %d\n", size2id_map.size(), num_independent_sets);

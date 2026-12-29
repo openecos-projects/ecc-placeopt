@@ -172,7 +172,10 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
                      ? eval.abacus()
                      : nullptr;
 
-  const auto before_m = timing.globalMetrics();
+  const auto before_det = timing.globalMetricsDetailed();
+  const auto& before_m = before_det.metrics;
+  const float before_raw_hold =
+      std::isfinite(before_det.raw_hold_wns) ? before_det.raw_hold_wns : before_m.hold_wns;
   const bool check_raw_wns = (before_m.setup_wns >= 0.0f || stage_wns_floor_s >= 0.0f);
   const float before_raw_wns =
       check_raw_wns ? queryUnclampedSetupWns(timing, before_m.setup_wns) : before_m.setup_wns;
@@ -180,7 +183,9 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
   const bool check_r2r_wns =
       std::isfinite(before_r2r_wns) && std::isfinite(stage_r2r_wns_floor_s);
   const float hold_floor =
-      std::max(stage_hold_floor_s, std::min(before_m.hold_wns, 0.0f)) - 2e-12f;
+      std::max(stage_hold_floor_s,
+               detail::computeAreaRecoveryHoldFloor(before_raw_hold, opts.hold_margin_s)) -
+      1.5e-12f;
   const int64_t row_h = std::max<int64_t>(1, design.rowHeightDbu());
   const int64_t max_disp_limit = rv.isAttached() ? (row_h * 10) : (row_h * 16);
   const int64_t small_disp_thresh = static_cast<int64_t>(std::max(1, design.siteWidthDbu())) * 2;
@@ -345,7 +350,10 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
   }
 
   timing.updateIncremental();
-  const auto after_m = timing.globalMetrics();
+  const auto after_det = timing.globalMetricsDetailed();
+  const auto& after_m = after_det.metrics;
+  const float after_raw_hold =
+      std::isfinite(after_det.raw_hold_wns) ? after_det.raw_hold_wns : after_m.hold_wns;
   const float wave_wns_tol = std::max(opts.wns_tolerance_s, 0.5e-12f);
   const float stage_wns_tol = std::max(opts.wns_tolerance_s * 2.0f, 1.5e-12f);
   const float wave_tns_tol = std::max(opts.tns_tolerance_s, 5e-12f);
@@ -365,7 +373,10 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
                         (after_r2r_wns >= stage_r2r_wns_floor_s - stage_wns_tol)));
   const bool tns_ok = (after_m.setup_tns >= before_m.setup_tns - wave_tns_tol) &&
                       (after_m.setup_tns >= stage_tns_floor_s - stage_tns_tol);
-  const bool hold_ok = !check_hold || after_m.hold_wns >= hold_floor;
+  const bool hold_sign_ok = (before_m.hold_wns < 0.0f)
+                                ? (after_m.hold_wns >= before_m.hold_wns - 1.5e-12f)
+                                : (after_m.hold_wns >= 0.0f);
+  const bool hold_ok = !check_hold || (hold_sign_ok && after_raw_hold >= hold_floor);
   const auto drv_analysis = drv_tracker.analyzeCulprits(design, timing, /*existing_ratio_tol=*/1e-5f);
   const bool drv_ok = drv_analysis.culprits.empty();
 
@@ -452,7 +463,10 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
   auto& rv = eval.routing();
   auto* abacus = (eval.abacus() && eval.abacus()->active()) ? eval.abacus() : nullptr;
 
-  const auto before_m = timing.globalMetrics();
+  const auto before_det = timing.globalMetricsDetailed();
+  const auto& before_m = before_det.metrics;
+  const float before_raw_hold =
+      std::isfinite(before_det.raw_hold_wns) ? before_det.raw_hold_wns : before_m.hold_wns;
   const bool check_raw_wns = (before_m.setup_wns >= 0.0f || stage_wns_floor_s >= 0.0f);
   const float before_raw_wns =
       check_raw_wns ? queryUnclampedSetupWns(timing, before_m.setup_wns) : before_m.setup_wns;
@@ -460,7 +474,9 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
   const bool check_r2r_wns =
       std::isfinite(before_r2r_wns) && std::isfinite(stage_r2r_wns_floor_s);
   const float hold_floor =
-      std::max(stage_hold_floor_s, std::min(before_m.hold_wns, 0.0f)) - 2e-12f;
+      std::max(stage_hold_floor_s,
+               detail::computeAreaRecoveryHoldFloor(before_raw_hold, opts.hold_margin_s)) -
+      1.5e-12f;
 
   std::unordered_map<ieco::NetId, analysis::SavedNetRc> orig_rcs;
   std::unordered_map<ieco::NetId, NetDrvState> pre_net_drv;
@@ -547,7 +563,10 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
     timing.markDirtyNet(surv);
   }
   timing.updateIncremental();
-  const auto after_m = timing.globalMetrics();
+  const auto after_det = timing.globalMetricsDetailed();
+  const auto& after_m = after_det.metrics;
+  const float after_raw_hold =
+      std::isfinite(after_det.raw_hold_wns) ? after_det.raw_hold_wns : after_m.hold_wns;
   const float wave_wns_tol = std::max(opts.wns_tolerance_s, 0.5e-12f);
   const float stage_wns_tol = std::max(opts.wns_tolerance_s * 2.0f, 1.5e-12f);
   const float wave_tns_tol = std::max(opts.tns_tolerance_s, 5e-12f);
@@ -567,7 +586,10 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
                         (after_r2r_wns >= stage_r2r_wns_floor_s - stage_wns_tol)));
   const bool tns_ok = (after_m.setup_tns >= before_m.setup_tns - wave_tns_tol) &&
                       (after_m.setup_tns >= stage_tns_floor_s - stage_tns_tol);
-  const bool hold_ok = !check_hold || after_m.hold_wns >= hold_floor;
+  const bool hold_sign_ok = (before_m.hold_wns < 0.0f)
+                                ? (after_m.hold_wns >= before_m.hold_wns - 1.5e-12f)
+                                : (after_m.hold_wns >= 0.0f);
+  const bool hold_ok = !check_hold || (hold_sign_ok && after_raw_hold >= hold_floor);
   const float p3_cushion = std::min(opts.drv_cushion, 0.65f);
   std::unordered_set<size_t> drv_culprits;
   std::unordered_set<size_t> sole_culprits;
@@ -951,14 +973,18 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
 
   res.area_before_um2 = computeTotalCellAreaUm2(design);
   timing.updateIncremental();
-  const auto before_m = timing.globalMetrics();
+  const auto before_det = timing.globalMetricsDetailed();
+  const auto& before_m = before_det.metrics;
+  const float before_raw_hold_s =
+      std::isfinite(before_det.raw_hold_wns) ? before_det.raw_hold_wns : before_m.hold_wns;
   res.wns_before_s = before_m.setup_wns;
   res.hold_wns_before_s = before_m.hold_wns;
   const bool setup_clean_ar = (before_m.setup_wns >= 0.0f);
   const float stage_wns_floor_s =
       setup_clean_ar ? queryUnclampedSetupWns(timing, before_m.setup_wns) : before_m.setup_wns;
   const float stage_tns_floor_s = before_m.setup_tns;
-  const float stage_hold_floor_s = std::min(before_m.hold_wns, 0.0f);
+  const float stage_hold_floor_s =
+      detail::computeAreaRecoveryHoldFloor(before_raw_hold_s, opts.hold_margin_s);
   const bool check_hold = timing.isPropagatedClock() && (opts.hold_margin_s > -0.5f);
 
   // Compute physical row/core utilization and clock period for dense-die anti-detour guards.
@@ -1223,16 +1249,20 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
             }
             if (abacus_ok) {
               const auto after = trial.evaluateTrial(watched, local_nets);
+              const float cone_hold_floor = detail::computeAreaRecoveryHoldFloor(
+                  base.cone_worst_hold_slack, opts.hold_margin_s);
               const bool local_hold_ok =
                   !check_hold ||
                   !(std::isfinite(base.cone_worst_hold_slack) &&
                     std::isfinite(after.cone_worst_hold_slack)) ||
-                  (after.cone_worst_hold_slack >=
-                   std::min(base.cone_worst_hold_slack, 0.0f) - 1e-12f);
+                  (after.cone_worst_hold_slack >= cone_hold_floor - 1e-12f &&
+                   (base.cone_worst_hold_slack < 0.0f || after.cone_worst_hold_slack >= 0.0f));
               const bool hold_ok =
                   !check_hold ||
                   (local_hold_ok &&
-                   after.global_hold_wns >= std::min(base.global_hold_wns, 0.0f) - 1e-12f);
+                   (base.global_hold_wns < 0.0f
+                        ? (after.global_hold_wns >= base.global_hold_wns - 1e-12f)
+                        : (after.global_hold_wns >= 0.0f)));
               const bool p1_risk_ok = detail::areaRecoveryDrvRiskNonWorsening(
                   base.totalLocalDrv(), after.totalLocalDrv(), base.worst_slew_ratio,
                   after.worst_slew_ratio, base.worst_cap_ratio, after.worst_cap_ratio,
@@ -1363,16 +1393,20 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
               const bool slack_ok = after.cone_worst_slack >= eff_slack_floor_s &&
                                     after.global_wns >= base.global_wns - opts.wns_tolerance_s &&
                                     after.global_tns >= base.global_tns - opts.tns_tolerance_s;
+              const float cone_hold_floor = detail::computeAreaRecoveryHoldFloor(
+                  base.cone_worst_hold_slack, opts.hold_margin_s);
               const bool local_hold_ok =
                   !check_hold ||
                   !(std::isfinite(base.cone_worst_hold_slack) &&
                     std::isfinite(after.cone_worst_hold_slack)) ||
-                  (after.cone_worst_hold_slack >=
-                   std::min(base.cone_worst_hold_slack, 0.0f) - 1e-12f);
+                  (after.cone_worst_hold_slack >= cone_hold_floor - 1e-12f &&
+                   (base.cone_worst_hold_slack < 0.0f || after.cone_worst_hold_slack >= 0.0f));
               const bool hold_ok =
                   !check_hold ||
                   (local_hold_ok &&
-                   after.global_hold_wns >= std::min(base.global_hold_wns, 0.0f) - 1e-12f);
+                   (base.global_hold_wns < 0.0f
+                        ? (after.global_hold_wns >= base.global_hold_wns - 1e-12f)
+                        : (after.global_hold_wns >= 0.0f)));
               trial_accept = drv_ok && slack_ok && hold_ok;
             }
           }
@@ -1516,16 +1550,20 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
           const bool slack_ok = after.cone_worst_slack >= eff_slack_floor_s &&
                                 after.global_wns >= base.global_wns - opts.wns_tolerance_s &&
                                 after.global_tns >= base.global_tns - opts.tns_tolerance_s;
+          const float cone_hold_floor = detail::computeAreaRecoveryHoldFloor(
+              base.cone_worst_hold_slack, opts.hold_margin_s);
           const bool local_hold_ok =
               !check_hold ||
               !(std::isfinite(base.cone_worst_hold_slack) &&
                 std::isfinite(after.cone_worst_hold_slack)) ||
-              (after.cone_worst_hold_slack >=
-               std::min(base.cone_worst_hold_slack, 0.0f) - 1e-12f);
+              (after.cone_worst_hold_slack >= cone_hold_floor - 1e-12f &&
+               (base.cone_worst_hold_slack < 0.0f || after.cone_worst_hold_slack >= 0.0f));
           const bool hold_ok =
               !check_hold ||
               (local_hold_ok &&
-               after.global_hold_wns >= std::min(base.global_hold_wns, 0.0f) - 1e-12f);
+               (base.global_hold_wns < 0.0f
+                    ? (after.global_hold_wns >= base.global_hold_wns - 1e-12f)
+                    : (after.global_hold_wns >= 0.0f)));
           trial_accept = drv_ok && slack_ok && hold_ok;
         }
       }

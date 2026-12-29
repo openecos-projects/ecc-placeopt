@@ -29,6 +29,7 @@ struct GrWaveGuardMetrics {
   double gr_overflow = 0.0;
   uint32_t drv_slew = 0;
   uint32_t drv_cap = 0;
+  double raw_hold_wns_ps = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct GrWaveGuardConfig {
@@ -100,6 +101,20 @@ inline double computePostGrWaveUtilCap(double opt_limit, double util_before, boo
     return std::min(0.992, std::max(opt_limit, util_before + 0.025));
   }
   return opt_limit;
+}
+
+/// Post-7.7 hold re-repair trigger: fires unconditionally whenever hold is still negative
+/// (`cur_hold_wns_s < 0`) OR committed Stage-7.5 hold cushion has eroded by > 2 ps below
+/// `min(post_75_raw_hold_s, hold_margin_s)` across Stage 7.6 / 7.7.
+inline bool needsPost77HoldRecovery(float cur_hold_wns_s, float cur_raw_hold_s,
+                                    float post_75_raw_hold_s, float hold_margin_s) {
+  if (std::isfinite(cur_hold_wns_s) && cur_hold_wns_s < 0.0f) return true;
+  if (hold_margin_s > 0.0f && std::isfinite(cur_raw_hold_s) &&
+      std::isfinite(post_75_raw_hold_s)) {
+    const float target_floor = std::min(post_75_raw_hold_s, hold_margin_s);
+    if (cur_raw_hold_s < target_floor - 2.0e-12f) return true;
+  }
+  return false;
 }
 
 struct PostGrIcgSlewGuardMetrics {

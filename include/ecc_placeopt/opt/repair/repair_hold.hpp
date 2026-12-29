@@ -165,22 +165,32 @@ inline HoldBatchTnsGuards computeHoldBatchTnsGuards(float initial_setup_tns_s) {
   return g;
 }
 
-/// Compute unclamped raw-setup protection floor for hold closure:
+/// Minimum positive setup slack floor preserved during hold cushion & zero-area VT swaps:
+/// when a design has excess positive setup headroom above `setup_margin_s`, allow spending
+/// surplus positive headroom down to `min(raw_setup_wns_s, max(setup_margin_s, 15ps))` so
+/// hold closure can meet requested `--hold-margin` without violating setup timing or
+/// eroding tight chips below `setup_margin_s`.
+inline float holdCushionProtectedSetupFloor(float setup_margin_s, float raw_setup_wns_s,
+                                            float min_positive_reserve_s = 15.0e-12f) {
+  const float base = std::max(setup_margin_s, 0.0f);
+  if (!std::isfinite(raw_setup_wns_s) || raw_setup_wns_s <= 0.0f) return base;
+  const float reserve = std::max(base, std::max(0.0f, min_positive_reserve_s));
+  return std::min(raw_setup_wns_s, reserve);
+}
+
+/// Compute positive-reserve raw-setup protection floor for hold closure:
 /// In cushion-only mode (`is_cushion_only == true`, i.e. endpoint hold >= 0) on a setup-met
-/// chip or positive `reg2reg` group (`raw_setup_wns_s > 0`), raises the setup floor above
-/// `raw_setup_wns_s + extra_margin_s` so positive-hold cushion sweeps NEVER erode positive
-/// frequency headroom (`min T`). Real negative hold (`is_cushion_only == false`) is NEVER blocked.
+/// chip or positive `reg2reg` group (`raw_setup_wns_s > 0`), preserves a positive setup reserve
+/// (`min(raw_setup_wns_s, 15ps) + extra_margin_s`) while allowing excess positive setup slack
+/// above `setup_margin_s` to be spent to meet `--hold-margin`. Real negative hold
+/// (`is_cushion_only == false`) is NEVER blocked.
 float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
                                bool is_cushion_only, float extra_margin_s = 2.0e-12f);
 
 /// Per-pin raw-setup protection floor for hold cushion buffering:
-/// Protects BOTH global positive setup headroom (`initial_raw_setup_wns_s`) AND positive
-/// `reg2reg` Fmax headroom (`initial_raw_r2r_wns_s`) WITHOUT falsely rejecting non-`reg2reg`
-/// (e.g. `in2reg`) pins whose late slack lies strictly below `initial_raw_r2r_wns_s`!
-/// By definition of `initial_raw_r2r_wns_s = min_{r2r} slack`, any pin with
-/// `pin_setup_s < initial_raw_r2r_wns_s` is governed by a non-`reg2reg` path group, so its
-/// relevant floor is `initial_raw_setup_wns_s` (while any `reg2reg` cone sharing the pin
-/// remains strictly guarded by `physHoldReg2RegViolated` at batch commit time).
+/// Preserves positive setup reserve on BOTH global (`initial_raw_setup_wns_s`) AND `reg2reg`
+/// (`initial_raw_r2r_wns_s`) path groups while allowing surplus positive headroom above
+/// `max(setup_margin_s, 15ps)` to be spent toward `--hold-margin`.
 inline float holdCushionPinSetupFloor(float base_floor_s, float pin_setup_s,
                                       float initial_raw_setup_wns_s,
                                       float initial_raw_r2r_wns_s,
@@ -246,18 +256,20 @@ inline bool hasReg2RegSetupGuard(float raw_r2r_wns_s, float global_wns_s) {
 
 /// Per-pin setup-slack protection floor for zero-area hold VT/downsize swaps (`za` & zero-disp
 /// VT polish) so `reg2icg`/I/O-masked global WNS NEVER allows an FF or combinational VT downgrade
-/// to erode `reg2reg` Fmax or turn a positive-slack `reg2reg` pin negative (letting clean hold
-/// buffering fix the data pin instead). Returns `-infinity` when `reg2reg` is unmasked and already
-/// negative (governed directly by global WNS guards).
+/// to turn a positive-slack `reg2reg` pin below `max(setup_margin_s, 15ps)` (or erode masked
+/// negative `reg2reg` WNS), while allowing surplus positive setup slack to close hold margin.
 inline float zaReg2RegLocalSetupFloor(float orig_pin_slack_s, float raw_r2r_wns_s,
-                                      float global_wns_s, float tol_s = 1.5e-12f) {
+                                      float global_wns_s, float tol_s = 1.5e-12f,
+                                      float setup_margin_s = 0.0f) {
   if (!std::isfinite(orig_pin_slack_s) || !std::isfinite(raw_r2r_wns_s)) {
     return -std::numeric_limits<float>::infinity();
   }
   const float eff_tol = std::max(tol_s, 1.0e-12f);
   if (raw_r2r_wns_s > 0.0f) {
     if (orig_pin_slack_s >= 0.0f) {
-      const float target = std::min(orig_pin_slack_s, raw_r2r_wns_s);
+      const float protected_r2r =
+          holdCushionProtectedSetupFloor(setup_margin_s, raw_r2r_wns_s);
+      const float target = std::min(orig_pin_slack_s, protected_r2r);
       return std::max(0.0f, target - eff_tol);
     }
     return -std::numeric_limits<float>::infinity();
@@ -275,8 +287,9 @@ inline float zaReg2RegLocalSetupFloor(float orig_pin_slack_s, float raw_r2r_wns_
 
 /// Physical hold-buffering `reg2reg` floor check for batch & pass firewalls:
 /// prevents `reg2icg`/I/O-masked global WNS from letting physical hold buffers cannibalize
-/// non-ICG `reg2reg` setup WNS (either turning positive `reg2reg` negative, eroding positive
-/// Fmax in cushion-only mode, or pushing masked negative `reg2reg` down toward a worse `reg2icg`).
+/// non-ICG `reg2reg` setup WNS below `max(setup_margin_s, 15ps)` in cushion mode (or below
+/// `setup_margin_s` / masked negative `reg2reg` WNS during negative-hold closure), while
+/// permitting surplus positive setup headroom to be spent toward `--hold-margin`.
 inline bool physHoldReg2RegViolated(float initial_raw_r2r_wns_s, float initial_global_wns_s,
                                     float cur_raw_r2r_wns_s, float setup_margin_s,
                                     bool is_tradeoff, bool is_cushion_only,
@@ -286,7 +299,9 @@ inline bool physHoldReg2RegViolated(float initial_raw_r2r_wns_s, float initial_g
   const float eff_tol = std::max(tol_s, 1.0e-12f);
   if (initial_raw_r2r_wns_s > 0.0f) {
     if (is_cushion_only) {
-      return cur_raw_r2r_wns_s < initial_raw_r2r_wns_s - eff_tol;
+      const float cushion_floor =
+          holdCushionProtectedSetupFloor(setup_margin_s, initial_raw_r2r_wns_s) - eff_tol;
+      return cur_raw_r2r_wns_s < cushion_floor;
     }
     const float pos_floor = std::max(0.0f, std::min(initial_raw_r2r_wns_s, setup_margin_s)) - eff_tol;
     return cur_raw_r2r_wns_s < pos_floor;
@@ -359,25 +374,78 @@ inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_s
 }
 
 /// Effective maximum placement displacement (in DBU) from `desired_loc` for a newly inserted
-/// hold buffer. Genuine negative-hold endpoints on fixed/macro/IO-pad instances may have pin
-/// locations separated from the nearest legal standard-cell row by a wide macro halo or recessed
-/// pin offset (> 16 rows) even on low-utilization floorplans; expand their placement displacement
-/// budget cleanly (while `queryBufferSite` still searches tight rings first and picks the closest
-/// legal site). Optional positive-margin cushion buffers stay tightly bounded (`<= 4 * row_h`).
+/// hold buffer. Endpoints on fixed/macro/IO-pad instances may have recessed pins separated from
+/// the nearest legal standard-cell row by a wide macro halo (> 4..16 rows) in BOTH negative-hold
+/// and positive-margin cushion regimes; honor fixed-load halo clearance BEFORE applying the
+/// 4-row standard-cell cushion clamp (for cushion on fixed loads, allow `halo_anchor_dist + 4*rh`
+/// capped at `96*rh`, while non-fixed cushion buffers stay tightly bounded at `<= 4 * row_h`).
 inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fixed_load,
                                               double cur_util, int64_t max_buf_disp_dbu,
-                                              int64_t row_h_dbu) {
+                                              int64_t row_h_dbu,
+                                              int64_t halo_anchor_dist_dbu = 0) {
   const int64_t rh = std::max<int64_t>(1, row_h_dbu);
+  if (has_fixed_load) {
+    const int64_t fixed_cap = std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(96) * rh);
+    if (is_neg_hold_plan) {
+      return fixed_cap;
+    }
+    if (halo_anchor_dist_dbu > 0) {
+      return std::min<int64_t>(fixed_cap, halo_anchor_dist_dbu + static_cast<int64_t>(4) * rh);
+    }
+    return std::min<int64_t>(fixed_cap,
+                             std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(48) * rh));
+  }
   if (!is_neg_hold_plan) {
     return std::min<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(4) * rh);
-  }
-  if (has_fixed_load) {
-    return std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(96) * rh);
   }
   if (cur_util >= 0.90) {
     return std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(44) * rh);
   }
   return max_buf_disp_dbu;
+}
+
+/// Active non-quarantined hold-cushion progress aggregate used by plateau detection so a single
+/// quarantined endpoint or wide tied-slack bus never aborts productive multi-pass cushion closure.
+struct HoldCushionProgress {
+  double cushion_tns_s = 0.0;
+  uint32_t deficient_eps = 0u;
+};
+
+inline bool isHoldCushionPlateau(uint32_t pass_idx, float pass_pre_hold_wns_s,
+                                 uint32_t pass_bufs,
+                                 const HoldCushionProgress& pre_progress,
+                                 const HoldCushionProgress& post_progress) {
+  if (pass_idx < 1u || pass_pre_hold_wns_s < -1e-12f || pass_bufs < 350u) return false;
+  if (post_progress.deficient_eps == 0u || post_progress.cushion_tns_s <= 1e-15) return false;
+  if (pre_progress.cushion_tns_s <= 1e-15) return false;
+  const double tns_gain = pre_progress.cushion_tns_s - post_progress.cushion_tns_s;
+  const bool tns_stalled = (tns_gain < 0.01 * pre_progress.cushion_tns_s);
+  const bool count_stalled =
+      (post_progress.deficient_eps >= pre_progress.deficient_eps) ||
+      (static_cast<double>(pre_progress.deficient_eps - post_progress.deficient_eps) <
+       0.01 * static_cast<double>(pre_progress.deficient_eps));
+  return tns_stalled && count_stalled;
+}
+
+/// Physics-based cross-corner clock-skew uncertainty margin boost (seconds):
+/// Under a single early RC extraction corner, asymmetric positive clock skew
+/// (`cap_clk - launch_clk > 0`) stretches under higher interconnect C/RC corners while short
+/// abutting data paths stay RC-invariant. Returns a bounded per-endpoint boost proportional to
+/// asymmetric positive clock skew and late-vs-early skew spread (corner- and PDK-agnostic).
+inline float computeClockSkewHoldBoostS(float launch_clk_early_s, float cap_clk_early_s,
+                                        float launch_clk_late_s, float cap_clk_late_s,
+                                        float max_boost_s = 35.0e-12f) {
+  if (!std::isfinite(launch_clk_early_s) || !std::isfinite(cap_clk_early_s)) return 0.0f;
+  const float pos_skew_early = std::max(0.0f, cap_clk_early_s - launch_clk_early_s);
+  float extra_late_skew = 0.0f;
+  if (std::isfinite(launch_clk_late_s) && std::isfinite(cap_clk_late_s)) {
+    const float pos_skew_late = std::max(0.0f, cap_clk_late_s - launch_clk_late_s);
+    extra_late_skew = std::max(0.0f, pos_skew_late - 1.5f * pos_skew_early);
+  }
+  constexpr float kRcCornerSpreadFactor = 0.25f;
+  const float boost = kRcCornerSpreadFactor * pos_skew_early + 0.35f * extra_late_skew;
+  if (!(boost > 0.0f) || !std::isfinite(boost)) return 0.0f;
+  return std::min(boost, std::max(0.0f, max_boost_s));
 }
 
 /// Binary-search chunk bisection for zero-area hold closure: given `count` edits [0, count)

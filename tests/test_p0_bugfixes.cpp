@@ -1065,10 +1065,14 @@ void testDaboulHeldEdgeWeightsAndRound2Options() {
     check(approx(ecc_placeopt::opt::detail::computeCongestionDetourCapMultiplier(10.0f), 1.85, 1e-6),
           "Extreme overflow must smoothly cap detour multiplier at 1.85x");
 
-    // 6. #375 Unclamped raw-setup protection floor for positive-hold cushion mode.
+    // 6. Positive-reserve raw-setup protection floor for positive-hold cushion mode (PO-T05):
+    //    preserves `min(raw_wns, 15ps) + extra` while unlocking surplus positive setup headroom.
     check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, 80e-12f, true, 15e-12f),
-                 95e-12f, 1e-15),
-          "Cushion-only hold on setup-met chip (+80ps raw) must raise setup floor above raw_wns+15ps");
+                 30e-12f, 1e-15),
+          "Cushion-only hold on setup-met chip (+80ps raw) must preserve 15ps reserve + 15ps extra");
+    check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, 10e-12f, true, 15e-12f),
+                 25e-12f, 1e-15),
+          "Cushion-only hold on tight +10ps chip must preserve full +10ps + 15ps extra");
     check(approx(ecc_placeopt::opt::detail::holdCushionRawSetupFloor(8e-12f, 80e-12f, false, 15e-12f),
                  8e-12f, 1e-15),
           "Real negative hold repair must keep normal 8ps setup floor");
@@ -1264,11 +1268,12 @@ void testDaboulHeldEdgeWeightsAndRound2Options() {
                    -30e-12f, 1e-15),
             "Both-negative reg2icg & reg2reg must remain negative (no artificial floor)");
 
-      // Cushion-only hold/VT (`is_cushion_only == true`) must protect +150ps reg2reg floor!
+      // Cushion-only hold/VT (`is_cushion_only == true`) preserves 15ps positive reserve + extra
+      // while allowing surplus positive setup headroom (+150ps -> +17ps) to close hold margin.
       const float cushion_floor = ecc_placeopt::opt::detail::holdCushionRawSetupFloor(
           2e-12f, eff_raw, /*is_cushion_only=*/true, 2e-12f);
-      check(approx(cushion_floor, 152e-12f, 1e-15),
-            "Cushion-only hold/VT must raise setup floor to +152ps when reg2reg is +150ps");
+      check(approx(cushion_floor, 17e-12f, 1e-15),
+            "Cushion-only hold/VT must preserve +15ps reserve + 2ps extra when reg2reg is +150ps");
 
       // Real negative hold (`is_cushion_only == false`) must NEVER be blocked!
       const float neg_hold_floor = ecc_placeopt::opt::detail::holdCushionRawSetupFloor(
@@ -1276,21 +1281,21 @@ void testDaboulHeldEdgeWeightsAndRound2Options() {
       check(approx(neg_hold_floor, 2e-12f, 1e-15),
             "Real negative hold repair must NEVER be blocked by positive reg2reg cushion floor");
 
-      // Zero-area hold VT reg2reg Fmax protection under reg2icg-masked global WNS:
+      // Zero-area hold VT reg2reg protection under reg2icg-masked global WNS:
       check(ecc_placeopt::opt::detail::hasReg2RegSetupGuard(47e-12f, -254e-12f),
             "Positive reg2reg (+47ps) masked by -254ps reg2icg must enable reg2reg setup guard");
       check(ecc_placeopt::opt::detail::hasReg2RegSetupGuard(-25e-12f, -250e-12f),
             "Negative reg2reg (-25ps) masked by worse -250ps reg2icg must enable reg2reg guard");
       check(!ecc_placeopt::opt::detail::hasReg2RegSetupGuard(-150e-12f, -150e-12f),
             "Unmasked negative reg2reg == global_wns must defer cleanly to global WNS guard");
-      // Positive reg2reg (+47ps) with reg2icg=-254ps: FF D/Q at +47ps or +228ps must keep >= +45.5ps
+      // Positive reg2reg (+98ps) with reg2icg=-82ps: surplus headroom spendable down to 15ps-1.5ps
       const float f_r2r_pos = ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
           228e-12f, 98e-12f, -82e-12f, 1.5e-12f);
-      check(approx(f_r2r_pos, 96.5e-12f, 1e-15) && (59e-12f < f_r2r_pos) && (188e-12f >= f_r2r_pos),
-            "Zero-area VT must reject HVT downgrade dropping +228ps->+59ps below +98ps reg2reg WNS while allowing RVT +188ps");
+      check(approx(f_r2r_pos, 13.5e-12f, 1e-15) && (5e-12f < f_r2r_pos) && (59e-12f >= f_r2r_pos),
+            "Zero-area VT must allow spending +228ps surplus down to +13.5ps while rejecting +5ps");
       const float f_r2r_d = ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
           40e-12f, 40e-12f, -200e-12f, 1.5e-12f);
-      check(approx(f_r2r_d, 38.5e-12f, 1e-15) && (-12e-12f < f_r2r_d),
+      check(approx(f_r2r_d, 13.5e-12f, 1e-15) && (-12e-12f < f_r2r_d),
             "Zero-area VT must reject FF downgrade turning +40ps reg2reg D-pin negative under -200ps ICG");
       // Masked negative reg2reg (-25ps vs -250ps ICG): positive pin stays >= 0, tight pin stays >= -26.5ps
       check(approx(ecc_placeopt::opt::detail::zaReg2RegLocalSetupFloor(
@@ -1811,9 +1816,9 @@ set_max_transition 0.100 [current_design]
 void testMacroHoldEndpointAndWideHaloDisp() {
   using ecc_placeopt::opt::detail::computeEffectiveHoldBufDispDbu;
 
-  // 1. Pure displacement budget policy: fixed-macro negative-hold loads expand past 16 rows
-  //    even at low utilization (e.g. 5.2%), while non-macro low-util loads keep max_buf_disp_dbu
-  //    and optional positive-margin cushion buffering stays tightly clamped at <= 4 rows.
+  // 1. Pure displacement budget policy (PO-T01): fixed-macro loads expand past wide halos in
+  //    BOTH negative-hold and positive-margin cushion modes (halo_anchor_dist + 4 rows capped
+  //    at 96 rows), while non-fixed stdcell cushion stays tightly clamped at <= 4 rows.
   constexpr int64_t kRowH = 1800;
   constexpr int64_t kBaseMaxDisp = 16 * kRowH;
   check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/true, /*has_fixed_load=*/true,
@@ -1825,9 +1830,16 @@ void testMacroHoldEndpointAndWideHaloDisp() {
   check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/true, /*has_fixed_load=*/false,
                                        /*cur_util=*/0.95, kBaseMaxDisp, kRowH) == 44 * kRowH,
         "dense-die stdcell negative hold must keep 44-row search budget");
-  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/false, /*has_fixed_load=*/true,
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/false, /*has_fixed_load=*/false,
                                        /*cur_util=*/0.052, kBaseMaxDisp, kRowH) == 4 * kRowH,
-        "positive-margin hold cushion must stay clamped at 4 rows even for fixed loads");
+        "non-fixed stdcell positive-margin hold cushion must stay clamped at 4 rows");
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/false, /*has_fixed_load=*/true,
+                                       /*cur_util=*/0.052, kBaseMaxDisp, kRowH) >= 48 * kRowH,
+        "PO-T01: fixed-macro positive-margin hold cushion must relax past wide macro halos");
+  check(computeEffectiveHoldBufDispDbu(/*is_neg_hold_plan=*/false, /*has_fixed_load=*/true,
+                                       /*cur_util=*/0.052, kBaseMaxDisp, kRowH,
+                                       /*halo_anchor_dist_dbu=*/20 * kRowH) == 24 * kRowH,
+        "PO-T01: halo-anchored fixed-macro cushion must allow halo_dist + 4 rows");
 
   // 2. Full OpenSTA + IncrementalAbacus integration: CLASS BLOCK fixed macro with a 20-row
   //    (36 um > 16-row) halo gap to the nearest legal stdcell row at low utilization (~5%).
@@ -2131,11 +2143,37 @@ set_input_delay 0.500 -clock clk [get_ports d_in]
               dv.instLocation(sram_id).y == sram_loc_before.y,
           "fixed macro u_sram must not move during hold repair");
 
+    // PO-T01 live integration: now that u_sram/D0 is >= 0ps (positive-margin cushion regime!),
+    // request an additional +60ps hold margin on the same wide-halo recessed SRAM pin and verify
+    // cushion buffering succeeds with 0 displacement rollbacks instead of quarantining!
+    const auto m_pre_cush_det = tv.globalMetricsDetailed();
+    const float raw_pre_cush = std::isfinite(m_pre_cush_det.raw_hold_wns)
+                                   ? m_pre_cush_det.raw_hold_wns
+                                   : m_after.hold_wns;
+    ecc_placeopt::opt::RepairHoldOptions cush_opts = hopts;
+    cush_opts.hold_margin_s = raw_pre_cush + 60.0e-12f;
+    const auto rh_cush =
+        ecc_placeopt::opt::runRepairHold(sess, parasitics, scale, &abacus, cush_opts);
+    const auto m_post_cush_det = tv.globalMetricsDetailed();
+    const float raw_post_cush = std::isfinite(m_post_cush_det.raw_hold_wns)
+                                    ? m_post_cush_det.raw_hold_wns
+                                    : m_post_cush_det.metrics.hold_wns;
+    check(rh_cush.inserted_buffers >= 1u,
+          "PO-T01: positive-margin cushion hold must insert buffer(s) on recessed fixed macro pin");
+    check(rh_cush.disp_rollbacks == 0u,
+          "PO-T01: positive-margin cushion on recessed fixed macro must have 0 disp rollbacks");
+    check(raw_post_cush >= cush_opts.hold_margin_s - 1.0e-12f,
+          "PO-T01: recessed fixed macro hold cushion must reach requested hold_margin_s");
+    check(dv.instLocation(sram_id).x == sram_loc_before.x &&
+              dv.instLocation(sram_id).y == sram_loc_before.y,
+          "fixed macro u_sram must not move during cushion hold repair");
+
     sess.flushAllAndDetach();
     ecc_placeopt_native::resetData();
     fs::remove_all(tmp, ec);
-    std::cout << "[PASS] macro hold endpoint & wide-halo disp: bufs=" << rh.inserted_buffers
-              << " hold_wns=" << (m_before.hold_wns * 1e12f) << "->" << (m_after.hold_wns * 1e12f)
+    std::cout << "[PASS] macro hold endpoint & wide-halo disp (neg+cushion): bufs="
+              << rh.inserted_buffers << "+" << rh_cush.inserted_buffers
+              << " raw_hold=" << (raw_pre_cush * 1e12f) << "->" << (raw_post_cush * 1e12f)
               << "ps\n";
   } catch (...) {
     ecc_placeopt_native::resetData();
@@ -2160,12 +2198,24 @@ void testHighFanoutSiblingHoldAndPassR2rTol() {
             /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
             computePostGrPassR2rTol(6800e-12f, 1.5e-12f)),
         "4ps GR wire jitter on +6.8ns chip must not roll back a hold-cushion pass");
-  check(physHoldReg2RegViolated(
+  check(!physHoldReg2RegViolated(
             /*initial_raw_r2r=*/40e-12f, /*initial_global=*/0.0f,
-            /*cur_raw_r2r=*/36e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+            /*cur_raw_r2r=*/20e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
             /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
             computePostGrPassR2rTol(40e-12f, 1.5e-12f)),
-        "4ps erosion on tight +40ps chip must still be rejected");
+        "PO-T05: spending surplus +40ps->+20ps above 15ps reserve must be allowed for hold cushion");
+  check(physHoldReg2RegViolated(
+            /*initial_raw_r2r=*/40e-12f, /*initial_global=*/0.0f,
+            /*cur_raw_r2r=*/10e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+            /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
+            computePostGrPassR2rTol(40e-12f, 1.5e-12f)),
+        "PO-T05: dropping +40ps chip below 15ps positive reserve must still be rejected");
+  check(physHoldReg2RegViolated(
+            /*initial_raw_r2r=*/12e-12f, /*initial_global=*/0.0f,
+            /*cur_raw_r2r=*/8e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+            /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f,
+            computePostGrPassR2rTol(12e-12f, 1.5e-12f)),
+        "PO-T05: erosion on tight +12ps chip must still be rejected");
 
   // (b) Live netlist regression: 1 launch FF driving 12 widely-spaced capture FFs (spanning >120um,
   //     so spatial clustering splits the net into multiple sibling HoldPlans) with ample setup
@@ -2515,19 +2565,18 @@ void testSharedUpstreamHoldMetEdgeNoDeadlock() {
   check(!isHoldUpstreamEdgeViolating(100.0e-12f, 100.0e-12f),
         "+100ps pin must not be eligible when target is +100ps");
 
-  // 1b. Unit checks on per-pin cushion setup floor: IO-bounded pins strictly below
-  //     raw reg2reg WNS must be bounded by global raw setup WNS, not raw reg2reg WNS,
-  //     while reg2reg-frontier pins (>= raw reg2reg WNS) stay strictly protected.
+  // 1b. Unit checks on per-pin cushion setup floor (PO-T05): preserves positive reserve
+  //     (15ps + extra) without locking out large surplus headroom (+2950ps).
   const float base_fl = 50.0e-12f;
   const float extra = 50.0e-12f;
   const float g_wns = 55.0e-12f;
   const float r2r_wns = 2950.0e-12f;
   check(holdCushionPinSetupFloor(base_fl, 1980.0e-12f, g_wns, r2r_wns, true, extra) < 120.0e-12f,
-        "in2reg pin (+1980ps) below r2r WNS (+2950ps) must use global WNS floor, not r2r floor");
-  check(holdCushionPinSetupFloor(base_fl, 60.0e-12f, g_wns, r2r_wns, true, extra) >= 100.0e-12f,
-        "global-frontier pin (+60ps) must remain protected above global raw WNS");
-  check(holdCushionPinSetupFloor(base_fl, 2960.0e-12f, g_wns, r2r_wns, true, extra) >= 2995.0e-12f,
-        "reg2reg-frontier pin (+2960ps) must remain protected above raw reg2reg WNS");
+        "in2reg pin (+1980ps) below r2r WNS (+2950ps) must stay below 120ps floor");
+  check(holdCushionPinSetupFloor(base_fl, 60.0e-12f, g_wns, r2r_wns, true, extra) >= 65.0e-12f,
+        "global-frontier pin (+60ps) must preserve 15ps reserve + 50ps extra");
+  check(holdCushionPinSetupFloor(base_fl, 2960.0e-12f, g_wns, r2r_wns, true, extra) < 120.0e-12f,
+        "PO-T05: surplus reg2reg pin (+2960ps) must not be locked out by immovable +2950ps floor");
   check(std::abs(holdCushionPinSetupFloor(base_fl, 1980.0e-12f, g_wns, r2r_wns, false, extra) -
                  base_fl) < 1e-15f,
         "non-cushion (negative hold) mode must always return base floor");
@@ -3840,6 +3889,105 @@ set_output_delay 0.200 -clock clk [get_ports d_out]
   }
 }
 
+void testHoldClosureFiveBugBundle() {
+  using ecc_placeopt::flows::evaluateGrWaveGuard;
+  using ecc_placeopt::flows::GrWaveGuardConfig;
+  using ecc_placeopt::flows::GrWaveGuardMetrics;
+  using ecc_placeopt::flows::needsPost77HoldRecovery;
+  using ecc_placeopt::opt::detail::computeAreaRecoveryHoldFloor;
+  using ecc_placeopt::opt::detail::computeClockSkewHoldBoostS;
+  using ecc_placeopt::opt::detail::holdCushionProtectedSetupFloor;
+  using ecc_placeopt::opt::detail::HoldCushionProgress;
+  using ecc_placeopt::opt::detail::isHoldCushionPlateau;
+  using ecc_placeopt::opt::detail::physHoldReg2RegViolated;
+
+  // PO-T02: Outer GrWaveGuard must credit unclamped raw_hold_wns_ps progress when clamped
+  //         hold_wns_ps is 0->0ps, while still rejecting waves that regress setup with no gain.
+  {
+    GrWaveGuardConfig pcfg;
+    pcfg.max_wns_drop_ps = 8.0;
+    pcfg.allow_hold_pareto = true;
+    pcfg.max_hold_pareto_wns_drop_ps = 25.0;
+    const GrWaveGuardMetrics b_raw{0.0, 0.0, 0.0, 0.0, 0, 0, /*raw_hold_wns_ps=*/1.0};
+    const GrWaveGuardMetrics a_raw{-10.0, -25.0, 0.0, 0.0, 0, 0, /*raw_hold_wns_ps=*/25.0};
+    check(evaluateGrWaveGuard(b_raw, a_raw, pcfg).accept,
+          "PO-T02: +24ps unclamped raw hold gain must earn Pareto credit instead of rolling back");
+    const GrWaveGuardMetrics a_nogain{-10.0, -25.0, 0.0, 0.0, 0, 0, /*raw_hold_wns_ps=*/2.0};
+    check(!evaluateGrWaveGuard(b_raw, a_nogain, pcfg).accept,
+          "PO-T02: -10ps setup drop with negligible raw hold gain must still roll back");
+    // Positive setup slack (+100 -> +88ps) remains cleanly accepted.
+    const GrWaveGuardMetrics b_pos{100.0, 0.0, 0.0, 0.0, 0, 0, 1.0};
+    const GrWaveGuardMetrics a_pos{88.0, 0.0, 0.0, 0.0, 0, 0, 20.0};
+    check(evaluateGrWaveGuard(b_pos, a_pos, pcfg).accept,
+          "PO-T02: positive setup slack staying >0 must remain accepted");
+  }
+
+  // PO-T05: Protected positive setup floor spends excess headroom down to max(setup_margin, 15ps)
+  //         while never dropping tight chips or setup_margin_s below their floor.
+  {
+    check(approx(holdCushionProtectedSetupFloor(0.0f, 300e-12f), 15e-12f, 1e-15),
+          "PO-T05: +300ps chip with 0ps setup_margin must allow spend down to 15ps reserve");
+    check(approx(holdCushionProtectedSetupFloor(40e-12f, 300e-12f), 40e-12f, 1e-15),
+          "PO-T05: explicit +40ps setup_margin must override 15ps reserve");
+    check(approx(holdCushionProtectedSetupFloor(0.0f, 8e-12f), 8e-12f, 1e-15),
+          "PO-T05: tight +8ps chip must preserve full +8ps floor");
+    check(!physHoldReg2RegViolated(500e-12f, 0.0f, 450e-12f, 0.0f, false, true, 1.5e-12f, 1.5e-12f),
+          "PO-T05: +500ps->+450ps setup spend during cushion hold must not trigger r2r rollback");
+    check(physHoldReg2RegViolated(500e-12f, 0.0f, 10e-12f, 0.0f, false, true, 1.5e-12f, 1.5e-12f),
+          "PO-T05: +500ps->+10ps below 15ps reserve must still trigger r2r rollback");
+  }
+
+  // PO-T06: Cushion TNS plateau detector + corner-agnostic clock-skew uncertainty boost.
+  {
+    // Productive pass: cushion TNS drops 100ns -> 75ns (-25%) and eps 1000 -> 750 -> NOT plateau!
+    const HoldCushionProgress pre_prog{100e-9, 1000u};
+    const HoldCushionProgress post_good{75e-9, 750u};
+    check(!isHoldCushionPlateau(/*pass_idx=*/2u, 0.0f, /*pass_bufs=*/500u, pre_prog, post_good),
+          "PO-T06: productive multi-pass cushion TNS reduction must not trigger plateau abort");
+    // Genuine stall: <1% TNS and <1% endpoint count improvement after >=350 bufs -> plateau stop!
+    const HoldCushionProgress post_stall{99.5e-9, 998u};
+    check(isHoldCushionPlateau(/*pass_idx=*/2u, 0.0f, /*pass_bufs=*/500u, pre_prog, post_stall),
+          "PO-T06: <1% cushion TNS & endpoint stall must trigger plateau stop");
+    // Balanced / negative skew -> 0ps boost; asymmetric positive skew -> bounded RC spread boost.
+    check(approx(computeClockSkewHoldBoostS(400e-12f, 400e-12f, 800e-12f, 800e-12f), 0.0, 1e-15),
+          "PO-T06: balanced clock arrival must add 0ps skew boost");
+    check(approx(computeClockSkewHoldBoostS(440e-12f, 400e-12f, 880e-12f, 800e-12f), 0.0, 1e-15),
+          "PO-T06: negative (helpful) clock skew must add 0ps skew boost");
+    const float skew_b =
+        computeClockSkewHoldBoostS(440e-12f, 480e-12f, 820e-12f, 920e-12f, 35e-12f);
+    // early skew = 40ps -> 0.25*40 = 10ps; late skew = 100ps -> extra = 100 - 60 = 40ps -> 0.35*40 = 14ps => 24ps
+    check(approx(skew_b, 24e-12f, 1e-14),
+          "PO-T06: asymmetric positive clock skew must compute physics-based RC spread boost");
+    const float capped_b =
+        computeClockSkewHoldBoostS(100e-12f, 400e-12f, 200e-12f, 900e-12f, 35e-12f);
+    check(approx(capped_b, 35e-12f, 1e-15),
+          "PO-T06: clock-skew hold boost must stay cleanly bounded by max_boost_s");
+  }
+
+  // PO-T07: AreaRecovery unclamped hold cushion preservation & unconditional post-7.7 re-repair.
+  {
+    check(approx(computeAreaRecoveryHoldFloor(45e-12f, 100e-12f), 45e-12f, 1e-15),
+          "PO-T07: AreaRecovery must preserve full +45ps committed cushion when hold_margin=100ps");
+    check(approx(computeAreaRecoveryHoldFloor(150e-12f, 100e-12f), 100e-12f, 1e-15),
+          "PO-T07: AreaRecovery must preserve 100ps hold_margin floor when raw hold is +150ps");
+    check(approx(computeAreaRecoveryHoldFloor(-5e-12f, 100e-12f), -5e-12f, 1e-15),
+          "PO-T07: AreaRecovery must never worsen pre-existing negative hold");
+    check(approx(computeAreaRecoveryHoldFloor(45e-12f, 0.0f), 0.0f, 1e-15),
+          "PO-T07: zero hold_margin must preserve 0ps non-negative floor");
+
+    check(needsPost77HoldRecovery(-0.87e-12f, -0.87e-12f, 2.09e-12f, 100e-12f),
+          "PO-T07: negative hold (-0.87ps) must unconditionally trigger post-7.7 hold re-repair");
+    check(needsPost77HoldRecovery(0.0f, 35e-12f, 45e-12f, 100e-12f),
+          "PO-T07: >2ps cushion erosion (45ps->35ps) must trigger post-7.7 hold re-repair");
+    check(!needsPost77HoldRecovery(0.0f, 44e-12f, 45e-12f, 100e-12f),
+          "PO-T07: <=2ps noise (45ps->44ps) must not spuriously re-trigger post-7.7 hold repair");
+    check(!needsPost77HoldRecovery(0.0f, 105e-12f, 120e-12f, 100e-12f),
+          "PO-T07: remaining strictly above hold_margin_s (105ps >= 100ps) needs no re-repair");
+  }
+
+  std::cout << "[PASS] 13-corner hold closure 5-bug bundle invariants (PO-T01/02/05/06/07)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3860,6 +4008,7 @@ int main() {
     testSharedUpstreamHoldMetEdgeNoDeadlock();
     testPerTreeGrRtoIncrementalRcAndRollbackParity();
     testPhase2EmptyCombinationalSelectionNoOp();
+    testHoldClosureFiveBugBundle();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

@@ -1043,14 +1043,19 @@ set_output_delay 0.020 -clock clk [get_ports dout]
               "tradeoff buffer must NOT turn positive reg2reg negative under -200ps ICG mask");
         check(ecc_placeopt::opt::detail::physHoldReg2RegViolated(
                   /*initial_raw_r2r=*/40e-12f, /*initial_global=*/-200e-12f,
-                  /*cur_raw_r2r=*/35e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+                  /*cur_raw_r2r=*/10e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
                   /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f),
-              "cushion-only buffer must NOT erode positive reg2reg Fmax");
+              "cushion-only buffer must NOT drop positive reg2reg below 15ps reserve");
         check(!ecc_placeopt::opt::detail::physHoldReg2RegViolated(
                   /*initial_raw_r2r=*/40e-12f, /*initial_global=*/-200e-12f,
-                  /*cur_raw_r2r=*/39.5e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+                  /*cur_raw_r2r=*/25e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
                   /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f),
-              "tiny noise within tolerance must be accepted");
+              "PO-T05: cushion-only buffer may spend surplus positive reg2reg above 15ps reserve");
+        check(ecc_placeopt::opt::detail::physHoldReg2RegViolated(
+                  /*initial_raw_r2r=*/12e-12f, /*initial_global=*/-200e-12f,
+                  /*cur_raw_r2r=*/8e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,
+                  /*is_cushion_only=*/true, /*allowed_drop=*/1.5e-12f),
+              "cushion-only buffer must protect tight +12ps reg2reg floor");
         check(ecc_placeopt::opt::detail::physHoldReg2RegViolated(
                   /*initial_raw_r2r=*/-15e-12f, /*initial_global=*/-200e-12f,
                   /*cur_raw_r2r=*/-25e-12f, /*setup_margin=*/0.0f, /*is_tradeoff=*/false,

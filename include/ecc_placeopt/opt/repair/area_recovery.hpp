@@ -105,6 +105,15 @@ inline bool areaRecoveryDrvRiskNonWorsening(uint32_t base_drv, uint32_t after_dr
   return after_slew_ratio <= slew_lim && after_cap_ratio <= cap_lim;
 }
 
+/// Compute unclamped hold floor preserved by AreaRecovery:
+/// protects committed positive hold cushion up to `hold_margin_s` and never worsens
+/// pre-existing negative hold.
+inline float computeAreaRecoveryHoldFloor(float raw_hold_before_s, float hold_margin_s) {
+  const float target_m = std::isfinite(hold_margin_s) ? std::max(0.0f, hold_margin_s) : 0.0f;
+  if (!std::isfinite(raw_hold_before_s)) return 0.0f;
+  return std::min(raw_hold_before_s, target_m);
+}
+
 }  // namespace detail
 
 enum class AreaDonorKind : uint8_t {

@@ -362,10 +362,11 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                                  analysis::LocalConeEvaluator& eval,
                                  const opt::CellCandidates& candidates,
                                  float hold_margin_s, float d_fo4_s = 35e-12f,
-                                 uint32_t max_swaps = 128) {
+                                 uint32_t max_swaps = 128,
+                                 float setup_margin_s = 0.0f) {
   auto& design = session.design();
   auto& timing = session.timing();
-  const float eff_hold_target = std::clamp(hold_margin_s, 0.0f, 30e-12f);
+  const float eff_hold_target = std::max(0.0f, hold_margin_s);
   const auto m0_det = timing.globalMetricsDetailed();
   const float raw_h0 =
       std::isfinite(m0_det.raw_hold_wns) ? m0_det.raw_hold_wns : m0_det.metrics.hold_wns;
@@ -380,8 +381,12 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
   const bool has_pos_init_r2r = std::isfinite(init_raw_r2r_wns) && (init_raw_r2r_wns > 0.0f);
   const bool has_r2r_setup_guard =
       opt::detail::hasReg2RegSetupGuard(init_raw_r2r_wns, m0_det.metrics.setup_wns);
-  const float pre_setup_floor = 8e-12f;
-  const float post_setup_floor = 2e-12f;
+  const float vt_pos_setup_floor =
+      opt::detail::holdCushionProtectedSetupFloor(setup_margin_s, init_raw_setup_wns);
+  const float vt_pos_r2r_floor =
+      opt::detail::holdCushionProtectedSetupFloor(setup_margin_s, init_raw_r2r_wns);
+  const float pre_setup_floor = std::max(setup_margin_s, 0.0f) + 8e-12f;
+  const float post_setup_floor = std::max(setup_margin_s, 0.0f) + 2e-12f;
 
   auto isClockComb = [&](ieco::InstId inst) -> bool {
     const std::string_view iname = design.instName(inst);
@@ -520,7 +525,8 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
             bool r2r_pin_bad = false;
             for (size_t wi = 0; wi < watched.size(); ++wi) {
               const float pin_floor = opt::detail::zaReg2RegLocalSetupFloor(
-                  base_watched_late[wi], init_raw_r2r_wns, m0_det.metrics.setup_wns, 1.5e-12f);
+                  base_watched_late[wi], init_raw_r2r_wns, m0_det.metrics.setup_wns, 1.5e-12f,
+                  setup_margin_s);
               if (!std::isfinite(pin_floor)) continue;
               const float after_pin_late = timing.pinWorstSlack(watched[wi], ieco::CornerMode::kLate);
               if (!std::isfinite(after_pin_late) || after_pin_late < pin_floor) {
@@ -534,13 +540,13 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
             if (init_raw_setup_wns > 0.0f) {
               const auto after_det = timing.globalMetricsDetailed();
               if (std::isfinite(after_det.raw_setup_wns) &&
-                  after_det.raw_setup_wns < init_raw_setup_wns - 1.0e-12f) {
+                  after_det.raw_setup_wns < vt_pos_setup_floor - 1.0e-12f) {
                 continue;
               }
             }
             if (has_pos_init_r2r &&
                 opt::detail::computeRawReg2RegSetupWns(design, timing) <
-                    init_raw_r2r_wns - 1.0e-12f) {
+                    vt_pos_r2r_floor - 1.0e-12f) {
               continue;
             }
           }
@@ -561,7 +567,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                inst_branch_gained)) {
             if (has_r2r_setup_guard &&
                 opt::detail::computeRawReg2RegSetupWns(design, timing) <
-                    init_raw_r2r_wns - 1.5e-12f) {
+                    (has_pos_init_r2r ? vt_pos_r2r_floor : init_raw_r2r_wns) - 1.5e-12f) {
               continue;
             }
             trial.commit();
@@ -574,7 +580,10 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
     }
     if (pass_swaps == 0) break;
     timing.updateIncremental();
-    if (timing.globalMetrics().hold_wns >= eff_hold_target) break;
+    const auto post_det = timing.globalMetricsDetailed();
+    const float post_raw_h =
+        std::isfinite(post_det.raw_hold_wns) ? post_det.raw_hold_wns : post_det.metrics.hold_wns;
+    if (post_raw_h >= eff_hold_target) break;
   }
   if (swapped > 0) timing.updateIncremental();
   return swapped;
@@ -595,10 +604,19 @@ GrWaveGuardDecision evaluateGrWaveGuard(const GrWaveGuardMetrics& before,
     d.invalid_metrics = true;
     return d;
   }
-  const bool hold_pareto_win =
+  const bool neg_hold_pareto_win =
       cfg.allow_hold_pareto && (before.hold_wns_ps < -1.0) &&
       (after.hold_wns_ps > before.hold_wns_ps + 5.0);
-  const double hold_gain_ps = hold_pareto_win ? (after.hold_wns_ps - before.hold_wns_ps) : 0.0;
+  const bool raw_hold_pareto_win =
+      cfg.allow_hold_pareto && !neg_hold_pareto_win &&
+      std::isfinite(before.raw_hold_wns_ps) && std::isfinite(after.raw_hold_wns_ps) &&
+      (after.raw_hold_wns_ps > before.raw_hold_wns_ps + 5.0) &&
+      (after.wns_ps >= -cfg.max_hold_pareto_wns_drop_ps);
+  const bool hold_pareto_win = neg_hold_pareto_win || raw_hold_pareto_win;
+  const double hold_gain_ps =
+      neg_hold_pareto_win
+          ? (after.hold_wns_ps - before.hold_wns_ps)
+          : (raw_hold_pareto_win ? (after.raw_hold_wns_ps - before.raw_hold_wns_ps) : 0.0);
   const bool strong_setup_wns_win = (after.wns_ps > before.wns_ps + 5.0);
   const double eff_tns_drop_frac =
       hold_pareto_win
@@ -912,7 +930,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                 double util_cap_override = -1.0) -> bool {
       syncDirtyGr();
       const double util_before = computePostGrUtil();
-      const auto m_before = session.timing().globalMetrics();
+      const auto m_before_det = session.timing().globalMetricsDetailed();
+      const auto& m_before = m_before_det.metrics;
+      const double before_raw_hold_ps =
+          std::isfinite(m_before_det.raw_hold_wns)
+              ? static_cast<double>(m_before_det.raw_hold_wns) * 1e12
+              : static_cast<double>(m_before.hold_wns) * 1e12;
       const GrWaveGuardMetrics before_g{
           static_cast<double>(m_before.setup_wns) * 1e12,
           static_cast<double>(m_before.setup_tns) * 1e12,
@@ -920,6 +943,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           liveGrOverflow(),
           m_before.slew_violations,
           m_before.cap_violations,
+          before_raw_hold_ps,
       };
       GrRouteCheckpoint routes(session);
       ieco::EcoTransaction wave_tx(session.design());
@@ -928,7 +952,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       syncDirtyGr();
       session.timing().updateIncremental();
 
-      const auto m_after = session.timing().globalMetrics();
+      const auto m_after_det = session.timing().globalMetricsDetailed();
+      const auto& m_after = m_after_det.metrics;
+      const double after_raw_hold_ps =
+          std::isfinite(m_after_det.raw_hold_wns)
+              ? static_cast<double>(m_after_det.raw_hold_wns) * 1e12
+              : static_cast<double>(m_after.hold_wns) * 1e12;
       const GrWaveGuardMetrics after_g{
           static_cast<double>(m_after.setup_wns) * 1e12,
           static_cast<double>(m_after.setup_tns) * 1e12,
@@ -936,6 +965,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           liveGrOverflow(),
           m_after.slew_violations,
           m_after.cap_violations,
+          after_raw_hold_ps,
       };
       const auto guard = evaluateGrWaveGuard(before_g, after_g, gcfg);
       const double util_after = computePostGrUtil();
@@ -943,6 +973,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                 std::string_view(tag) == "zero_area_hold" ||
                                 std::string_view(tag) == "hold_safe" ||
                                 std::string_view(tag) == "hold_safe_z1" ||
+                                std::string_view(tag) == "hold_safe_cushion_fb" ||
                                 std::string_view(tag) == "hold_tradeoff" ||
                                 std::string_view(tag) == "pre_skew_hold");
       const double eff_util_cap = computePostGrWaveUtilCap(
@@ -2232,7 +2263,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //   Phase B (`hold_tradeoff`): only for residual negative hold (`hold_wns < -1ps`), guarded
     //                              by unified Hold-vs-Setup Pareto acceptance!
     auto repairHold = [&](bool conservative_zero_margin = false, bool allow_tradeoff = true,
-                          bool run_zero_area = true) {
+                          bool run_zero_area = true, float margin_override_s = -1.0f) {
       // Hold rollback must start from a synchronized clock tree after skew edits.
       syncDirtyGr();
       const auto pre_rh_m = session.timing().globalMetrics();
@@ -2241,19 +2272,25 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       const double hold_ovf = liveGrOverflow();
       const float cur_hold_wns = pre_rh_m.hold_wns;
       const bool severe_cong_hold = (hold_ovf >= 2000.0);
+      const float req_margin_s =
+          (margin_override_s >= 0.0f) ? margin_override_s : cfg.hold_margin_s;
       opt::RepairHoldOptions opts;
       opts.hold_margin_s =
           (conservative_zero_margin || severe_cong_hold)
               ? 0.0f
-              : ((util >= 0.945 || hold_ovf >= 500.0) ? std::min(cfg.hold_margin_s, 30e-12f)
-                                                      : cfg.hold_margin_s);
+              : ((util >= 0.945 || hold_ovf >= 500.0) ? std::min(req_margin_s, 30e-12f)
+                                                      : req_margin_s);
       opts.setup_margin_s = cfg.setup_margin_s;
       opts.enable_shared_upstream_cut = true;
       opts.enable_zone23_tradeoff = allow_tradeoff;
       opts.zero_area_first = run_zero_area;
       opts.max_passes = (conservative_zero_margin || severe_cong_hold) ? 4 : 8;
       opts.max_buffers_per_pass =
-          (util >= 0.94) ? 250u : ((conservative_zero_margin || severe_cong_hold) ? 450u : 1000u);
+          (util >= 0.94)
+              ? 250u
+              : ((conservative_zero_margin || severe_cong_hold || margin_override_s >= 0.0f)
+                     ? 450u
+                     : 1000u);
       const double hold_util_cap =
           (cur_hold_wns < -1e-12f)
               ? std::min(0.992, std::max(opt_limit, util + 0.025))
@@ -2458,11 +2495,25 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                               [&] { rh_a = repairHold(false, false, !zero_area_hold_exhausted); },
                               hold_pareto_gcfg)) {
           rh_a = {};
-          if (session.timing().globalMetrics().hold_wns < -1e-12f &&
-              !runGuardedGrWave("hold_safe",
-                                [&] { rh_a = repairHold(true, false, !zero_area_hold_exhausted); },
-                                hold_pareto_gcfg)) {
-            rh_a = {};
+          const auto fb_det = session.timing().globalMetricsDetailed();
+          const float fb_raw_hold =
+              std::isfinite(fb_det.raw_hold_wns) ? fb_det.raw_hold_wns : fb_det.metrics.hold_wns;
+          if (fb_det.metrics.hold_wns < -1e-12f) {
+            if (!runGuardedGrWave("hold_safe",
+                                  [&] { rh_a = repairHold(true, false, !zero_area_hold_exhausted); },
+                                  hold_pareto_gcfg)) {
+              rh_a = {};
+            }
+          } else if (cfg.hold_margin_s > 0.0f && fb_raw_hold < cfg.hold_margin_s - 1e-12f) {
+            const float half_margin_s = std::max(25e-12f, 0.5f * cfg.hold_margin_s);
+            if (!runGuardedGrWave(
+                    "hold_safe_cushion_fb",
+                    [&] {
+                      rh_a = repairHold(false, false, !zero_area_hold_exhausted, half_margin_s);
+                    },
+                    hold_pareto_gcfg)) {
+              rh_a = {};
+            }
           }
         }
         phase_a_hold_bufs = rh_a.inserted_buffers;
@@ -2498,6 +2549,13 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
     }
 
+    // Record authoritative post-Stage-7.5 unclamped hold slack so Stage 7.6 & 7.7 never silently
+    // erode committed positive hold cushion without triggering post-7.7 hold re-repair.
+    const auto post_75_m_det = session.timing().globalMetricsDetailed();
+    const float post_75_raw_hold = std::isfinite(post_75_m_det.raw_hold_wns)
+                                       ? post_75_m_det.raw_hold_wns
+                                       : post_75_m_det.metrics.hold_wns;
+
     // 7.6 Post-GR Zero-displacement Area Recovery polish + interleaved Post-AR2 WNS micro-pass!
     //     Demand-driven on WNS >= 0 chips so clean passing designs never lose positive cushion.
     const double wns_pre_ar2_ps = curWnsPs();
@@ -2509,6 +2567,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       const float wns_76 = ar2_m.setup_wns;
       const float raw_wns_76 =
           std::isfinite(ar2_det.raw_setup_wns) ? ar2_det.raw_setup_wns : ar2_m.setup_wns;
+      const float raw_hold_76 =
+          std::isfinite(ar2_det.raw_hold_wns) ? ar2_det.raw_hold_wns : ar2_m.hold_wns;
       const double util_76 = computePostGrUtil();
       const double ovf_76 = liveGrOverflow();
       const bool run_ar2 =
@@ -2526,15 +2586,25 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 : std::max({ar_opts.slack_floor_s, over_target_s + 50e-12f,
                             (wns_76 >= 0.0f ? (std::max(0.0f, raw_wns_76) + 2.0f * scale.d_fo4)
                                             : 0.0f)});
-        ar_opts.hold_margin_s = 0.0f;
+        ar_opts.hold_margin_s = cfg.hold_margin_s;
         ar_opts.max_edits = std::max<uint32_t>(512u, session.design().aliveInstCount() / 24u);
         ar_opts.field_port = &field_port;
         const auto ar = opt::runAreaRecovery(eval, candidates, ar_opts);
         session.timing().updateIncremental();
-        const auto ar2_post = session.timing().globalMetrics();
+        const auto ar2_post_det = session.timing().globalMetricsDetailed();
+        const auto& ar2_post = ar2_post_det.metrics;
+        const float ar2_post_raw_hold = std::isfinite(ar2_post_det.raw_hold_wns)
+                                            ? ar2_post_det.raw_hold_wns
+                                            : ar2_post.hold_wns;
+        const float ar2_hold_floor =
+            opt::detail::computeAreaRecoveryHoldFloor(raw_hold_76, cfg.hold_margin_s);
+        const bool ar2_hold_ok =
+            ((ar2_m.hold_wns < 0.0f) ? (ar2_post.hold_wns >= ar2_m.hold_wns - 1.5e-12f)
+                                     : (ar2_post.hold_wns >= 0.0f)) &&
+            (ar2_post_raw_hold >= ar2_hold_floor - 1.5e-12f);
         const bool ar2_ok =
             (ar2_post.setup_wns >= ar2_m.setup_wns - 1.5e-12f) &&
-            (ar2_post.hold_wns >= std::min(ar2_m.hold_wns, 0.0f) - 1.5e-12f) &&
+            ar2_hold_ok &&
             (ar2_post.slew_violations <= ar2_m.slew_violations) &&
             (ar2_post.cap_violations <= ar2_m.cap_violations);
         if (ar2_ok) {
@@ -2602,7 +2672,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       const auto& pre_77_m = pre_77_m_det.metrics;
       const float pre_77_raw_hold =
           std::isfinite(pre_77_m_det.raw_hold_wns) ? pre_77_m_det.raw_hold_wns : pre_77_m.hold_wns;
-      const float pre_77_hold_floor = std::min(pre_77_m.hold_wns, 0.0f) - 10e-12f;
+      const float pre_77_target_hold_floor =
+          opt::detail::computeAreaRecoveryHoldFloor(pre_77_raw_hold, cfg.hold_margin_s);
+      const float pre_77_hold_floor = std::min(pre_77_m.hold_wns, 0.0f) - 2.0e-12f;
       bool any_drv_edit = false;
       bool rd_up_77a_committed = false;
       uint32_t late_drv_bufs = 0;
@@ -2632,9 +2704,15 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         const double up_ovf_cap = std::max(
             ovf_before_77a + 60.0,
             ovf_before_77a * (ovf_before_77a >= 2000.0 ? 1.04 : (ovf_before_77a >= 200.0 ? 1.12 : 1.5)));
-        auto evalUp77aAccept = [&](const ieco::TimingMetrics& post_m, double post_ovf,
+        auto evalUp77aAccept = [&](const ieco::TrialTimingResult& post_det, double post_ovf,
                                    double post_util) -> bool {
-          const bool up_broke_hold = post_m.hold_wns < pre_77_hold_floor;
+          const auto& post_m = post_det.metrics;
+          const float post_raw_hold =
+              std::isfinite(post_det.raw_hold_wns) ? post_det.raw_hold_wns : post_m.hold_wns;
+          const bool up_broke_hold =
+              (post_m.hold_wns < pre_77_hold_floor) ||
+              (pre_77_m.hold_wns >= 0.0f && post_m.hold_wns < -1.0e-12f) ||
+              (cfg.hold_margin_s > 0.0f && post_raw_hold < pre_77_target_hold_floor - 5.0e-12f);
           const bool up_broke_setup = (post_m.setup_wns < pre_77_m.setup_wns - 35e-12f);
           const bool up_broke_ovf = post_ovf > up_ovf_cap;
           const bool up_util_ok =
@@ -2656,7 +2734,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           up_opts.max_fanout_override = 1e6f;
           up_opts.allow_buffering = false;  // Zero-buffer upsize-only headroom against post-route cap!
           up_opts.check_hold = true;
-          up_opts.hold_floor_s = std::min(pre_77_m.hold_wns, 0.0f) + std::max(scale.d_fo4, 20e-12f);
+          up_opts.hold_floor_s =
+              std::max(pre_77_target_hold_floor, std::min(pre_77_m.hold_wns, 0.0f)) +
+              std::max(scale.d_fo4, 20e-12f);
           up_opts.max_passes = 3;
           up_opts.max_utilization = drv_util_cap_77a;
           up_opts.respect_dont_use = cfg.respect_dont_use;
@@ -2674,10 +2754,11 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             syncDirtyGr();
             session.timing().updateIncremental();
           }
-          const auto post_up_m = session.timing().globalMetrics();
+          const auto post_up_det = session.timing().globalMetricsDetailed();
+          const auto& post_up_m = post_up_det.metrics;
           const double ovf_after_77a = liveGrOverflow();
           if (rd_up.resized_drivers > 0 &&
-              evalUp77aAccept(post_up_m, ovf_after_77a, computePostGrUtil())) {
+              evalUp77aAccept(post_up_det, ovf_after_77a, computePostGrUtil())) {
             abacus.commitTx();
             up_tx.commit();
             any_drv_edit = true;
@@ -2715,7 +2796,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 uo.allow_buffering = false;
                 uo.check_hold = true;
                 uo.hold_floor_s =
-                    std::min(pre_77_m.hold_wns, 0.0f) + std::max(scale.d_fo4, 20e-12f);
+                    std::max(pre_77_target_hold_floor, std::min(pre_77_m.hold_wns, 0.0f)) +
+                    std::max(scale.d_fo4, 20e-12f);
                 uo.max_passes = 2;
                 uo.max_utilization = drv_util_cap_77a;
                 uo.respect_dont_use = cfg.respect_dont_use;
@@ -2739,8 +2821,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   syncDirtyGr();
                   session.timing().updateIncremental();
                 }
-                const auto sub_m = session.timing().globalMetrics();
-                if (sub_legal && evalUp77aAccept(sub_m, liveGrOverflow(), computePostGrUtil())) {
+                const auto sub_det = session.timing().globalMetricsDetailed();
+                if (sub_legal && evalUp77aAccept(sub_det, liveGrOverflow(), computePostGrUtil())) {
                   abacus.commitTx();
                   sub_tx.commit();
                   if (ran_fallback_leg) abacus.init(session.design());
@@ -2765,13 +2847,21 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       //       slew/cap >= 85%/84% nets with per-driver early-hold filtering so signoff DRVs
       //       are closed cleanly even when GR telemetry reports 0/0!):
       {
-        const auto pre_fs77 = session.timing().globalMetrics();
+        const auto pre_fs77_det = session.timing().globalMetricsDetailed();
+        const auto& pre_fs77 = pre_fs77_det.metrics;
+        const float pre_fs77_raw_hold = std::isfinite(pre_fs77_det.raw_hold_wns)
+                                            ? pre_fs77_det.raw_hold_wns
+                                            : pre_fs77.hold_wns;
         if (pre_fs77.slew_violations > 0 || pre_fs77.cap_violations > 0 || !rd_up_77a_committed) {
           abacus.init(session.design());
           analysis::LocalConeEvaluator fs77_eval(session, parasitics, &abacus);
           opt::ForwardSlewOptions fs77_opts;
           fs77_opts.check_hold = true;
-          fs77_opts.hold_margin_s = std::min(pre_fs77.hold_wns, 0.0f) - 1.0e-12f;
+          fs77_opts.hold_margin_s =
+              std::max(opt::detail::computeAreaRecoveryHoldFloor(pre_fs77_raw_hold,
+                                                                 cfg.hold_margin_s),
+                       std::min(pre_fs77.hold_wns, 0.0f)) -
+              1.0e-12f;
           fs77_opts.slew_ratio_thresh = std::min(0.85f, 1.0f - eff_slew_margin_77);
           fs77_opts.cap_ratio_thresh = std::min(0.84f, 1.0f - eff_cap_margin_77);
           fs77_opts.max_passes = 2;
@@ -2780,7 +2870,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           fs77_opts.max_utilization = fs77_util_cap;
           fs77_opts.field_port = &field_port;
           auto fs77_guard = makeCongestionGuard(liveGrOverflow());
-          fs77_guard.max_hold_wns_drop_ps = 3.0;
+          fs77_guard.max_hold_wns_drop_ps = 2.0;
           fs77_guard.max_new_drv = 0;
           opt::ForwardSlewResult fs77_res;
           if (runGuardedGrWave("forward_slew_77", [&] {
@@ -2819,7 +2909,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           // Unconditional catastrophic setup/hold bounds even on >=50% DRV wins.
           const bool rd_catastrophic_wns = (post_m.setup_wns < dm.setup_wns - 300e-12f);
           const bool rd_hold_cliff =
-              session.timing().hasDualCorner() && (post_m.hold_wns < pre_77_hold_floor - 15e-12f);
+              session.timing().hasDualCorner() &&
+              (post_m.hold_wns < std::min(pre_77_m.hold_wns, 0.0f) - 10e-12f);
           const bool rd_ovf_cliff = session.routing().isAttached() && (post_ovf > rd77b_ovf_cap);
           const bool rd_helped_drv = (post_vios < base_vios);
           const bool rd_util_ok =
@@ -2965,15 +3056,22 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               opt::detail::hasReg2RegSetupGuard(pre_77c_r2r, pre_77c_m.setup_wns);
           const double risk_ovf_cap = std::max(ovf_before_77c + 40.0, ovf_before_77c * 1.15);
           const float risk_k_wire = has_captbl_77 ? 1.40f : 1.75f;
-          auto evalRisk77cAccept = [&](bool legal, const ieco::TimingMetrics& post_m,
+          auto evalRisk77cAccept = [&](bool legal, const ieco::TrialTimingResult& post_det,
                                        double post_ovf, double post_util) -> bool {
             if (!legal) return false;
+            const auto& post_m = post_det.metrics;
+            const float post_raw_hold =
+                std::isfinite(post_det.raw_hold_wns) ? post_det.raw_hold_wns : post_m.hold_wns;
             if (!analysis::withinUtilizationBudget(util_before_77c, post_util, risk_util_cap)) {
               return false;
             }
             if (post_ovf > risk_ovf_cap) return false;
             if (post_m.setup_wns < pre_77c_m.setup_wns - 15e-12f) return false;
             if (post_m.hold_wns < pre_77_hold_floor) return false;
+            if (pre_77_m.hold_wns >= 0.0f && post_m.hold_wns < -1.0e-12f) return false;
+            if (cfg.hold_margin_s > 0.0f && post_raw_hold < pre_77_target_hold_floor - 5.0e-12f) {
+              return false;
+            }
             const uint32_t post_drv = post_m.slew_violations + post_m.cap_violations;
             if (post_drv > pre_77c_drv) return false;
             if (guard_77c_r2r) {
@@ -3023,8 +3121,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 syncDirtyGr();
                 session.timing().updateIncremental();
               }
-              const auto post_m = session.timing().globalMetrics();
-              if (evalRisk77cAccept(legal, post_m, liveGrOverflow(), computePostGrUtil())) {
+              const auto post_det = session.timing().globalMetricsDetailed();
+              if (evalRisk77cAccept(legal, post_det, liveGrOverflow(), computePostGrUtil())) {
                 abacus.commitTx();
                 risk_tx.commit();
                 res.post_gr_drv_buffers += rd_risk.inserted_buffers;
@@ -3087,8 +3185,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                     syncDirtyGr();
                     session.timing().updateIncremental();
                   }
-                  const auto post_m = session.timing().globalMetrics();
-                  if (evalRisk77cAccept(legal, post_m, liveGrOverflow(), computePostGrUtil())) {
+                  const auto post_det = session.timing().globalMetricsDetailed();
+                  if (evalRisk77cAccept(legal, post_det, liveGrOverflow(), computePostGrUtil())) {
                     abacus.commitTx();
                     sub_tx.commit();
                     if (ran_fallback_leg) abacus.init(session.design());
@@ -3112,20 +3210,16 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           }
         }
       }
-      // If mandatory real DRV repair or 7.7c structural risk buffering re-opened Hold (or eroded
-      // requested positive hold_margin_s), run a surgical post-7.7 Hold recovery pass!
+      // Unconditional post-7.7 hold re-repair whenever hold is still negative OR Stage 7.6/7.7
+      // eroded committed Stage-7.5 hold cushion by > 2 ps below min(post_75_raw_hold, hold_margin_s).
       const auto post_77_m_det = session.timing().globalMetricsDetailed();
       const auto& post_77_m = post_77_m_det.metrics;
       const float post_77_raw_hold = std::isfinite(post_77_m_det.raw_hold_wns)
                                          ? post_77_m_det.raw_hold_wns
                                          : post_77_m.hold_wns;
-      const bool need_post_77_neg_hold =
-          post_77_m.hold_wns < std::min(pre_77_m.hold_wns, 0.0f) - 1e-12f;
-      const bool need_post_77_margin_hold =
-          (cfg.hold_margin_s > 0.0f) &&
-          (post_77_raw_hold < std::min(pre_77_raw_hold, cfg.hold_margin_s) - 5e-12f);
-      if (cfg.enable_hold_repair && any_drv_edit &&
-          (need_post_77_neg_hold || need_post_77_margin_hold)) {
+      if (cfg.enable_hold_repair && session.timing().hasDualCorner() &&
+          needsPost77HoldRecovery(post_77_m.hold_wns, post_77_raw_hold, post_75_raw_hold,
+                                  cfg.hold_margin_s)) {
         abacus.init(session.design());
         const double cur_util_77 = computePostGrUtil();
         const double cur_ovf_77 = liveGrOverflow();
@@ -3283,9 +3377,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       const auto vt_setup = opt::runZeroDispSameFootprintPolish(
           vt_eval, candidates, 0.0f, 1024, post_gr_over_target_s,
           /*vt_only_pin_identical=*/true, /*enforce_local_hold_floor=*/true);
-      const float vt_hold_target = std::clamp(cfg.hold_margin_s, 0.0f, 30e-12f);
+      const float vt_hold_target = std::max(0.0f, cfg.hold_margin_s);
       const uint32_t vt_hold = cfg.enable_hold_repair
-          ? runZeroDispVtHoldPolish(session, vt_eval, candidates, vt_hold_target, scale.d_fo4, 256)
+          ? runZeroDispVtHoldPolish(session, vt_eval, candidates, vt_hold_target, scale.d_fo4, 256,
+                                    cfg.setup_margin_s)
           : 0;
       res.zero_disp_swaps += vt_setup.swapped + vt_hold;
       if (vt_setup.swapped > 0 || vt_hold > 0) {

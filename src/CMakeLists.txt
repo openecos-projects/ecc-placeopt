@@ -180,18 +180,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILE
   set_source_files_properties(numpy_argsort.cpp PROPERTIES COMPILE_DEFINITIONS ECC_PLACEOPT_X86_ARGSORT)
   set_source_files_properties(numpy_argsort_avx2.cpp numpy_argsort_avx512.cpp PROPERTIES
     INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/thirdparty/x86-simd-sort/src)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # On GCC, ISA selection is scoped via #pragma GCC target inside each TU AFTER
-    # standard headers are parsed, preventing AVX2/AVX-512 instructions from leaking
-    # into generic std::* COMDAT templates on older x86-64 CPUs.
-    set_source_files_properties(numpy_argsort_avx2.cpp numpy_argsort_avx512.cpp PROPERTIES
-      COMPILE_OPTIONS "-fvisibility=hidden")
-  else()
-    set_source_files_properties(numpy_argsort_avx2.cpp PROPERTIES
-      COMPILE_OPTIONS "-mavx2;-mpopcnt;-fvisibility=hidden")
-    set_source_files_properties(numpy_argsort_avx512.cpp PROPERTIES
-      COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512vl;-mpopcnt;-fvisibility=hidden")
-  endif()
+  # Pass ISA flags directly on the dedicated dispatch TUs (required by sccache
+  # preprocessing on GCC 13 where #pragma GCC target does not define __AVX2__
+  # under -E) while enforcing hidden visibility + anonymous-namespace wrapping
+  # inside each TU so zero AVX2/AVX-512 weak COMDAT symbols leak into baseline
+  # x86-64 translation units.
+  set_source_files_properties(numpy_argsort_avx2.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx2;-mpopcnt;-fvisibility=hidden;-fvisibility-inlines-hidden")
+  set_source_files_properties(numpy_argsort_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512vl;-mpopcnt;-fvisibility=hidden;-fvisibility-inlines-hidden")
 endif()
 # Stage DreamPlace ICCAD2015 and Xplace GPUGR FLUTE lookup tables under
 # <build>/share/ecc-placeopt/ so out-of-tree build/CTest binaries resolve them

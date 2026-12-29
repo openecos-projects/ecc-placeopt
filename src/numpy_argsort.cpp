@@ -89,12 +89,15 @@ template <class T> std::vector<std::size_t> sort(const std::vector<T>& input) {
   std::iota(order.begin(), order.end(), 0);
   if (input.size() < 2) return order;
 #ifdef ECC_PLACEOPT_X86_ARGSORT
+  static const int cpu_init = (__builtin_cpu_init(), 0);
+  (void)cpu_init;
   auto values = input;
-  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl")) {
+  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+      __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("popcnt")) {
     detail::argsort_avx512(values.data(), order.data(), order.size());
     return order;
   }
-  if (__builtin_cpu_supports("avx2")) {
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) {
     detail::argsort_avx2(values.data(), order.data(), order.size());
     return order;
   }

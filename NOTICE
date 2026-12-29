@@ -37,3 +37,27 @@ Please review their respective license files under thirdparty/:
 
 7. Intel x86-simd-sort subset (thirdparty/x86-simd-sort) & NumPy header (thirdparty/numpy)
    License: BSD-3-Clause
+
+8. OpenROAD Steiner/Prim-Dijkstra subset (src/analysis/steiner/openroad_flute.cc,
+   src/analysis/steiner/openroad_pd.cc)
+   Copyright (c) 2019-2023, The Regents of the University of California / Precision Innovations Inc.
+   License: BSD-3-Clause
+
+9. iEDA / ECC-Tools native integration libraries (linked via EccToolsPlaceopt)
+   License: MulanPSL-2.0
+
+10. Berkeley ABC (optional standalone synthesis library built when
+    ECC_PLACEOPT_ABC_SOURCE_DIR is configured)
+    Copyright (c) The Regents of the University of California
+    License: MIT License
+
+11. CUDD (optional decision diagram library linked transitively by external STA builds)
+    Copyright (c) 1995-2015, Regents of the University of Colorado
+    License: BSD-3-Clause
+
+12. Optional OpenSTA Backend Linkage Notice
+    ecc-placeopt source code is licensed under the MIT License. When built and
+    linked against an EccTools::ieco library compiled with OpenSTA enabled,
+    OpenSTA is licensed under the GNU General Public License v3.0 or later
+    (GPL-3.0-or-later), and runtime execution logs emit:
+      [ecc-placeopt] Notice: linked with OpenSTA (GPLv3).

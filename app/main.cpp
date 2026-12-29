@@ -110,6 +110,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--min-route-layer <name|idx>] [--max-route-layer <name|idx>]\n"
         "  [--rt-config <routing.json>] [--rt-threads <N>] [--rt-temp-dir <dir>]\n"
         "  [--enable-detailed-route <0|1>] [--dr-mode fresh|resident|verified-native-gr]\n"
+        "  [--fail-on-dr-drc <0|1>]\n"
         "  [--post-gr-data-only <0|1>] [--post-gr-vt-sweep <0|1>] [--post-gr-early-tree <0|1>]\n"
         "  [--post-gr-branch-split <0|1>] [--post-gr-logic-isolation <0|1>] [--post-gr-tns-polish <0|1>]\n"
         "  [--post-gr-vg-probes <count>] [--post-gr-vg-policy legacy|prefilter|per-net|joint]\n"
@@ -378,9 +379,7 @@ int main(int argc, char** argv) {
           phase2.max_cones = static_cast<uint32_t>(std::stoull(n));
         }
       }
-      if (ieco::TimingView::isOpenStaAvailable()) {
-        std::cout << "[ecc-placeopt] Notice: linked with OpenSTA (GPLv3).\n";
-      }
+      flows::emitOpenStaNoticeOnce();
       const fs::path db_config_path = args["db-config"];
       std::ifstream db_stream(db_config_path);
       if (!db_stream) throw std::runtime_error("cannot read " + db_config_path.string());
@@ -463,6 +462,10 @@ int main(int argc, char** argv) {
       if (args.count("enable-detailed-route")) {
         ucfg.enable_detailed_route = (args["enable-detailed-route"] != "0" &&
                                       args["enable-detailed-route"] != "false");
+      }
+      if (args.count("fail-on-dr-drc")) {
+        ucfg.fail_on_dr_drc = (args["fail-on-dr-drc"] != "0" &&
+                               args["fail-on-dr-drc"] != "false");
       }
       if (args.count("enable-preplace-drv")) {
         ucfg.enable_preplace_drv = (args["enable-preplace-drv"] != "0" &&
@@ -896,6 +899,24 @@ int main(int argc, char** argv) {
         apply("max-route-layer", cfg.max_route_layer);
         if (cfg.max_route_layer >= 0 && cfg.max_route_layer < cfg.min_route_layer) {
           throw std::invalid_argument("max-route-layer is below min-route-layer");
+        }
+        const auto& rlayers = dv.routingLayers();
+        auto layerNameForIdx = [&](int32_t idx) -> std::string {
+          for (const auto& rl : rlayers) {
+            if (rl.layer_index == idx) return rl.name;
+          }
+          if (idx >= 0 && static_cast<size_t>(idx) < rlayers.size()) {
+            return rlayers[static_cast<size_t>(idx)].name;
+          }
+          return {};
+        };
+        if (args.count("min-route-layer") || cfg.min_route_layer > 0) {
+          const std::string lname = layerNameForIdx(cfg.min_route_layer);
+          if (!lname.empty()) cfg.rt_overrides["-bottom_routing_layer"] = lname;
+        }
+        if (args.count("max-route-layer") || cfg.max_route_layer >= 0) {
+          const std::string lname = layerNameForIdx(cfg.max_route_layer);
+          if (!lname.empty()) cfg.rt_overrides["-top_routing_layer"] = lname;
         }
         if (args.count("late-temp-c")) {
           cfg.late_temperature_c = std::stod(args["late-temp-c"]);
@@ -1552,9 +1573,7 @@ int main(int argc, char** argv) {
 
     // ECC create_db_engine: config, tech LEF, LEFs, then the DEF input.
 #if ECC_PLACEOPT_HAS_IECO
-    if (ieco::TimingView::isOpenStaAvailable()) {
-      std::cout << "[ecc-placeopt] Notice: linked with OpenSTA (GPLv3).\n";
-    }
+    flows::emitOpenStaNoticeOnce();
 #endif
     const fs::path db_config_path = args["db-config"];
     std::ifstream db_stream(db_config_path);

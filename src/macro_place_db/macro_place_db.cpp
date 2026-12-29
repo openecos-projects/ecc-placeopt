@@ -21,6 +21,7 @@
 #include "PlaceoptSession.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -98,6 +99,7 @@ void MacroPlaceDB::init_db_impl(PlaceOptConfig& cfg, const python_interface::Pla
   if (cfg.timing.with_sta) {
     if (timing_export == nullptr) throw std::invalid_argument("with_sta requires the placement timing export");
     timing = MacroPlaceDBTiming::from_rawdb(rawdb, *timing_export);
+    reconstruct_pin_directions_from_timing();
     for (const auto& extra_clk : timing->extra_clock_net_names) {
       if (std::find(clock_net_names.begin(), clock_net_names.end(), extra_clk) == clock_net_names.end()) {
         clock_net_names.push_back(extra_clk);
@@ -673,6 +675,188 @@ std::vector<int32_t> MacroPlaceDB::external_pad_net_ids() const {
   return result;
 }
 
+void MacroPlaceDB::reconstruct_pin_directions_from_timing() {
+  if (!timing) return;
+  const std::size_t np = pin2node_map.size();
+  if (np == 0) return;
+
+  auto canonical_dir_token = [](const std::string& raw) -> std::string {
+    std::string tok;
+    tok.reserve(raw.size());
+    for (unsigned char c : raw) {
+      if (!std::isspace(c)) tok.push_back(static_cast<char>(std::toupper(c)));
+    }
+    return tok;
+  };
+  auto is_known_dir = [&](const std::string& raw) -> bool {
+    const std::string tok = canonical_dir_token(raw);
+    return tok == "INPUT" || tok == "I" || tok == "IN" ||
+           tok == "OUTPUT" || tok == "O" || tok == "OUT" || tok == "OUTPUT_TRISTATE" ||
+           tok == "INOUT" || tok == "IO" || tok == "FEEDTHRU";
+  };
+
+  bool needs_reconstruct = (pin_direct.size() != np);
+  if (!needs_reconstruct) {
+    std::size_t valid_count = 0;
+    for (const auto& raw : pin_direct) {
+      if (is_known_dir(raw)) {
+        ++valid_count;
+      } else if (canonical_dir_token(raw) != "UNKNOWN") {
+        needs_reconstruct = true;
+        break;
+      }
+    }
+    if (valid_count == 0) needs_reconstruct = true;
+  }
+  if (!needs_reconstruct) return;
+
+  const auto& t = *timing;
+  const int32_t port_begin = num_physical_nodes - num_terminal_NIs;
+  std::vector<uint8_t> is_in(np, 0);
+  std::vector<uint8_t> is_out(np, 0);
+
+  auto resolve_node_cell_id = [&](int32_t node) -> int32_t {
+    if (node < 0) return -1;
+    if (static_cast<std::size_t>(node) < t.inst_cell_id.data.size() &&
+        t.inst_cell_id.data[static_cast<std::size_t>(node)] >= 0) {
+      return t.inst_cell_id.data[static_cast<std::size_t>(node)];
+    }
+    if (static_cast<std::size_t>(node) < t.inst_main_id.data.size() &&
+        static_cast<std::size_t>(node) < t.inst_libcell_offset.data.size()) {
+      const int32_t mid = t.inst_main_id.data[static_cast<std::size_t>(node)];
+      const int32_t off = t.inst_libcell_offset.data[static_cast<std::size_t>(node)];
+      if (mid >= 0 && off >= 0 &&
+          static_cast<std::size_t>(mid + 1) < t.main_id_2_cell_id_start.data.size()) {
+        const int32_t cid = t.main_id_2_cell_id_start.data[static_cast<std::size_t>(mid)] + off;
+        if (cid >= t.main_id_2_cell_id_start.data[static_cast<std::size_t>(mid)] &&
+            cid < t.main_id_2_cell_id_start.data[static_cast<std::size_t>(mid + 1)]) {
+          return cid;
+        }
+      }
+    }
+    return -1;
+  };
+
+  // Source 1: Liberty cell arcs (covers combinational, sequential, LCB/ICG, clock buffers).
+  if (t.cell_id_2_arc_id_start.data.size() >= 2 && !t.flat_libarc_names.empty()) {
+    const std::size_t num_cells = t.cell_id_2_arc_id_start.data.size() - 1;
+    std::vector<std::unordered_set<std::string>> cell_in_ports(num_cells);
+    std::vector<std::unordered_set<std::string>> cell_out_ports(num_cells);
+    const bool has_checks = (t.flat_libarc_check_types.data.size() == t.flat_libarc_names.size());
+    for (std::size_t cid = 0; cid < num_cells; ++cid) {
+      const int32_t ab = t.cell_id_2_arc_id_start.data[cid];
+      const int32_t ae = t.cell_id_2_arc_id_start.data[cid + 1];
+      for (int32_t a = ab; a < ae; ++a) {
+        if (a < 0 || static_cast<std::size_t>(a) >= t.flat_libarc_names.size()) continue;
+        const auto& pair = t.flat_libarc_names[static_cast<std::size_t>(a)];
+        const bool is_check = has_checks && (t.flat_libarc_check_types.data[static_cast<std::size_t>(a)] != 0);
+        if (!pair[0].empty()) cell_in_ports[cid].insert(pair[0]);
+        if (!pair[1].empty()) {
+          if (is_check) {
+            cell_in_ports[cid].insert(pair[1]);
+          } else {
+            cell_out_ports[cid].insert(pair[1]);
+          }
+        }
+      }
+    }
+    for (std::size_t p = 0; p < np; ++p) {
+      const int32_t node = pin2node_map[p];
+      if (node < 0 || node >= port_begin) continue;
+      const int32_t cid = resolve_node_cell_id(node);
+      if (cid < 0 || static_cast<std::size_t>(cid) >= num_cells) continue;
+      std::string port_name;
+      if (p < t.pin_2_libpin_offset.data.size() &&
+          t.pin_2_libpin_offset.data[p] >= 0 &&
+          static_cast<std::size_t>(cid + 1) < t.cell_id_2_libpin_id_start.data.size()) {
+        const int32_t lidx = t.cell_id_2_libpin_id_start.data[static_cast<std::size_t>(cid)] +
+                             t.pin_2_libpin_offset.data[p];
+        if (lidx >= 0 && static_cast<std::size_t>(lidx) < t.flat_lib_pin_names.size()) {
+          port_name = t.flat_lib_pin_names[static_cast<std::size_t>(lidx)];
+        }
+      }
+      if (port_name.empty() && p < pin_names.size()) {
+        const std::string& full = pin_names[p];
+        const auto sep = full.find_last_of(":/");
+        port_name = (sep != std::string::npos) ? full.substr(sep + 1) : full;
+      }
+      if (port_name.empty()) continue;
+      if (cell_in_ports[static_cast<std::size_t>(cid)].count(port_name)) is_in[p] = 1;
+      if (cell_out_ports[static_cast<std::size_t>(cid)].count(port_name)) is_out[p] = 1;
+    }
+  }
+
+  // Source 2: Instance timing arcs (src_pin -> dst_pin on each cell instance).
+  if (!t.flat_inst_arcs_by_level.data.empty() && t.flat_inst_arcs_by_level.shape.size() == 2 &&
+      t.flat_inst_arcs_by_level.shape[1] >= 2) {
+    const int64_t rows_n = t.flat_inst_arcs_by_level.shape[0];
+    const int64_t cols = t.flat_inst_arcs_by_level.shape[1];
+    for (int64_t r = 0; r < rows_n; ++r) {
+      const int32_t* row = t.flat_inst_arcs_by_level.data.data() + r * cols;
+      const int32_t src = row[0];
+      const int32_t dst = row[1];
+      if (src >= 0 && static_cast<std::size_t>(src) < np) is_in[static_cast<std::size_t>(src)] = 1;
+      if (dst >= 0 && static_cast<std::size_t>(dst) < np) is_out[static_cast<std::size_t>(dst)] = 1;
+    }
+  }
+
+  // Source 3: Net driver map and signal net arcs (also classifies tie cells & top-level IO ports).
+  for (int32_t drv : t.net2driver_pin_map.data) {
+    if (drv < 0 || static_cast<std::size_t>(drv) >= np) continue;
+    const int32_t node = pin2node_map[static_cast<std::size_t>(drv)];
+    if (node >= port_begin) {
+      is_in[static_cast<std::size_t>(drv)] = 1;   // Primary INPUT port drives the net.
+    } else {
+      is_out[static_cast<std::size_t>(drv)] = 1;  // Cell OUTPUT pin drives the net.
+    }
+  }
+  if (!t.net_flat_arcs.data.empty() && t.net_flat_arcs.shape.size() == 2 &&
+      t.net_flat_arcs.shape[1] >= 2) {
+    const int64_t rows_n = t.net_flat_arcs.shape[0];
+    const int64_t cols = t.net_flat_arcs.shape[1];
+    for (int64_t r = 0; r < rows_n; ++r) {
+      const int32_t* row = t.net_flat_arcs.data.data() + r * cols;
+      const int32_t drv = row[0];
+      const int32_t snk = row[1];
+      if (drv >= 0 && static_cast<std::size_t>(drv) < np) {
+        const int32_t node = pin2node_map[static_cast<std::size_t>(drv)];
+        if (node >= port_begin) is_in[static_cast<std::size_t>(drv)] = 1;
+        else is_out[static_cast<std::size_t>(drv)] = 1;
+      }
+      if (snk >= 0 && static_cast<std::size_t>(snk) < np) {
+        const int32_t node = pin2node_map[static_cast<std::size_t>(snk)];
+        if (node >= port_begin) is_out[static_cast<std::size_t>(snk)] = 1;
+        else is_in[static_cast<std::size_t>(snk)] = 1;
+      }
+    }
+  }
+
+  // Source 4: FF clock pins are cell INPUT pins.
+  if (!t.clock_pins.data.empty() && !t.FF_ids.data.empty()) {
+    std::unordered_set<int32_t> ff_set(t.FF_ids.data.begin(), t.FF_ids.data.end());
+    for (int32_t ck_pin : t.clock_pins.data) {
+      if (ck_pin < 0 || static_cast<std::size_t>(ck_pin) >= np) continue;
+      if (ff_set.count(pin2node_map[static_cast<std::size_t>(ck_pin)])) {
+        is_in[static_cast<std::size_t>(ck_pin)] = 1;
+      }
+    }
+  }
+
+  pin_direct.resize(np);
+  for (std::size_t p = 0; p < np; ++p) {
+    if (is_known_dir(pin_direct[p])) continue;
+    if (is_in[p] && is_out[p]) {
+      pin_direct[p] = "INOUT";
+    } else if (is_out[p]) {
+      pin_direct[p] = "OUTPUT";
+    } else if (is_in[p]) {
+      pin_direct[p] = "INPUT";
+    } else {
+      pin_direct[p] = "UNKNOWN";
+    }
+  }
+}
+
 void MacroPlaceDB::exclude_clock_nets_from_timing_arcs() {
   if (!timing) return;
   auto& starts = timing->net_flat_arcs_start;
@@ -906,6 +1090,7 @@ Json MacroPlaceDB::rebuild(PlaceOptConfig& cfg, const python_interface::PlaceDB&
   if (cfg.timing.with_sta) {
     if (timing_export == nullptr) throw std::invalid_argument("with_sta requires the placement timing export");
     timing = MacroPlaceDBTiming::from_rawdb(rawdb, *timing_export);
+    reconstruct_pin_directions_from_timing();
     for (const auto& extra_clk : timing->extra_clock_net_names) {
       if (std::find(clock_net_names.begin(), clock_net_names.end(), extra_clk) == clock_net_names.end()) {
         clock_net_names.push_back(extra_clk);

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <unistd.h>
 
@@ -285,6 +286,10 @@ std::string UnifiedFlowTelemetry::toJsonString(int indent) const {
   if (!failure_reason.empty()) j["failure_reason"] = failure_reason;
   j["stopped_after"] = stopped_after;
   j["total_wall_ms"] = total_wall_ms;
+  if (dr_summary_available) {
+    j["dr_drc_clean"] = dr_drc_clean;
+    j["dr_total_violations"] = dr_total_violations;
+  }
   j["stages"] = nlohmann::json::array();
   for (const auto& st : stages) {
     nlohmann::json sj;
@@ -307,11 +312,29 @@ std::string UnifiedFlowTelemetry::toJsonString(int indent) const {
       sj["dr_mode"] = st.dr_mode;
       sj["metrics_stage"] = "pre_dr";
     }
+    if (st.dr_summary_available) {
+      sj["dr_drc_clean"] = (st.dr_total_violations == 0);
+      sj["dr_within_net_violations"] = st.dr_within_net_violations;
+      sj["dr_among_net_violations"] = st.dr_among_net_violations;
+      sj["dr_total_violations"] = st.dr_total_violations;
+      sj["dr_via_count"] = st.dr_via_count;
+      sj["dr_patch_count"] = st.dr_patch_count;
+      sj["dr_wirelength_um"] = st.dr_wirelength_um;
+    }
     if (!st.checkpoint_def.empty()) sj["checkpoint_def"] = st.checkpoint_def;
     if (!st.checkpoint_verilog.empty()) sj["checkpoint_verilog"] = st.checkpoint_verilog;
     j["stages"].push_back(std::move(sj));
   }
   return j.dump(indent);
+}
+
+void emitOpenStaNoticeOnce() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      std::cout << "[ecc-placeopt] Notice: linked with OpenSTA (GPLv3).\n";
+    }
+  });
 }
 
 bool UnifiedFlowTelemetry::writeJsonFile(const std::filesystem::path& path) const {

@@ -87,6 +87,9 @@ void testCliParity(const std::string& bin) {
         "--early-temp-c",
         "--dr-mode",
         "verified-native-gr",
+        "--fail-on-dr-drc",
+        "--min-route-layer",
+        "--max-route-layer",
         "--sta-backend",
         "--sta-threads",
         "--sizer-config",
@@ -216,20 +219,40 @@ void testConfigRobustnessAndTelemetry() {
     check(cfg.timing.net_weighting_npaths == 128, "valid net_weighting_npaths='128' must parse to 128");
   }
 
-  // 3. Telemetry JSON serializes metrics_stage="pre_dr" & checkpoint paths for DR stages
+  // 3. Telemetry JSON serializes metrics_stage="pre_dr", DR summary counts & checkpoint paths
   ecc_placeopt::flows::UnifiedFlowTelemetry tel;
   tel.design_name = "demo_top";
   tel.completed = true;
+  tel.dr_summary_available = true;
+  tel.dr_total_violations = 5;
+  tel.dr_drc_clean = false;
   ecc_placeopt::flows::StageTelemetry st;
   st.stage = "detailed_route";
   st.dr_mode = "verified-native-gr";
+  st.dr_summary_available = true;
+  st.dr_within_net_violations = 2;
+  st.dr_among_net_violations = 3;
+  st.dr_total_violations = 5;
+  st.dr_via_count = 42;
+  st.dr_patch_count = 1;
+  st.dr_wirelength_um = 123.5;
   st.checkpoint_def = "/tmp/final.def";
   st.checkpoint_verilog = "/tmp/final.v";
   tel.stages.push_back(st);
   const auto dumped = ecc_placeopt::Params::Json::parse(tel.toJsonString());
+  check(dumped["dr_drc_clean"] == false && dumped["dr_total_violations"] == 5,
+        "top-level telemetry must surface residual DR DRC violations");
   check(dumped["stages"].size() == 1, "telemetry must serialize 1 stage");
   check(dumped["stages"][0]["metrics_stage"] == "pre_dr",
         "DR stage telemetry must tag metrics_stage='pre_dr'");
+  check(dumped["stages"][0]["dr_drc_clean"] == false &&
+            dumped["stages"][0]["dr_within_net_violations"] == 2 &&
+            dumped["stages"][0]["dr_among_net_violations"] == 3 &&
+            dumped["stages"][0]["dr_total_violations"] == 5 &&
+            dumped["stages"][0]["dr_via_count"] == 42 &&
+            dumped["stages"][0]["dr_patch_count"] == 1 &&
+            std::abs(dumped["stages"][0]["dr_wirelength_um"].get<double>() - 123.5) < 1e-6,
+        "DR stage telemetry must serialize all post-DR summary fields");
   check(dumped["stages"][0]["checkpoint_def"] == "/tmp/final.def",
         "telemetry must serialize checkpoint_def");
   check(dumped["stages"][0]["checkpoint_verilog"] == "/tmp/final.v",

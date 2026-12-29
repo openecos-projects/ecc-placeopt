@@ -17,6 +17,9 @@
 #include <ecc_placeopt/io/export_sanitizer.h>
 #include <ecc_placeopt/placer.h>
 #include <ecc_placeopt/timing_model.h>
+#if ECC_PLACEOPT_HAS_IECO
+#include <ecc_placeopt/flows/unified_flow_types.hpp>
+#endif
 
 #include "PlaceoptSession.h"
 
@@ -102,6 +105,9 @@ void seed_all(uint64_t seed, bool deterministic) {
 }
 
 PlacementEngine::PlacementEngine(const PlaceOptConfig& cfg_) : cfg(cfg_) {
+#if ECC_PLACEOPT_HAS_IECO
+  flows::emitOpenStaNoticeOnce();
+#endif
   if (cfg.gp.evaluate_pl) unsupported("evaluate_pl");
   seed_all(cfg.device.random_seed, cfg.device.deterministic_flag);
 #ifdef _OPENMP

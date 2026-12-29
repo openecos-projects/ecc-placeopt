@@ -109,10 +109,16 @@ void validate_native_sizing_execution(const Params& params) {
 namespace {
 
 void normalize_openroad_vt_suffixes(Params& params) {
-  Json raw = params.get("openroad_vt_suffixes", Json::array({"H7H", "H7R", "H7L"}));
+  if (!params.has("openroad_vt_suffixes") || params.get("openroad_vt_suffixes").is_null()) {
+    params.set("openroad_vt_suffixes", Json::array());
+    return;
+  }
+  Json raw = params.get("openroad_vt_suffixes");
   std::vector<std::string> values;
+  bool had_explicit_nonempty = false;
   if (raw.is_string()) {
     std::string text = raw.get<std::string>();
+    had_explicit_nonempty = !text.empty();
     for (char& c : text) {
       if (c == ';') c = ',';
     }
@@ -124,6 +130,7 @@ void normalize_openroad_vt_suffixes(Params& params) {
       start = comma + 1;
     }
   } else if (raw.is_array()) {
+    had_explicit_nonempty = !raw.empty();
     for (const auto& item : raw) values.push_back(to_str(item));
   } else {
     fail("openroad_vt_suffixes must be a list or comma-separated string");
@@ -136,7 +143,7 @@ void normalize_openroad_vt_suffixes(Params& params) {
     for (const auto& item : unique) seen |= item == stripped;
     if (!seen) unique.push_back(stripped);
   }
-  if (unique.empty()) {
+  if (had_explicit_nonempty && unique.empty()) {
     fail("openroad_vt_suffixes must contain at least one non-empty suffix");
   }
   params.set("openroad_vt_suffixes", unique);
@@ -424,9 +431,13 @@ void apply_discrete_net_gradient_defaults(Params& params, FlowKind flow_kind) {
   if (drive_type_mode != "single_fixed" && drive_type_mode != "four_strength_table" && drive_type_mode != "fast_buffers") {
     fail("unsupported buffering candidate drive type mode: " + drive_type_mode);
   }
-  if (drive_type_mode == "single_fixed" && params.get("buffering_fixed_bsu_index").is_null()
-      && jc::strip(str_or(params, "buffering_fixed_buffer_master", "")).empty()) {
-    fail("discrete_net_gradient requires buffering_fixed_buffer_master or buffering_fixed_bsu_index");
+  // Empty buffering_fixed_buffer_master with null buffering_fixed_bsu_index
+  // auto-discovers a median non-delay buffer from the loaded Liberty library.
+  if (drive_type_mode == "single_fixed" && params.get("buffering_fixed_bsu_index").is_null()) {
+    const std::string raw_master = str_or(params, "buffering_fixed_buffer_master", "");
+    if (!raw_master.empty() && jc::strip(raw_master).empty()) {
+      fail("buffering_fixed_buffer_master must not be whitespace-only");
+    }
   }
   if (drive_type_mode == "four_strength_table") {
     if (mode != "candidate") fail("four_strength_table requires buffering_mode=candidate");

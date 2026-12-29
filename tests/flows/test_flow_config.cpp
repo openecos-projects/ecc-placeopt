@@ -193,5 +193,55 @@ int main() {
             && phases[2].action == "vt_slow",
         "diff_sizing accepts vt/vt_fast/vt_slow phases");
 
+  // PO-FLOWS P1-7: Flow profiles and config defaults must be strictly PDK-agnostic
+  // (no proprietary cell master or VT-suffix hardcodes).
+  for (const auto& [k, v] : SEGMENT_COUNT_DIRECT_JOINT_DEFAULTS()) {
+    if (k == "buffering_fixed_buffer_master") {
+      check(v.is_string() && v.get<std::string>().empty(),
+            "SEGMENT_COUNT_DIRECT_JOINT_DEFAULTS must leave buffering_fixed_buffer_master empty");
+    }
+  }
+  for (const auto& [k, v] : BUFFERING_DEFAULTS()) {
+    if (k == "buffering_fixed_buffer_master") {
+      check(v.is_string() && v.get<std::string>().empty(),
+            "BUFFERING_DEFAULTS must leave buffering_fixed_buffer_master empty");
+    }
+  }
+  check(placement["openroad_vt_suffixes"].is_array() && placement["openroad_vt_suffixes"].empty(),
+        "default openroad_vt_suffixes must be empty (PDK-agnostic)");
+  auto custom_vt = resolve_flow_config(
+      {{"flow_kind", "placement"}, {"openroad_vt_suffixes", Params::Json::array({"LVT", "SVT", "HVT"})}},
+      {"flow_kind", "openroad_vt_suffixes"});
+  check(custom_vt["openroad_vt_suffixes"] == Params::Json::array({"LVT", "SVT", "HVT"}),
+        "explicit openroad_vt_suffixes are preserved");
+  check(error_of({{"openroad_vt_suffixes", Params::Json::array({"   "})}})
+            .find("openroad_vt_suffixes") != std::string::npos,
+        "explicit blank openroad_vt_suffixes are rejected");
+  auto auto_fixed_buf = resolve_flow_config(
+      {{"flow_kind", "buffering"},
+       {"buffering_mode", "candidate"},
+       {"buffering_candidate_strategy", "discrete_net_gradient"},
+       {"buffering_candidate_drive_type_mode", "single_fixed"},
+       {"buffering_fixed_buffer_master", ""}},
+      {"flow_kind", "buffering_mode", "buffering_candidate_strategy",
+       "buffering_candidate_drive_type_mode", "buffering_fixed_buffer_master"});
+  check(auto_fixed_buf["buffering_fixed_buffer_master"] == "",
+        "single_fixed accepts empty buffering_fixed_buffer_master for Liberty auto-discovery");
+  bool rejected_blank_master = false;
+  try {
+    (void)resolve_flow_config(
+        {{"flow_kind", "buffering"},
+         {"buffering_mode", "candidate"},
+         {"buffering_candidate_strategy", "discrete_net_gradient"},
+         {"buffering_candidate_drive_type_mode", "single_fixed"},
+         {"buffering_fixed_buffer_master", "   "}},
+        {"flow_kind", "buffering_mode", "buffering_candidate_strategy",
+         "buffering_candidate_drive_type_mode", "buffering_fixed_buffer_master"});
+  } catch (const std::invalid_argument& err) {
+    rejected_blank_master =
+        std::string(err.what()).find("buffering_fixed_buffer_master") != std::string::npos;
+  }
+  check(rejected_blank_master, "whitespace-only buffering_fixed_buffer_master is rejected");
+
   return failures == 0 ? 0 : 1;
 }

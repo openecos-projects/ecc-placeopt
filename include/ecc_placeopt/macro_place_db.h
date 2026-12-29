@@ -124,6 +124,12 @@ class MacroPlaceDB {
   /// macroPlaceDB._exclude_clock_nets_from_timing_arcs().
   void exclude_clock_nets_from_timing_arcs();
 
+  /// When timing metadata is loaded and rawdb.pin_direct contains non-direction
+  /// tokens (e.g. legacy orientation strings such as "N_R0"/"FS_MX") or is
+  /// empty, reconstruct canonical I/O directions ("INPUT"/"OUTPUT"/"INOUT")
+  /// from Liberty arcs and timing connectivity.
+  void reconstruct_pin_directions_from_timing();
+
   // counts
   int32_t num_physical_nodes = 0;
   int32_t num_terminals = 0;

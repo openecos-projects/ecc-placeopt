@@ -44,9 +44,11 @@ bool shouldStopAfter(UnifiedStage stage, const UnifiedFlowConfig& cfg) {
   return cfg.stop_after != UnifiedStage::kNone && cfg.stop_after == stage;
 }
 
-// The early GR reader accepts integer JSON settings as well as strings. The
-// native full-route wrapper accepts strings only, including its override map.
-std::map<std::string, std::string> nativeRouteOptions(const UnifiedFlowConfig& cfg) {
+// The early GR reader accepts integer/boolean JSON settings as well as strings.
+// The native full-route wrapper accepts strings only, including its override map.
+std::map<std::string, std::string> nativeRouteOptions(
+    const UnifiedFlowConfig& cfg,
+    const std::vector<ieco::RoutingLayerInfo>& routing_layers) {
   std::ifstream input(cfg.rt_config_file);
   if (!input) throw std::runtime_error("cannot open RT config " + cfg.rt_config_file.string());
   const auto config = nlohmann::json::parse(input);
@@ -57,7 +59,32 @@ std::map<std::string, std::string> nativeRouteOptions(const UnifiedFlowConfig& c
                           "-thread_number", "-output_inter_result", "-enable_timing", "-output_csv"}) {
     if (!rt.contains(key) || rt.at(key).is_null()) continue;
     const auto& value = rt.at(key);
-    options[key] = value.is_number_integer() ? value.dump() : value.get<std::string>();
+    if (value.is_string()) {
+      options[key] = value.get<std::string>();
+    } else if (value.is_boolean()) {
+      options[key] = value.get<bool>() ? "1" : "0";
+    } else if (value.is_number_integer()) {
+      options[key] = value.dump();
+    } else {
+      throw std::invalid_argument(std::string("unsupported JSON value type for RT option ") + key);
+    }
+  }
+  auto resolveLayerName = [&](int32_t idx) -> std::string {
+    for (const auto& rl : routing_layers) {
+      if (rl.layer_index == idx) return rl.name;
+    }
+    if (idx >= 0 && static_cast<size_t>(idx) < routing_layers.size()) {
+      return routing_layers[static_cast<size_t>(idx)].name;
+    }
+    return {};
+  };
+  if (cfg.min_route_layer > 0) {
+    const std::string lname = resolveLayerName(cfg.min_route_layer);
+    if (!lname.empty()) options["-bottom_routing_layer"] = lname;
+  }
+  if (cfg.max_route_layer >= 0) {
+    const std::string lname = resolveLayerName(cfg.max_route_layer);
+    if (!lname.empty()) options["-top_routing_layer"] = lname;
   }
   for (const auto& [key, value] : cfg.rt_overrides) {
     if (!value.empty()) options[key] = value;
@@ -81,9 +108,13 @@ struct TemporaryRouteDef {
   }
 };
 
-void runFreshDetailedRoute(ieco::EcoSession& session, const UnifiedFlowConfig& cfg,
-                           std::filesystem::path def) {
-  const auto options = nativeRouteOptions(cfg);
+ecc_placeopt_native::NativeRtResult runFreshDetailedRoute(ieco::EcoSession& session,
+                                                          const UnifiedFlowConfig& cfg,
+                                                          std::filesystem::path def) {
+  const std::vector<ieco::RoutingLayerInfo> routing_layers =
+      session.design().isAttached() ? session.design().routingLayers()
+                                    : std::vector<ieco::RoutingLayerInfo>{};
+  const auto options = nativeRouteOptions(cfg, routing_layers);
   // A standalone --resume-from detailed_route already loaded the requested DEF.
   const bool reload = cfg.resume_from != UnifiedStage::kDetailedRoute;
   TemporaryRouteDef tmp;
@@ -111,6 +142,7 @@ void runFreshDetailedRoute(ieco::EcoSession& session, const UnifiedFlowConfig& c
   }
   const auto result = ecc_placeopt_native::runNativeRouting({}, options);
   if (!result.ok) throw std::runtime_error("full iRT failed: " + result.message);
+  return result;
 }
 
 void extractAllGrParasitics(ieco::RoutingView& routing,
@@ -3388,6 +3420,38 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       st.dr_mode = resident ? "resident"
                             : (verified_native_gr ? "verified_native_gr" : "fresh");
     }
+    auto recordDrSummary = [&](bool available, uint64_t within_v, uint64_t among_v,
+                               uint64_t total_v, uint64_t via_n, uint64_t patch_n, double wl_um) {
+      if (!available) return;
+      st.dr_summary_available = true;
+      st.dr_within_net_violations = within_v;
+      st.dr_among_net_violations = among_v;
+      st.dr_total_violations = total_v;
+      st.dr_via_count = via_n;
+      st.dr_patch_count = patch_n;
+      st.dr_wirelength_um = wl_um;
+      res.dr_summary_available = true;
+      res.dr_within_net_violations = within_v;
+      res.dr_among_net_violations = among_v;
+      res.dr_total_violations = total_v;
+      res.dr_via_count = via_n;
+      res.dr_patch_count = patch_n;
+      res.dr_wirelength_um = wl_um;
+      telemetry.dr_summary_available = true;
+      telemetry.dr_total_violations = total_v;
+      telemetry.dr_drc_clean = (total_v == 0);
+      std::clog << "[iECO-DR] summary mode=" << st.dr_mode
+                << " drc_total=" << total_v
+                << " (within=" << within_v << ", among=" << among_v << ")"
+                << " wl_um=" << wl_um
+                << " vias=" << via_n
+                << " patches=" << patch_n << std::endl;
+      if (total_v > 0) {
+        std::cerr << "[iECO-DR] WARNING: detailed routing finished with " << total_v
+                  << " residual physical DRC violation(s) (within=" << within_v
+                  << ", among=" << among_v << ")" << std::endl;
+      }
+    };
     try {
       if (cfg.resume_from == UnifiedStage::kDetailedRoute && !route) {
         throw std::invalid_argument(
@@ -3488,12 +3552,21 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         std::clog << "[iECO-DR] mode=verified_native_gr" << std::endl;
         session.timing().detach();
         const bool ok = session.routing().handoffToDetailedRouter(true);
+        const auto dr_sum = session.routing().lastDetailedRouteSummary();
         session.design().detach();
         if (!ok) throw std::runtime_error("verified-native-gr iRT handoff failed");
+        recordDrSummary(dr_sum.measured, dr_sum.within_net_violations, dr_sum.among_net_violations,
+                        dr_sum.total_violations, dr_sum.total_vias, dr_sum.total_patches,
+                        dr_sum.total_wirelength_um);
         res.handed_off_to_dr = true;
         if (!cfg.checkpoint_dir.empty() &&
             !saveStageCheckpoint(session, cfg.checkpoint_dir, "final", cfg.min_corner_lib_paths, &st)) {
           throw std::runtime_error("failed to save routed design in " + cfg.checkpoint_dir.string());
+        }
+        if (cfg.fail_on_dr_drc && st.dr_summary_available && st.dr_total_violations > 0) {
+          throw std::runtime_error("detailed routing finished with " +
+                                   std::to_string(st.dr_total_violations) +
+                                   " residual physical DRC violation(s) (--fail-on-dr-drc)");
         }
         st.stage = "detailed_route";
       } else {
@@ -3509,15 +3582,27 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           std::clog << "[iECO-DR] mode=resident" << std::endl;
           session.timing().detach();
           const bool ok = session.routing().handoffToDetailedRouter(true);
+          const auto dr_sum = session.routing().lastDetailedRouteSummary();
           session.design().detach();
           if (!ok) throw std::runtime_error("resident iRT handoff failed");
+          recordDrSummary(dr_sum.measured, dr_sum.within_net_violations, dr_sum.among_net_violations,
+                          dr_sum.total_violations, dr_sum.total_vias, dr_sum.total_patches,
+                          dr_sum.total_wirelength_um);
         } else {
-          runFreshDetailedRoute(session, cfg, st.checkpoint_def);
+          const auto dr_res = runFreshDetailedRoute(session, cfg, st.checkpoint_def);
+          recordDrSummary(dr_res.has_dr_summary, dr_res.within_net_violations,
+                          dr_res.among_net_violations, dr_res.total_violations,
+                          dr_res.total_vias, dr_res.total_patches, dr_res.total_wirelength_um);
         }
         res.handed_off_to_dr = true;
         if (!cfg.checkpoint_dir.empty() &&
             !saveStageCheckpoint(session, cfg.checkpoint_dir, "final", cfg.min_corner_lib_paths, &st)) {
           throw std::runtime_error("failed to save routed design in " + cfg.checkpoint_dir.string());
+        }
+        if (cfg.fail_on_dr_drc && st.dr_summary_available && st.dr_total_violations > 0) {
+          throw std::runtime_error("detailed routing finished with " +
+                                   std::to_string(st.dr_total_violations) +
+                                   " residual physical DRC violation(s) (--fail-on-dr-drc)");
         }
         st.stage = "detailed_route";
       }
@@ -3529,6 +3614,14 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     }
     st.wall_ms = std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - t0).count();
+    if (st.dr_summary_available) {
+      std::clog << "[iECO-STAGE] " << st.stage << " wall=" << (st.wall_ms * 1e-3)
+                << "s mode=" << st.dr_mode << " dr_drc=" << st.dr_total_violations
+                << " (within=" << st.dr_within_net_violations
+                << ", among=" << st.dr_among_net_violations << ")"
+                << " dr_wl_um=" << st.dr_wirelength_um
+                << " dr_vias=" << st.dr_via_count << std::endl;
+    }
     telemetry.stages.push_back(std::move(st));
     if (!telemetry.failure_reason.empty()) return res;
   }
@@ -3539,6 +3632,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
 
 UnifiedFlowTelemetry runFullUnifiedFlow(ieco::EcoSession& session,
                                         const UnifiedFlowConfig& cfg) {
+  emitOpenStaNoticeOnce();
   const auto t_start = std::chrono::steady_clock::now();
   UnifiedFlowTelemetry telemetry;
   telemetry.design_name = cfg.design_name;

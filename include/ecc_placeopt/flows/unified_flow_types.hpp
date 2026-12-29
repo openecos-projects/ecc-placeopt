@@ -152,6 +152,7 @@ struct UnifiedFlowConfig {
   bool gr_setup_use_lef_rc = false;
   bool enable_post_dr_zero_disp_eco = true;
   bool enable_detailed_route = false;  // Invokes native iRT when rt_config_file is set
+  bool fail_on_dr_drc = false;         // Fail Stage 8 when iRT reports residual physical DRC violations
   bool require_cts_config = false;     // Reject missing --cts-config instead of silently skipping iCTS
   DetailedRouteMode dr_mode = DetailedRouteMode::kFresh;
   bool use_exact_egr = true;           // Fast 3D incremental ExactEgr for Post-GR (override via --gr-router)
@@ -192,6 +193,13 @@ struct StageTelemetry {
   std::string checkpoint_def;
   std::string checkpoint_verilog;
   std::string dr_mode;  // Only populated when native detailed routing was requested.
+  bool dr_summary_available = false;
+  uint64_t dr_within_net_violations = 0;
+  uint64_t dr_among_net_violations = 0;
+  uint64_t dr_total_violations = 0;
+  uint64_t dr_via_count = 0;
+  uint64_t dr_patch_count = 0;
+  double dr_wirelength_um = 0.0;
 };
 
 struct UnifiedFlowTelemetry {
@@ -201,11 +209,17 @@ struct UnifiedFlowTelemetry {
   std::string failure_reason;
   std::string stopped_after;
   double total_wall_ms = 0.0;
+  bool dr_summary_available = false;
+  bool dr_drc_clean = false;
+  uint64_t dr_total_violations = 0;
   std::vector<StageTelemetry> stages;
 
   std::string toJsonString(int indent = 2) const;
   bool writeJsonFile(const std::filesystem::path& path) const;
 };
+
+/// Emit the optional OpenSTA (GPLv3) runtime notice at most once per process.
+void emitOpenStaNoticeOnce();
 
 /// Collect current design + timing + placement legality + routing metrics into
 /// a StageTelemetry record.

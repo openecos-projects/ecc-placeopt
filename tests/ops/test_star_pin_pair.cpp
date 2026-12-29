@@ -1,6 +1,7 @@
 #include <ecc_placeopt/config/config_loader.h>
 #include <ecc_placeopt/flows/timing_placement.h>
 #include <ecc_placeopt/macro_place_db.h>
+#include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
 #include <ecc_placeopt/ops/star_tdp/star_pin_pair.h>
 #include <ecc_placeopt/ops/star_tdp/star_timing_adjoint.h>
 
@@ -112,6 +113,84 @@ void check_external_pad_boundary() {
   TORCH_CHECK(torch::equal(pairs.drivers, torch::tensor({2, 4}, torch::kLong))
                   && torch::equal(pairs.sinks, torch::tensor({3, 5}, torch::kLong)),
               "Star must retain both internal logic and ordinary top-level connections");
+}
+
+void check_lcb_ff_clock_reconstructs_orientation_pin_direct() {
+  // LGDP P1-2: Legacy PlaceDB populated pin_direct with orientation strings
+  // ("N_R0", "FS_MX", "R0") instead of I/O directions ("INPUT", "OUTPUT").
+  // Verify BOTH LcbFfClock defense-in-depth fallback AND
+  // MacroPlaceDB::reconstruct_pin_directions_from_timing() accurately recover
+  // movable LCB leaf clock nets and cell/check-arc pin directions.
+  MacroPlaceDB db;
+  db.num_physical_nodes = 4;  // 0: movable LCB, 1: movable FF0, 2: movable FF1, 3: fixed clk port
+  db.num_terminals = 0;
+  db.num_terminal_NIs = 1;
+  db.node_names = {"u_lcb", "ff0", "ff1", "clk_in"};
+  db.net_names = {"clk_root", "clk_leaf", "data_net"};
+  db.clock_net_names = {"clk_root", "clk_leaf"};
+  // Pins:
+  //   0: clk_in (node 3, net 0 clk_root)
+  //   1: u_lcb:CK (node 0, net 0 clk_root)
+  //   2: u_lcb:GCLK (node 0, net 1 clk_leaf)
+  //   3: ff0:CK (node 1, net 1 clk_leaf)
+  //   4: ff1:CK (node 2, net 1 clk_leaf)
+  //   5: ff0:Q (node 1, net 2 data_net)
+  //   6: ff1:D (node 2, net 2 data_net)
+  db.pin_names = {"clk_in", "u_lcb:CK", "u_lcb:GCLK", "ff0:CK", "ff1:CK", "ff0:Q", "ff1:D"};
+  db.pin_direct = {"R0", "N_R0", "N_R0", "FS_MX", "N_R0", "FS_MX", "N_R0"};
+  db.pin2node_map = {3, 0, 0, 1, 2, 1, 2};
+  db.pin2net_map = {0, 0, 1, 1, 1, 2, 2};
+  db.flat_net2pin_map = {0, 1, 2, 3, 4, 5, 6};
+  db.flat_net2pin_start_map = {0, 2, 5, 7};
+
+  MacroPlaceDBTiming t;
+  // Two Liberty cells: cell 0 = ICGX1 (CK->GCLK delay arc), cell 1 = DFFX1 (CK->Q delay, CK->D check).
+  t.main_id_2_cell_id_start = MacroPlaceDBTiming::I32({0, 1, 2});
+  t.cell_id_2_arc_id_start = MacroPlaceDBTiming::I32({0, 1, 3});
+  t.inst_cell_id = MacroPlaceDBTiming::I32({0, 1, 1, -1});
+  t.inst_main_id = MacroPlaceDBTiming::I32({0, 1, 1, -1});
+  t.inst_libcell_offset = MacroPlaceDBTiming::I32({0, 0, 0, -1});
+  t.flat_libarc_names = {{"CK", "GCLK"}, {"CK", "Q"}, {"CK", "D"}};
+  t.flat_libarc_check_types = MacroPlaceDBTiming::I32({0, 0, 1});
+  t.clock_pins = MacroPlaceDBTiming::I32({3, 4});
+  t.FF_ids = MacroPlaceDBTiming::I32({1, 2});
+  t.net2driver_pin_map = MacroPlaceDBTiming::I32({-1, -1, 5});
+  db.timing = std::move(t);
+
+  // 1. Defense-in-depth: LcbFfClock must classify clk_leaf even BEFORE pin_direct reconstruction.
+  const auto roots_before = LcbFfClock::root_clock_net_ids(db, 1000);
+  TORCH_CHECK(roots_before == std::vector<int32_t>{0},
+              "LcbFfClock::root_clock_net_ids must exclude movable LCB leaf net even with orientation pin_direct");
+  const auto clk_before = LcbFfClock::build(db, 1000, 1.0, 1.0, 1.0);
+  TORCH_CHECK(clk_before.has_leaf_clocks() && clk_before.leaf_pair_count() == 2
+                  && clk_before.leaf_net_ids() == std::vector<int32_t>{1},
+              "LcbFfClock::build must discover movable LCB->FF leaf pairs even with orientation pin_direct");
+
+  // 2. MacroPlaceDB::reconstruct_pin_directions_from_timing() repairs pin_direct in place.
+  db.reconstruct_pin_directions_from_timing();
+  TORCH_CHECK(db.pin_direct.size() == 7, "reconstructed pin_direct size mismatch");
+  TORCH_CHECK(db.pin_direct[1] == "INPUT", "u_lcb:CK must reconstruct to INPUT, got ", db.pin_direct[1]);
+  TORCH_CHECK(db.pin_direct[2] == "OUTPUT", "u_lcb:GCLK must reconstruct to OUTPUT, got ", db.pin_direct[2]);
+  TORCH_CHECK(db.pin_direct[3] == "INPUT", "ff0:CK must reconstruct to INPUT, got ", db.pin_direct[3]);
+  TORCH_CHECK(db.pin_direct[4] == "INPUT", "ff1:CK must reconstruct to INPUT, got ", db.pin_direct[4]);
+  TORCH_CHECK(db.pin_direct[5] == "OUTPUT", "ff0:Q must reconstruct to OUTPUT, got ", db.pin_direct[5]);
+  TORCH_CHECK(db.pin_direct[6] == "INPUT", "ff1:D (check arc sink) must reconstruct to INPUT, got ", db.pin_direct[6]);
+
+  const auto clk_after = LcbFfClock::build(db, 1000, 1.0, 1.0, 1.0);
+  TORCH_CHECK(clk_after.has_leaf_clocks() && clk_after.leaf_pair_count() == 2
+                  && clk_after.leaf_net_ids() == std::vector<int32_t>{1},
+              "LcbFfClock::build must preserve movable LCB->FF leaf pairs after reconstruction");
+
+  // 3. Empty pin_direct also reconstructs cleanly.
+  db.pin_direct.clear();
+  db.reconstruct_pin_directions_from_timing();
+  TORCH_CHECK(db.pin_direct.size() == 7 && db.pin_direct[2] == "OUTPUT" && db.pin_direct[6] == "INPUT",
+              "empty pin_direct must reconstruct from timing");
+
+  // 4. Clean valid pin_direct is a strict no-op (e.g. preserves explicit INOUT/FEEDTHRU).
+  db.pin_direct = {"INPUT", "INPUT", "OUTPUT", "INPUT", "INPUT", "OUTPUT", "INOUT"};
+  db.reconstruct_pin_directions_from_timing();
+  TORCH_CHECK(db.pin_direct[6] == "INOUT", "valid pin_direct must not be overwritten");
 }
 
 void check_filter_non_authoritative_timing_arcs() {
@@ -308,6 +387,7 @@ int main(int argc, char**) {
     const auto device = argc > 1 ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
     check_rc(device);
     check_external_pad_boundary();
+    check_lcb_ff_clock_reconstructs_orientation_pin_direct();
     check_filter_non_authoritative_timing_arcs();
     check_snapshot_temperature(device);
     check_config();

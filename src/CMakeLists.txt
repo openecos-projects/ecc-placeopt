@@ -180,8 +180,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILE
   set_source_files_properties(numpy_argsort.cpp PROPERTIES COMPILE_DEFINITIONS ECC_PLACEOPT_X86_ARGSORT)
   set_source_files_properties(numpy_argsort_avx2.cpp numpy_argsort_avx512.cpp PROPERTIES
     INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/thirdparty/x86-simd-sort/src)
-  set_source_files_properties(numpy_argsort_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
-  set_source_files_properties(numpy_argsort_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512vl")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # On GCC, ISA selection is scoped via #pragma GCC target inside each TU AFTER
+    # standard headers are parsed, preventing AVX2/AVX-512 instructions from leaking
+    # into generic std::* COMDAT templates on older x86-64 CPUs.
+    set_source_files_properties(numpy_argsort_avx2.cpp numpy_argsort_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-fvisibility=hidden")
+  else()
+    set_source_files_properties(numpy_argsort_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx2;-mpopcnt;-fvisibility=hidden")
+    set_source_files_properties(numpy_argsort_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx2;-mavx512f;-mavx512dq;-mavx512vl;-mpopcnt;-fvisibility=hidden")
+  endif()
 endif()
 # Stage DreamPlace ICCAD2015 and Xplace GPUGR FLUTE lookup tables under
 # <build>/share/ecc-placeopt/ so out-of-tree build/CTest binaries resolve them

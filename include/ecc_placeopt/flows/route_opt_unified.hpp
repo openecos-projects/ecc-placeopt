@@ -203,6 +203,13 @@ struct RouteOptUnifiedResult {
   uint32_t area_recovery_edits = 0;
   bool handed_off_to_dr = false;
   double final_gr_overflow = 0.0;
+  bool dr_summary_available = false;
+  uint64_t dr_within_net_violations = 0;
+  uint64_t dr_among_net_violations = 0;
+  uint64_t dr_total_violations = 0;
+  uint64_t dr_via_count = 0;
+  uint64_t dr_patch_count = 0;
+  double dr_wirelength_um = 0.0;
 };
 
 RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,

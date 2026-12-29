@@ -1032,7 +1032,7 @@ END DESIGN
   cfg.checkpoint_dir = f.tmp_dir / "checkpoints";
   nlohmann::json rt = {{"-temp_directory_path", (f.tmp_dir / "rt").string()},
                        {"-bottom_routing_layer", "M1"}, {"-top_routing_layer", "M3"},
-                       {"-thread_number", 2}, {"-enable_timing", "0"}};
+                       {"-thread_number", 2}, {"-enable_timing", false}, {"-output_csv", false}};
   writeText(cfg.rt_config_file, nlohmann::json{{"RT", rt}}.dump());
 
   const auto read = [](const fs::path& file) {
@@ -1056,8 +1056,18 @@ END DESIGN
     const auto tel = run();
     check(tel.completed && !tel.stages.empty() && tel.stages.back().stage == "detailed_route",
           "route failed: " + tel.failure_reason);
-    const auto stage = nlohmann::json::parse(tel.toJsonString())["stages"].back();
+    check(tel.dr_summary_available && tel.stages.back().dr_summary_available,
+          "detailed_route must capture post-DR vr_summary telemetry");
+    const auto parsed = nlohmann::json::parse(tel.toJsonString());
+    check(parsed.at("dr_total_violations").get<uint64_t>() == tel.dr_total_violations &&
+              parsed.at("dr_drc_clean").get<bool>() == (tel.dr_total_violations == 0),
+          "top-level telemetry must expose dr_total_violations and dr_drc_clean");
+    const auto stage = parsed["stages"].back();
     check(stage["metrics_stage"] == "pre_dr", "handoff timing is pre-DR");
+    check(stage.at("dr_total_violations").get<uint64_t>() == tel.dr_total_violations &&
+              stage.at("dr_drc_clean").get<bool>() == (tel.dr_total_violations == 0) &&
+              stage.at("dr_wirelength_um").get<double>() > 0.0,
+          "DR stage telemetry must record post-DR DRC counts and positive wirelength");
     return stage.at("dr_mode").get<std::string>();
   };
   cfg.stop_after = UnifiedStage::kPostGr;
@@ -1085,6 +1095,35 @@ END DESIGN
   check(route() == "resident", "explicit resident route");
   cfg.dr_mode = DetailedRouteMode::kVerifiedNativeGr;
   check(route() == "verified_native_gr", "verified native GR pre-TA barrier route");
+
+  // PO-FLOWS P0-4 + P0-2: verify min_route_layer / max_route_layer override rt.json ("M1")
+  // to M2..M3 in both fresh and verified_native_gr DR, and fail_on_dr_drc passes when clean.
+  auto nextLineAfter = [](const std::string& text, const std::string& marker) -> std::string {
+    const auto pos = text.find(marker);
+    if (pos == std::string::npos) return {};
+    const auto start = pos + marker.size();
+    const auto end = text.find('\n', start);
+    return end == std::string::npos ? text.substr(start) : text.substr(start, end - start);
+  };
+  cfg.min_route_layer = 1;
+  cfg.max_route_layer = 2;
+  cfg.fail_on_dr_drc = true;
+  cfg.dr_mode = DetailedRouteMode::kFresh;
+  check(route() == "fresh", "fresh route with min/max layer override and fail_on_dr_drc");
+  const auto layer_log = read(f.tmp_dir / "rt" / "rt.log");
+  const auto fresh_bot = nextLineAfter(layer_log, "bottom_routing_layer\n");
+  check(fresh_bot.find("M2") != std::string::npos && fresh_bot.find("M1") == std::string::npos,
+        "fresh DR must forward min_route_layer=1 as bottom_routing_layer M2, got: " + fresh_bot);
+  cfg.dr_mode = DetailedRouteMode::kVerifiedNativeGr;
+  check(route() == "verified_native_gr", "verified_native_gr route with min/max layer override");
+  const auto vgr_log = read(f.tmp_dir / "rt" / "rt.log");
+  const auto vgr_bot = nextLineAfter(vgr_log, "bottom_routing_layer\n");
+  check(vgr_bot.find("M2") != std::string::npos && vgr_bot.find("M1") == std::string::npos,
+        "verified_native_gr DR must forward min_route_layer=1 as bottom_routing_layer M2, got: " + vgr_bot);
+  cfg.min_route_layer = 0;
+  cfg.max_route_layer = -1;
+  cfg.fail_on_dr_drc = false;
+
   cfg.dr_mode = DetailedRouteMode::kFresh;
   cfg.resume_from = UnifiedStage::kDetailedRoute;
   cfg.rt_config_file = f.tmp_dir / "missing.json";

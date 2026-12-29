@@ -313,9 +313,13 @@ void testManagedRun(const Cli& cli) {
   const int fd = ::open(resdir.c_str(), O_RDONLY | O_DIRECTORY);
   check(fd >= 0, "Cannot open trusted result directory");
   const auto result = cli.flow(
-      {"--mode", "place_opt_unified", "--stop-after", "preplace", "--output-def", "out.def",
-       "--output-verilog", "out.v", "--telemetry-json", "tel.json", "--progress-jsonl", "progress.jsonl",
-       "--geometry-snapshot-dir", "geom", "--clock-tree-out-dir", "ct"},
+      {"--mode", "place_opt_unified", "--stop-after", "preplace",
+       "--output-def", (root / "out.def").string(),
+       "--output-verilog", (root / "out.v").string(),
+       "--telemetry-json", (root / "tel.json").string(),
+       "--progress-jsonl", (root / "progress.jsonl").string(),
+       "--geometry-snapshot-dir", (root / "geom").string(),
+       "--clock-tree-out-dir", (root / "ct").string()},
       {{"ECOS_TOOL_RESULT_DIR_FD", std::to_string(fd)}, {"ECOS_ATTEMPT_ID", "att-v2-test"},
        {"ECOS_INVOCATION_ID", "inv-v2-test"}, {"ECOS_PASS_ID", "placement"}});
   ::close(fd);
@@ -366,6 +370,11 @@ void testManagedRun(const Cli& cli) {
   for (const char* part : {"meta", "nodes", "edges", "timing", "strings"}) {
     const auto file = root / "ct" / ("geometry.clock_tree." + std::string(part) + ".bin");
     check(fs::is_regular_file(file), "Missing " + file.string());
+  }
+  for (const auto& art : report.at("artifacts")) {
+    const auto rel = art.at("rel_path").get<std::string>();
+    check(!rel.empty() && rel.front() != '/' && fs::is_regular_file(root / rel),
+          "Artifact must be a regular file inside working dir: " + art.dump());
   }
 }
 
@@ -520,6 +529,52 @@ void testReplay(const fs::path& root) {
   }
   check(count == 1, "Expected one atomically published frame");
 }
+void testStandaloneTelemetry(const Cli& cli) {
+  const auto cfg_path = cli.root / "standalone_place.json";
+  writeText(cfg_path, Json({{"gpu", 0},
+                            {"with_sta", 1},
+                            {"timing_eval_flag", 1},
+                            {"diff_timing_driven_placement", 1},
+                            {"differentiable_timing_obj", 1},
+                            {"timing_opt_enabled", 1},
+                            {"timing_placement_carrier", "star_pin_pair"},
+                            {"global_place_flag", 1},
+                            {"legalize_flag", 1},
+                            {"detailed_place_flag", 0},
+                            {"routability_opt_flag", 0},
+                            {"l_shape_routability_flag", 0},
+                            {"target_density", 0.5},
+                            {"num_bins_x", 8},
+                            {"num_bins_y", 8},
+                            {"deterministic_flag", 1},
+                            {"global_place_stages",
+                             Json::array({{{"num_bins_x", 8},
+                                           {"num_bins_y", 8},
+                                           {"iteration", 10},
+                                           {"learning_rate", 0.01},
+                                           {"learning_rate_decay", 1.0},
+                                           {"wirelength", "weighted_average"},
+                                           {"optimizer", "nesterov"}}})}})
+                          .dump(2));
+  const auto res = cli.run({"--mode", "placement", "--clock-policy", "none",
+                            "--config", cfg_path.string(),
+                            "--db-config", "db.json", "--def", "design.def", "--design", "v2_top",
+                            "--result-dir", "standalone_res",
+                            "--output-def", "standalone_out.def",
+                            "--output-verilog", "standalone_out.v",
+                            "--telemetry-json", "standalone_tel.json",
+                            "--ppa", "standalone_ppa.json"});
+  res.expectSuccess("Standalone no_clock placement");
+  const auto tel = Json::parse(readText(cli.root / "standalone_tel.json"));
+  check(tel.at("ok") == true && tel.at("completed") == true &&
+            tel.at("mode") == "placement" && tel.at("terminal_stage") == "placement" &&
+            tel.at("executed_gp") == true && tel.at("legal") == true &&
+            tel.at("legal_violations") == 0,
+        "Unexpected standalone placement telemetry " + tel.dump());
+  check(fs::is_regular_file(cli.root / "standalone_out.def") &&
+            fs::is_regular_file(cli.root / "standalone_out.v"),
+        "Missing standalone placement outputs");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +589,7 @@ int main(int argc, char** argv) {
     testClockAndRouting(cli);
     testCancellation(cli);
     testReplay(cli.root);
+    testStandaloneTelemetry(cli);
     std::cout << "[PASS] placeopt v2 contracts\n";
     return 0;
   } catch (const std::exception& e) {

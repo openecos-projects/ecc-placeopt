@@ -129,7 +129,16 @@ inline EffectiveHoldBudget computeEffectiveHoldBudget(uint32_t alive_insts, doub
   return b;
 }
 
-// Compute effective hold target for the current iteration:
+/// Preserve any already-achieved positive hold cushion up to `requested_hold_margin_s`
+/// without demanding more than `before_raw_hold_s` (and clamping to <= 0 when
+/// `requested_hold_margin_s <= 0`).
+inline float computeAchievedHoldFloor(float before_raw_hold_s, float requested_hold_margin_s) {
+  const float req = std::max(0.0f, requested_hold_margin_s);
+  if (!std::isfinite(before_raw_hold_s)) return 0.0f;
+  return std::min(before_raw_hold_s, req);
+}
+
+/// Compute effective hold target for the current iteration:
 //   - While active (non-quarantined) negative-hold endpoints (< -1ps) remain, focus strictly on
 //     closing negative hold (target = 0.0s) before spending sites on positive-margin cushion.
 //   - Once all active negative-hold endpoints are closed (or quarantined), step up to the

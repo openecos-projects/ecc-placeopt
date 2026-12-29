@@ -92,6 +92,7 @@ void collectIncident(const ieco::DesignView& design, ieco::InstId inst,
 struct ArResizeItem {
   ieco::InstId inst = ieco::kInvalidId;
   ieco::MasterId target_master = ieco::kInvalidId;
+  bool is_vt_downgrade = false;
 };
 
 struct ArDelBufItem {
@@ -162,7 +163,8 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
                               std::span<const ArResizeItem> batch,
                               const AreaRecoveryOptions& opts, float stage_wns_floor_s,
                               float stage_r2r_wns_floor_s, float stage_tns_floor_s,
-                              float stage_hold_floor_s, bool check_hold, uint32_t& split_budget,
+                              float stage_hold_floor_s, float vt_protect_floor_s,
+                              bool check_hold, uint32_t& split_budget,
                               uint32_t pinpoint_retries) {
   if (batch.empty()) return 0;
   auto& design = eval.design();
@@ -376,11 +378,29 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
   const bool hold_sign_ok = (before_m.hold_wns < 0.0f)
                                 ? (after_m.hold_wns >= before_m.hold_wns - 1.5e-12f)
                                 : (after_m.hold_wns >= 0.0f);
-  const bool hold_ok = !check_hold || (hold_sign_ok && after_raw_hold >= hold_floor);
+  const bool hold_ok =
+      !check_hold ||
+      (hold_sign_ok &&
+       (hold_floor <= 0.0f || !timing.hasDualCorner() || after_raw_hold >= hold_floor));
+  bool vt_wave_ok = true;
+  if (vt_protect_floor_s > 0.0f) {
+    for (const auto& item : applied) {
+      if (!item.is_vt_downgrade || !design.isInstAlive(item.inst)) continue;
+      for (ieco::PinId p : design.instPins(item.inst)) {
+        if (!design.isPinAlive(p)) continue;
+        const float sl = timing.pinWorstSlack(p, ieco::CornerMode::kLate);
+        if (std::isfinite(sl) && sl < vt_protect_floor_s - stage_wns_tol) {
+          vt_wave_ok = false;
+          break;
+        }
+      }
+      if (!vt_wave_ok) break;
+    }
+  }
   const auto drv_analysis = drv_tracker.analyzeCulprits(design, timing, /*existing_ratio_tol=*/1e-5f);
   const bool drv_ok = drv_analysis.culprits.empty();
 
-  if (wns_ok && tns_ok && hold_ok && drv_ok) {
+  if (wns_ok && tns_ok && hold_ok && drv_ok && vt_wave_ok) {
     wave_tx.commit();
     if (abacus) abacus->commitTx();
     if (rv.isAttached()) {
@@ -409,8 +429,8 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
       if (drv_analysis.culprits.count(i) == 0) filtered.push_back(applied[i]);
     }
     return commitResizeWaveImpl(eval, filtered, opts, stage_wns_floor_s, stage_r2r_wns_floor_s,
-                                stage_tns_floor_s, stage_hold_floor_s, check_hold, split_budget,
-                                pinpoint_retries - 1u);
+                                stage_tns_floor_s, stage_hold_floor_s, vt_protect_floor_s,
+                                check_hold, split_budget, pinpoint_retries - 1u);
   }
 
   if (!drv_ok && drv_analysis.sole_culprits.size() >= applied.size()) return 0;
@@ -431,12 +451,12 @@ uint32_t commitResizeWaveImpl(analysis::LocalConeEvaluator& eval,
   const size_t mid = split_src.size() / 2;
   const uint32_t left_c = commitResizeWaveImpl(eval, split_src.subspan(0, mid), opts,
                                                stage_wns_floor_s, stage_r2r_wns_floor_s,
-                                               stage_tns_floor_s, stage_hold_floor_s, check_hold,
-                                               split_budget, 1u);
+                                               stage_tns_floor_s, stage_hold_floor_s,
+                                               vt_protect_floor_s, check_hold, split_budget, 1u);
   const uint32_t right_c = commitResizeWaveImpl(eval, split_src.subspan(mid), opts,
                                                 stage_wns_floor_s, stage_r2r_wns_floor_s,
-                                                stage_tns_floor_s, stage_hold_floor_s, check_hold,
-                                                split_budget, 1u);
+                                                stage_tns_floor_s, stage_hold_floor_s,
+                                                vt_protect_floor_s, check_hold, split_budget, 1u);
   return left_c + right_c;
 }
 
@@ -444,11 +464,11 @@ uint32_t commitResizeWave(analysis::LocalConeEvaluator& eval,
                           std::span<const ArResizeItem> batch,
                           const AreaRecoveryOptions& opts, float stage_wns_floor_s,
                           float stage_r2r_wns_floor_s, float stage_tns_floor_s,
-                          float stage_hold_floor_s, bool check_hold) {
+                          float stage_hold_floor_s, float vt_protect_floor_s, bool check_hold) {
   uint32_t split_budget = 8u;
   return commitResizeWaveImpl(eval, batch, opts, stage_wns_floor_s, stage_r2r_wns_floor_s,
-                              stage_tns_floor_s, stage_hold_floor_s, check_hold, split_budget,
-                              /*pinpoint_retries=*/2u);
+                              stage_tns_floor_s, stage_hold_floor_s, vt_protect_floor_s,
+                              check_hold, split_budget, /*pinpoint_retries=*/2u);
 }
 
 uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
@@ -589,7 +609,10 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
   const bool hold_sign_ok = (before_m.hold_wns < 0.0f)
                                 ? (after_m.hold_wns >= before_m.hold_wns - 1.5e-12f)
                                 : (after_m.hold_wns >= 0.0f);
-  const bool hold_ok = !check_hold || (hold_sign_ok && after_raw_hold >= hold_floor);
+  const bool hold_ok =
+      !check_hold ||
+      (hold_sign_ok &&
+       (hold_floor <= 0.0f || !timing.hasDualCorner() || after_raw_hold >= hold_floor));
   const float p3_cushion = std::min(opts.drv_cushion, 0.65f);
   std::unordered_set<size_t> drv_culprits;
   std::unordered_set<size_t> sole_culprits;
@@ -1027,12 +1050,14 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
       opts.slack_floor_s, period_floor_s, setup_clean_ar, stage_wns_floor_s, eff_fo4_s,
       raw_r2r_wns_s);
   const bool has_pos_r2r_fmax = std::isfinite(raw_r2r_wns_s) && (raw_r2r_wns_s > 0.0f);
-  const float eff_protect_vt_s = std::max(
+  const float cold_vt_reserve_s = detail::computeAreaRecoveryColdVtReserveS(eff_clk_period_s);
+  const float eff_protect_vt_s = std::max({
       failing_design
           ? std::max({opts.protect_vt_below_slack_s, 6.0f * eff_fo4_s,
                       (eff_clk_period_s > 0.0f) ? (0.12f * eff_clk_period_s) : 0.0f})
           : opts.protect_vt_below_slack_s,
-      has_pos_r2r_fmax ? eff_slack_floor_s : 0.0f);
+      has_pos_r2r_fmax ? eff_slack_floor_s : 0.0f,
+      cold_vt_reserve_s});
   // Continuous WNS-relative slack band for off-critical width trimming when global WNS is
   // deeply negative (e.g. under pessimistic GR RC): any cell well above the WNS tail
   // (`slack > WNS + max(0.35*|WNS|, 3*FO4)`) can shed oversized drive width at same VT
@@ -1181,7 +1206,8 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
     auto flushPass1 = [&]() {
       if (pending.empty()) return;
       const uint32_t c = commitResizeWave(eval, pending, opts, stage_wns_floor_s, raw_r2r_wns_s,
-                                          stage_tns_floor_s, stage_hold_floor_s, check_hold);
+                                          stage_tns_floor_s, stage_hold_floor_s, eff_protect_vt_s,
+                                          check_hold);
       res.overdrive_resized += c;
       total_edits += c;
       pending.clear();
@@ -1223,11 +1249,12 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
         // OverdriveTrim operates on negative/near-critical slack gates to trim oversized
         // drive capacitance — NEVER downgrade VT (e.g. LVT -> HVT) on negative slack and
         // require genuine physical area reduction!
+        bool is_vt_down = false;
         if (cur_ci) {
           const auto* dm_ci = candidates.info(dm);
           if (dm_ci) {
-            if ((ir.worst_slack < 0.0f || ir.worst_slack < eff_protect_vt_s) &&
-                dm_ci->vt_rank < cur_ci->vt_rank) {
+            is_vt_down = (dm_ci->vt_rank < cur_ci->vt_rank);
+            if ((ir.worst_slack < 0.0f || ir.worst_slack < eff_protect_vt_s) && is_vt_down) {
               continue;
             }
             if (dm_ci->area_dbu2 >= cur_ci->area_dbu2 * 0.99) continue;
@@ -1263,6 +1290,8 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
                    (base.global_hold_wns < 0.0f
                         ? (after.global_hold_wns >= base.global_hold_wns - 1e-12f)
                         : (after.global_hold_wns >= 0.0f)));
+              const bool vt_slack_ok = !is_vt_down || (eff_protect_vt_s <= 0.0f) ||
+                                       (after.cone_worst_slack >= eff_protect_vt_s);
               const bool p1_risk_ok = detail::areaRecoveryDrvRiskNonWorsening(
                   base.totalLocalDrv(), after.totalLocalDrv(), base.worst_slew_ratio,
                   after.worst_slew_ratio, base.worst_cap_ratio, after.worst_cap_ratio,
@@ -1280,14 +1309,14 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
                   after.cone_worst_slack >= wns_rel_floor_s &&
                   after.global_wns >= base.global_wns - opts.wns_tolerance_s &&
                   after.global_tns >= base.global_tns - opts.tns_tolerance_s;
-              trial_accept = hold_ok && (overdrive_gain || wns_rel_trim_ok);
+              trial_accept = hold_ok && vt_slack_ok && (overdrive_gain || wns_rel_trim_ok);
             }
           }
         }
         // Destroy speculative TrialScope before mutating wave state or flushing the batch
         // so commitResizeWave does not nest inside a probe transaction that rolls back!
         if (trial_accept) {
-          pending.push_back({ir.inst, dm});
+          pending.push_back({ir.inst, dm, is_vt_down});
           lockInWave(design, timing, ir.inst, wave_insts, wave_nets);
           accepted_this = true;
           if (pending.size() >= kPass1Batch) flushPass1();
@@ -1314,7 +1343,8 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
     auto flushPass2 = [&]() {
       if (pending.empty()) return;
       const uint32_t c = commitResizeWave(eval, pending, opts, stage_wns_floor_s, raw_r2r_wns_s,
-                                          stage_tns_floor_s, stage_hold_floor_s, check_hold);
+                                          stage_tns_floor_s, stage_hold_floor_s, eff_protect_vt_s,
+                                          check_hold);
       res.area_resized += c;
       total_edits += c;
       pending.clear();
@@ -1356,9 +1386,9 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
                                                           opts.drv_cushion)) {
           continue;
         }
-        if (eff_protect_vt_s > 0.0f &&
-            ir.worst_slack < eff_protect_vt_s && cur_ci) {
-          if (dm_ci && dm_ci->vt_rank < cur_ci->vt_rank) continue;
+        const bool is_vt_down = (cur_ci && dm_ci && dm_ci->vt_rank < cur_ci->vt_rank);
+        if (eff_protect_vt_s > 0.0f && ir.worst_slack < eff_protect_vt_s && is_vt_down) {
+          continue;
         }
         // Anti-detour weak-driver guard: uses congestion-detour-adjusted eff_out_cap_f and retains
         // GR->DR jog/wirelength uncertainty (1.35x with CapTable3DModel vs 1.60x raw LEF).
@@ -1390,7 +1420,10 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
                   base.totalLocalDrv(), after.totalLocalDrv(), base.worst_slew_ratio,
                   after.worst_slew_ratio, base.worst_cap_ratio, after.worst_cap_ratio,
                   opts.drv_cushion);
+              const bool vt_slack_ok = !is_vt_down || (eff_protect_vt_s <= 0.0f) ||
+                                       (after.cone_worst_slack >= eff_protect_vt_s);
               const bool slack_ok = after.cone_worst_slack >= eff_slack_floor_s &&
+                                    vt_slack_ok &&
                                     after.global_wns >= base.global_wns - opts.wns_tolerance_s &&
                                     after.global_tns >= base.global_tns - opts.tns_tolerance_s;
               const float cone_hold_floor = detail::computeAreaRecoveryHoldFloor(
@@ -1413,7 +1446,7 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
         }
         // Destroy speculative TrialScope before lockInWave / flushPass2!
         if (trial_accept) {
-          pending.push_back({ir.inst, dm});
+          pending.push_back({ir.inst, dm, is_vt_down});
           lockInWave(design, timing, ir.inst, wave_insts, wave_nets);
           accepted_this = true;
           if (pending.size() >= kPass2Batch) flushPass2();

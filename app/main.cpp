@@ -26,6 +26,7 @@
 #include <ecc_placeopt/flows/repair_buffering.h>
 #include <ecc_placeopt/flows/route_opt_unified.hpp>
 #include <ecc_placeopt/flows/unified_flow_types.hpp>
+#include <ecc_placeopt/legalizer/placement_checker.hpp>
 #include <ecc_placeopt/opt/repair/remove_buffers.hpp>
 #include <ecc_placeopt/opt/phymap/phymap_resyn.hpp>
 #include <ecc_placeopt/opt/resyn/lowstack_cone_resyn.hpp>
@@ -332,7 +333,14 @@ void exportSnapshots(CliRun& run, const Args& args) {
       if (!saved.ok) throw std::runtime_error("clock tree export failed: " + saved.message);
       result.clock_tree_exported = true;
     }
-    result.artifacts.emplace_back("clock-tree", dir);
+    const fs::path base(dir);
+    for (const char* part : {"meta", "nodes", "edges", "timing", "strings"}) {
+      const fs::path file = base / (std::string("geometry.clock_tree.") + part + ".bin");
+      std::error_code ec;
+      if (fs::is_regular_file(file, ec) && !ec) {
+        result.artifacts.emplace_back(std::string("clock-tree-") + part, file.string());
+      }
+    }
   }
   if (args.count("geometry-snapshot-dir")) {
     ecc_placeopt_native::GeometrySnapshotOptions options;
@@ -1956,7 +1964,16 @@ int runCli(int argc, char** argv, CliRun& run) {
     if (args.count("timing-rc-mode")) load_req.timing_rc_mode_override = args["timing-rc-mode"];
     if (args.count("flow-kind")) load_req.flow_kind_override = args["flow-kind"];
     load_req.set_overrides = overrides;
+    if (mode == "placement" && args.count("clock-policy")) {
+      std::string policy = args.at("clock-policy");
+      std::transform(policy.begin(), policy.end(), policy.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (policy == "none") {
+        load_req.clock_policy_none = true;
+      }
+    }
 
+    const auto standalone_start = std::chrono::steady_clock::now();
     PlaceOptConfig cfg = load_cli_placeopt_config(load_req);
     if (cfg.device.deterministic_flag) {
       setenv("CUDA_LAUNCH_BLOCKING", "1", 0);
@@ -1990,6 +2007,9 @@ int runCli(int argc, char** argv, CliRun& run) {
     checkCancellation();
     run.result.solver_started = true;
     bool save_design = true;
+    bool standalone_executed = true;
+    bool standalone_legal = true;
+    int64_t standalone_legal_violations = 0;
     if (mode == "diff_sizing") {
       const auto result = flows::run_diff_sizing(engine);
       if (args.count("ppa")) run.writeReport("ppa", args["ppa"], result.to_json().dump(2));
@@ -2001,6 +2021,7 @@ int runCli(int argc, char** argv, CliRun& run) {
     } else {
       run.result.executed_gp = engine.cfg.gp.global_place_flag;
       const auto ppa = engine.run();
+      standalone_executed = ppa.executed;
       run.result.executed_gp = run.result.executed_gp && ppa.executed;
       checkCancellation();
       if (args.count("ppa")) run.writeReport("ppa", args["ppa"], ppa.to_json().dump(2));
@@ -2010,7 +2031,23 @@ int runCli(int argc, char** argv, CliRun& run) {
                                                         : "placeopt.placement.infeasible";
         throw std::runtime_error(mode + " failed");
       }
-      save_design = ppa.executed;  // An empty macro placement still writes the Tcl.
+      save_design = ppa.executed || args.count("output-def") || args.count("output-verilog");
+#if ECC_PLACEOPT_HAS_IECO
+      if (mode == "placement" || mode == "legalization") {
+        ieco::EcoSession check_sess;
+        if (check_sess.design().attachFromCurrentIdm()) {
+          const auto rep = legalizer::checkPlacement(check_sess.design());
+          standalone_legal = rep.legal();
+          standalone_legal_violations =
+              rep.unplaced_count + rep.off_row_count + rep.off_site_count +
+              rep.wrong_orient_count + rep.out_of_row_span_count +
+              rep.overlap_count + rep.blockage_overlap_count;
+          check_sess.design().detach();
+        }
+      }
+#endif
+      run.result.legal = standalone_legal;
+      run.result.legal_violations = standalone_legal_violations;
     }
     checkCancellation();
     if (save_design) exportDesign(run, args);
@@ -2021,6 +2058,38 @@ int runCli(int argc, char** argv, CliRun& run) {
       run.result.artifacts.emplace_back("macro-tcl", args["macro-tcl"]);
     }
     exportSnapshots(run, args);
+    if (args.count("telemetry-json")) {
+      const double wall_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - standalone_start)
+                                 .count();
+      Params::Json tel = {
+          {"design_name", args["design"]},
+          {"mode", mode},
+          {"ok", true},
+          {"completed", true},
+          {"executed", standalone_executed},
+          {"executed_gp", run.result.executed_gp},
+          {"invoked_icts", false},
+          {"terminal_stage", mode},
+          {"stopped_after", mode},
+          {"legal", standalone_legal},
+          {"legal_violations", standalone_legal_violations},
+          {"sta_backend", "none"},
+          {"rc_provenance", ""},
+          {"cancelled", false},
+          {"clock_tree_exported", run.result.clock_tree_exported},
+          {"total_wall_ms", wall_ms},
+          {"stages",
+           Params::Json::array({{
+               {"stage", mode},
+               {"wall_ms", wall_ms},
+               {"executed_gp", run.result.executed_gp},
+               {"legal", standalone_legal},
+               {"legal_violations", standalone_legal_violations},
+           }})},
+      };
+      run.writeReport("telemetry-json", args["telemetry-json"], tel.dump(2));
+    }
     run.event(mode, "stage_end");
     return 0;
   } catch (const Params::Json::parse_error& e) {

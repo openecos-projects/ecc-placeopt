@@ -5286,6 +5286,44 @@ set_output_delay 0.100 -clock clk [get_ports q_o]
   }
 }
 
+void testHoldMarginFloorAndColdVtReserve() {
+  using ecc_placeopt::opt::detail::computeAchievedHoldFloor;
+  using ecc_placeopt::opt::detail::computeAreaRecoveryColdVtReserveS;
+  using ecc_placeopt::opt::detail::shouldSkipSpeculativeUpsizeForHold;
+
+  // 1. Achieved positive hold-margin preservation floor.
+  check(std::abs(computeAchievedHoldFloor(120e-12f, 100e-12f) - 100e-12f) < 1e-15f,
+        "computeAchievedHoldFloor must cap achieved cushion at requested margin");
+  check(std::abs(computeAchievedHoldFloor(65e-12f, 100e-12f) - 65e-12f) < 1e-15f,
+        "computeAchievedHoldFloor must preserve achieved partial positive cushion");
+  check(std::abs(computeAchievedHoldFloor(-15e-12f, 100e-12f) - (-15e-12f)) < 1e-15f,
+        "computeAchievedHoldFloor must preserve negative baseline hold without demanding jump");
+  check(std::abs(computeAchievedHoldFloor(80e-12f, 0.0f) - 0.0f) < 1e-15f,
+        "computeAchievedHoldFloor must clamp to 0 when requested margin is 0");
+  check(std::abs(computeAchievedHoldFloor(std::numeric_limits<float>::infinity(), 100e-12f) -
+                 0.0f) < 1e-15f,
+        "computeAchievedHoldFloor must fall back to 0 when raw hold is non-finite");
+
+  // 2. Speculative hold filter protects positive hold floor (used by 7.7a and RISK77C).
+  check(shouldSkipSpeculativeUpsizeForHold(/*is_hard_raw=*/false, 95e-12f, 130e-12f),
+        "speculative DRV/risk edit below positive hold floor must be skipped");
+  check(!shouldSkipSpeculativeUpsizeForHold(/*is_hard_raw=*/true, 95e-12f, 130e-12f),
+        "genuine hard raw DRV violation must not be skipped by speculative hold filter");
+  check(!shouldSkipSpeculativeUpsizeForHold(/*is_hard_raw=*/false, 180e-12f, 130e-12f),
+        "speculative DRV/risk edit above positive hold floor must be allowed");
+
+  // 3. Scale-invariant cold-corner VT downgrade reserve (WCL_m40 HVT inversion protection).
+  check(std::abs(computeAreaRecoveryColdVtReserveS(10.0e-9f) - 500.0e-12f) < 1e-15f,
+        "10ns clock must reserve 500ps before allowing VT downgrade");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(20.0e-9f) - 500.0e-12f) < 1e-15f,
+        "20ns clock must cap cold-corner VT reserve at 500ps");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(250.0e-12f) - 12.5e-12f) < 1e-15f,
+        "250ps clock must scale cold-corner VT reserve smoothly to 5% (12.5ps)");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(0.0f) - 0.0f) < 1e-15f,
+        "zero/unclocked period must have 0 cold-corner VT reserve");
+  std::cout << "[PASS] achieved hold-margin floor, speculative RISK77C hold guard & cold-corner VT reserve\n";
+}
+
 }  // namespace
 
 int main() {
@@ -5303,6 +5341,7 @@ int main() {
     testHoldDisplacementBudget();
     testPostGrPassTolerance();
     testHoldUpstreamEdgeAndCushion();
+    testHoldMarginFloorAndColdVtReserve();
     if (ieco::TimingView::isOpenStaAvailable()) {
       testV13Track4HfnClockAndAreaReserve();
       testMacroHoldEndpointAndWideHaloDisp();

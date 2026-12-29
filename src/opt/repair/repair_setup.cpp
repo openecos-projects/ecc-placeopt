@@ -14,6 +14,7 @@
 #include "ecc_placeopt/analysis/critical_cone_graph.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
+#include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
 #include "ieco/eco_transaction.hpp"
@@ -195,13 +196,19 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
                      ? eval.abacus()
                      : nullptr;
 
-  const auto before_m = timing.globalMetrics();
+  const auto before_det = timing.globalMetricsDetailed();
+  const auto& before_m = before_det.metrics;
+  const float before_raw_hold =
+      std::isfinite(before_det.raw_hold_wns) ? before_det.raw_hold_wns : before_m.hold_wns;
   // Anchor WNS & hold floors to BOTH pre-subbatch AND immutable top-level wave baselines
   // so recursive bisection can NEVER ratchet WNS down across 8 sub-chunks!
   const float eff_wns_floor = std::max(before_m.setup_wns, wave_floor_wns_s) -
                               std::min(std::max(wns_tol_s, 0.5e-12f), 0.5e-12f);
-  const float hold_floor =
-      std::max(wave_floor_hold_s, std::min(before_m.hold_wns, hold_margin_s)) - 1.5e-12f;
+  const float before_hold_eff =
+      (hold_margin_s > 0.0f && timing.hasDualCorner())
+          ? detail::computeAchievedHoldFloor(before_raw_hold, hold_margin_s)
+          : std::min(before_m.hold_wns, hold_margin_s);
+  const float hold_floor = std::max(wave_floor_hold_s, before_hold_eff) - 1.5e-12f;
   const int64_t row_h = std::max<int64_t>(1, design.rowHeightDbu());
   const int64_t max_disp_dbu = row_h * 6;
   const int64_t max_neighbor_disp_dbu = row_h * (rv.isAttached() ? 10 : 16);
@@ -439,9 +446,15 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
   // with a 5ps tolerance, which otherwise rejects valid setup upsize waves whenever pre-hold
   // stages (Post-CTS / pre-7.5 Post-GR) have hundreds of pre-existing hold violations!
   timing.updateIncremental();
-  const auto after_m = timing.globalMetrics();
+  const auto after_det = timing.globalMetricsDetailed();
+  const auto& after_m = after_det.metrics;
+  const float after_raw_hold =
+      std::isfinite(after_det.raw_hold_wns) ? after_det.raw_hold_wns : after_m.hold_wns;
   const bool wns_ok = after_m.setup_wns >= eff_wns_floor;
-  const bool hold_ok = !check_hold || after_m.hold_wns >= hold_floor;
+  const bool hold_ok =
+      !check_hold ||
+      ((after_m.hold_wns >= std::min(hold_floor, 0.0f)) &&
+       (hold_floor <= 0.0f || !timing.hasDualCorner() || after_raw_hold >= hold_floor));
   const bool over_target_clean = (before_m.setup_wns >= 0.0f && after_m.setup_wns >= 0.0f);
   const bool made_progress =
       over_target_clean ||
@@ -551,12 +564,18 @@ BatchCommitCounts applyBatchedSingleGateWave(
     bool zero_displacement_only, bool check_hold, float hold_margin_s, float wns_tol_s,
     double max_utilization, std::unordered_set<ieco::InstId>* committed_insts_out) {
   if (edits.empty()) return {};
-  const auto top_m = eval.timing().globalMetrics();
+  const auto top_det = eval.timing().globalMetricsDetailed();
+  const auto& top_m = top_det.metrics;
+  const float top_raw_hold =
+      std::isfinite(top_det.raw_hold_wns) ? top_det.raw_hold_wns : top_m.hold_wns;
+  const float top_hold_floor =
+      (hold_margin_s > 0.0f && eval.timing().hasDualCorner())
+          ? detail::computeAchievedHoldFloor(top_raw_hold, hold_margin_s)
+          : std::min(top_m.hold_wns, hold_margin_s);
   uint32_t split_budget = 8u;
   return applyBatchedSingleGateWaveImpl(
       eval, edits, zero_displacement_only, check_hold, hold_margin_s, wns_tol_s, max_utilization,
-      top_m.setup_wns, std::min(top_m.hold_wns, hold_margin_s), split_budget,
-      /*pinpoint_retries=*/2u, committed_insts_out);
+      top_m.setup_wns, top_hold_floor, split_budget, /*pinpoint_retries=*/2u, committed_insts_out);
 }
 
 bool isBufferProbeWorthy(const ieco::DesignView& design, const ieco::TimingView& timing,
@@ -3185,7 +3204,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
             std::isfinite(base.cone_worst_hold_slack) &&
             std::isfinite(after.cone_worst_hold_slack)) {
           const float local_hold_floor =
-              std::min(base.cone_worst_hold_slack, 0.0f) - 1e-12f;
+              std::min(base.cone_worst_hold_slack, std::max(0.0f, hold_margin_s)) - 1e-12f;
           if (after.cone_worst_hold_slack < local_hold_floor) continue;
         }
       }

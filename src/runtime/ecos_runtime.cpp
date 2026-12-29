@@ -317,10 +317,17 @@ ecos::diag::ToolResultPayload buildPayload(const ManagedToolResultBuilder& resul
                                                     : result.failure_reason.substr(0, 512);
     payload.observations.push_back(std::move(failure));
   }
+  std::error_code cwd_ec;
+  const fs::path cwd = fs::weakly_canonical(fs::current_path(cwd_ec), cwd_ec);
   for (const auto& [role, path] : result.artifacts) {
     if (payload.artifacts.size() == ToolResultWriter::kMaxArtifacts) break;
-    auto rel = path.string();
-    if (!safeArtifact(rel)) rel = path.filename().string();
+    std::error_code ec;
+    const fs::path candidate = path.is_absolute() ? path : (cwd / path);
+    const fs::path abs_path = fs::weakly_canonical(candidate, ec);
+    if (ec || !fs::is_regular_file(abs_path, ec) || ec) continue;
+    const fs::path rel_path = fs::relative(abs_path, cwd, ec);
+    if (ec) continue;
+    const std::string rel = rel_path.generic_string();
     if (safeArtifact(rel)) payload.artifacts.push_back({role, rel, {}});
   }
   return payload;

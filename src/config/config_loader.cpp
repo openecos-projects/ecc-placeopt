@@ -1535,6 +1535,17 @@ PlaceOptConfig load_cli_placeopt_config(const CliConfigLoadRequest& request) {
   if (config.contains("cell_model_schema") && config["cell_model_schema"].is_null()) config.erase("cell_model_schema");
   if (request.mode != "placement" && request.mode != "diff_sizing" && request.mode != "diff_opt") {
     for (const auto& [key, value] : non_placement_overrides().items()) config[key] = value;
+    config.erase("timing_placement_carrier");
+  } else if (request.mode == "placement" && request.clock_policy_none) {
+    config.erase("timing_placement_carrier");
+    for (const char* key : {"with_sta", "timing_eval_flag", "diff_timing_driven_placement",
+                            "differentiable_timing_obj", "timing_opt_enabled", "timing_opt_flag",
+                            "enable_net_weighting", "pin2pin_net_weighting", "timing_hold_enabled",
+                            "inflation_s5b1_enabled"}) {
+      config[key] = 0;
+    }
+    if (!config.contains("l_shape_use_ggr_topology")) config["l_shape_use_ggr_topology"] = 0;
+    if (!config.contains("l_shape_capacity_al_enable")) config["l_shape_capacity_al_enable"] = 0;
   }
   Params params;
   params.fromJson(config);

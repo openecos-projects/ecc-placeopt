@@ -248,6 +248,12 @@ AnalyticalPreProbeResult runAnalyticalPreProbe(const ieco::DesignView& design,
     bool is_critical_in = false;
   };
 
+  // Per-invocation isolated pin cap cache (100% session-safe, zero cross-session aliasing).
+  detail::MasterPinCapCache pin_cap_cache;
+  pin_cap_cache.syncEpoch(
+      &timing, design.numMasters(),
+      detail::MasterPinCapCache::computeCharacterizationFingerprint(design, timing));
+
   out.candidates.reserve(queue.size());
   for (const auto& qi : queue) {
     const auto& info = cone.insts()[qi.cone_inst_idx];
@@ -442,11 +448,6 @@ AnalyticalPreProbeResult runAnalyticalPreProbe(const ieco::DesignView& design,
       double sib_tns_pen = 0.0;
       float new_crit_in_slew = in_ctxs[crit_arc_idx].in_slew_s;
 
-      // Per-invocation isolated pin cap cache (100% session-safe, zero cross-session aliasing).
-  detail::MasterPinCapCache pin_cap_cache;
-  pin_cap_cache.syncEpoch(
-      &timing, design.numMasters(),
-      detail::MasterPinCapCache::computeCharacterizationFingerprint(design, timing));
       for (size_t k = 0; k < in_ctxs.size(); ++k) {
         const auto& ic = in_ctxs[k];
         if (ic.up_net == ieco::kInvalidId) continue;
@@ -550,6 +551,8 @@ AnalyticalPreProbeResult runAnalyticalPreProbe(const ieco::DesignView& design,
               if (sa != sb) return sa < sb;
               return a.inst < b.inst;
             });
+  out.pin_cap_cache_hits = pin_cap_cache.hits();
+  out.pin_cap_cache_misses = pin_cap_cache.misses();
   return out;
 }
 

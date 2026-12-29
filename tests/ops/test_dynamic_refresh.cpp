@@ -1,3 +1,4 @@
+#include <ecc_placeopt/flows/star_tdp.h>
 #include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
 #include <ecc_placeopt/ops/star_tdp/dynamic_refresh.h>
 #include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
@@ -113,6 +114,127 @@ void check_stiffness_coupled_dtr(const torch::Device& device) {
   TORCH_CHECK(d_reset.due && d_reset.reason == "dynamic_initial");
 }
 
+void check_hfn_datapath_steiner_no_fo_inflation(const torch::Device& device) {
+  // Net 0: critical 2-pin net (node 0 -> node 1)
+  // Net 1: 64-fanout HFN (driver node 2 -> sinks nodes 3..66) with Star-replicated
+  //        load_w = 1.0 on all 64 pairs.
+  // With datapath CoalescedSteiner + fanout-normalized load, HFN driver node 2
+  // must NOT absorb 64x driver load inflation and dominate p_crit!
+  constexpr int64_t kFo = 64;
+  constexpr int64_t kPins = 2 + (1 + kFo);
+  constexpr int64_t kPairs = 1 + kFo;
+  std::vector<int64_t> arcs_vec;
+  arcs_vec.reserve(static_cast<size_t>(2 * kPairs));
+  arcs_vec.push_back(0); arcs_vec.push_back(1);
+  for (int64_t i = 0; i < kFo; ++i) {
+    arcs_vec.push_back(2);
+    arcs_vec.push_back(3 + i);
+  }
+  auto arcs = torch::tensor(arcs_vec, torch::kLong).reshape({kPairs, 2});
+  auto t_starts = torch::tensor({int64_t{0}, int64_t{1}, kPairs}, torch::kLong);
+  auto t_drivers = torch::tensor({int64_t{0}, int64_t{2}}, torch::kLong);
+  std::vector<int64_t> pin2net_vec(static_cast<size_t>(kPins), 1);
+  pin2net_vec[0] = 0; pin2net_vec[1] = 0;
+  auto pin2net = torch::tensor(pin2net_vec, torch::kLong);
+  auto pstarts = torch::tensor({int64_t{0}, int64_t{2}, kPins}, torch::kLong);
+  StarPinPair star(arcs, t_starts, t_drivers, pin2net, pstarts, 256, 0.2, 0.1, 1.0);
+  star.to(device);
+
+  // Rooted binary tree on Net 1 so driver pin 2 only touches its root Steiner branches
+  std::vector<int32_t> topo_v(static_cast<size_t>(kPins));
+  std::vector<int32_t> fa_v(static_cast<size_t>(kPins), -1);
+  std::vector<int32_t> rel_v(static_cast<size_t>(kPins));
+  for (int64_t i = 0; i < kPins; ++i) {
+    topo_v[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+    rel_v[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+  }
+  fa_v[0] = -1; fa_v[1] = 0;
+  fa_v[2] = -1;
+  for (int64_t i = 1; i <= kFo; ++i) {
+    fa_v[static_cast<size_t>(2 + i)] = static_cast<int32_t>(2 + (i - 1) / 2);
+  }
+
+  const auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  std::vector<float> pos_v(static_cast<size_t>(2 * kPins), 0.0f);
+  pos_v[0] = 0.0f;  pos_v[kPins + 0] = 0.0f;
+  pos_v[1] = 20.0f; pos_v[kPins + 1] = 0.0f;
+  pos_v[2] = 0.0f;  pos_v[kPins + 2] = 50.0f;
+  for (int64_t i = 0; i < kFo; ++i) {
+    pos_v[static_cast<size_t>(3 + i)] = static_cast<float>((i % 8) * 5 + 5);
+    pos_v[static_cast<size_t>(kPins + 3 + i)] = static_cast<float>(50 + (i / 8) * 5);
+  }
+  auto pos = torch::tensor(pos_v, opts);
+  auto caps = torch::full({kPins}, 1.0f, opts);
+  caps[0] = 0.0f; caps[2] = 0.0f;
+  auto p2n = torch::arange(kPins, torch::kLong).to(device);
+  // 1) Pure-load HFN (delay_w=0 on Net 1, Star-replicated load_w=1.0 on all 64 pairs):
+  //    Before PO-GP-06, driver node 2 absorbed 64x load_w (~29x higher weight than critical
+  //    2-pin net driver node 0). With CoalescedSteiner + FO-normalized load, driver node 2
+  //    only touches its 2 incident root edges (<= critical 2-pin net driver weight).
+  auto delay_w_load = torch::zeros({kPairs}, opts);
+  delay_w_load[0] = 2.0f;
+  auto load_w = torch::full({kPairs}, 1.0f, opts);  // Star pair load replicated on all 64 pairs
+
+  auto cs = CoalescedSteiner::build_from_tensors(
+      star,
+      torch::tensor(topo_v, torch::kInt32),
+      torch::tensor({int32_t{0}, int32_t{2}, static_cast<int32_t>(kPins)}, torch::kInt32),
+      torch::tensor(fa_v, torch::kInt32),
+      torch::tensor(rel_v, torch::kInt32),
+      torch::tensor(rel_v, torch::kInt32),
+      pstarts, pos, caps, 256, 0.0);
+
+  DynamicRefreshController ctrl_load(/*min_interval=*/5, /*max_interval=*/22, /*geom_rows=*/0.25);
+  ctrl_load.on_snapshot_published(
+      10, 1, pos, pos, star, delay_w_load, load_w, caps, p2n,
+      kPins, kPins, /*row_height=*/1.0, /*coeff=*/1.0,
+      nullptr, nullptr, true, StarSurrogateMode::CoalescedSteinerElmore,
+      torch::Tensor(), torch::Tensor(), &cs);
+  auto p_crit_load = ctrl_load.anchor_w2()[1].to(torch::kCPU);
+  const double p_load_hfn_drv = p_crit_load[2].item<double>();
+  const double p_load_net0_drv = p_crit_load[0].item<double>();
+  TORCH_CHECK(p_load_hfn_drv <= p_load_net0_drv * 1.1,
+              "HFN driver must not suffer FO-fold load inflation: hfn_drv=", p_load_hfn_drv,
+              " net0_drv=", p_load_net0_drv);
+
+  // 2) Active-delay HFN (delay_w=0.05 on Net 1): CoalescedSteiner must prevent driver
+  //    concentration compared to Star-pair fallback (p_crit[hfn_drv] < 0.15).
+  auto delay_w = torch::full({kPairs}, 0.05f, opts);
+  delay_w[0] = 2.0f;
+  DynamicRefreshController ctrl_star(/*min_interval=*/5, /*max_interval=*/22, /*geom_rows=*/0.25);
+  ctrl_star.on_snapshot_published(
+      10, 1, pos, pos, star, delay_w, load_w, caps, p2n,
+      kPins, kPins, /*row_height=*/1.0, /*coeff=*/1.0);
+  DynamicRefreshController ctrl(/*min_interval=*/5, /*max_interval=*/22, /*geom_rows=*/0.25);
+  ctrl.on_snapshot_published(
+      10, 1, pos, pos, star, delay_w, load_w, caps, p2n,
+      kPins, kPins, /*row_height=*/1.0, /*coeff=*/1.0,
+      nullptr, nullptr, true, StarSurrogateMode::CoalescedSteinerElmore,
+      torch::Tensor(), torch::Tensor(), &cs);
+
+  const double p_star_hfn_drv = ctrl_star.anchor_w2()[1].to(torch::kCPU)[2].item<double>();
+  const double p_st_hfn_drv = ctrl.anchor_w2()[1].to(torch::kCPU)[2].item<double>();
+  TORCH_CHECK(p_st_hfn_drv < 0.20 && p_st_hfn_drv < 0.5 * p_star_hfn_drv,
+              "Datapath CoalescedSteiner must suppress HFN driver p_crit concentration: steiner=",
+              p_st_hfn_drv, " star=", p_star_hfn_drv);
+  if (device.is_cpu()) {
+    std::cout << "[bench] PO-GP-06 DynamicRefresh 64-FO HFN driver p_crit: star="
+              << p_star_hfn_drv << " -> steiner=" << p_st_hfn_drv
+              << " (" << (p_star_hfn_drv / std::max(p_st_hfn_drv, 1e-9)) << "x lower)\n";
+  }
+
+  // Verify small vs large design ExactEGR resample schedule helper.
+  // Small design (< 50k nets) with rc_resample_every_refresh=true always resamples.
+  TORCH_CHECK(flows::should_run_exact_egr_resample(true, true, 10000, 0.40, 0.41, 0.05, 1));
+  // Large design (>= 50k nets): first refresh always runs; intermediate refresh within
+  // overflow step and stride < 4 skips; overflow drop >= step or stride >= 4 triggers.
+  TORCH_CHECK(flows::should_run_exact_egr_resample(false, true, 250000, 0.50, 1.0, 0.05, 0));
+  TORCH_CHECK(!flows::should_run_exact_egr_resample(true, true, 250000, 0.48, 0.50, 0.05, 1));
+  TORCH_CHECK(!flows::should_run_exact_egr_resample(true, true, 250000, 0.46, 0.50, 0.05, 3));
+  TORCH_CHECK(flows::should_run_exact_egr_resample(true, true, 250000, 0.45, 0.50, 0.05, 1));
+  TORCH_CHECK(flows::should_run_exact_egr_resample(true, true, 250000, 0.48, 0.50, 0.05, 4));
+}
+
 }  // namespace
 
 int main(int argc, char**) {
@@ -122,6 +244,7 @@ int main(int argc, char**) {
     const auto device = argc > 1 ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
     check_bottom_up_descendant_sum(device);
     check_stiffness_coupled_dtr(device);
+    check_hfn_datapath_steiner_no_fo_inflation(device);
     std::cout << (argc > 1 ? "CUDA_DYNAMIC_REFRESH_PASSED\n" : "CPU_DYNAMIC_REFRESH_PASSED\n");
     return 0;
   } catch (const std::exception& ex) {

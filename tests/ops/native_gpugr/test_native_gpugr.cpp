@@ -10,6 +10,7 @@
 
 #include <torch/torch.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -391,6 +392,108 @@ void test_native_gpugr_high_level_operator(torch::Device dev) {
   CHECK_TRUE(g2.gr_wirelength > 0.0, "Gear2 positive wirelength");
 }
 
+void test_hfn_ignore_degree_and_capped_rmst(torch::Device dev) {
+  // 1. Both Gear 1 and Gear 2 must honor cfg.geometry.ignore_net_degree so HFN
+  //    nets >= ignore_net_degree are excluded from routing even when
+  //    l_shape_physical_calibration_flag is false.
+  ecc_placeopt::PlaceOptConfig cfg;
+  cfg.geometry.scale_factor = 1.0;
+  cfg.geometry.ignore_net_degree = 100.0;
+  cfg.l_shape.l_shape_physical_calibration_flag = false;
+  cfg.routability.native_gpugr_flag = true;
+  cfg.routability.native_gpugr_inflation_lz_maze_flag = true;
+  cfg.routability.native_gpugr_dgr_warm_iters = 1;
+  cfg.routability.native_gpugr_maze_iters = 1;
+  cfg.routability.native_gpugr_maze_sweeps = 2;
+
+  constexpr int kHfnDeg = 150;
+  constexpr int kTotalPins = kHfnDeg + 2;
+  ecc_placeopt::MacroPlaceDB db;
+  db.xl = 0.0; db.yl = 0.0; db.xh = 16.0; db.yh = 16.0;
+  db.routing_grid_xl = 0.0; db.routing_grid_yl = 0.0;
+  db.routing_grid_xh = 16.0; db.routing_grid_yh = 16.0;
+  db.num_routing_grids_x = 16; db.num_routing_grids_y = 16;
+  db.num_physical_nodes = kTotalPins; db.num_terminals = 0; db.num_terminal_NIs = 0; db.num_filler_nodes = 0;
+  db.node_size_x.assign(kTotalPins, 0.5f);
+  db.node_size_y.assign(kTotalPins, 0.5f);
+  db.pin_offset_x.assign(kTotalPins, 0.25f);
+  db.pin_offset_y.assign(kTotalPins, 0.25f);
+  db.pin2node_map.resize(kTotalPins);
+  db.pin2net_map.resize(kTotalPins);
+  db.flat_net2pin_map.resize(kTotalPins);
+  db.flat_node2pin_map.resize(kTotalPins);
+  db.flat_node2pin_start_map.resize(kTotalPins + 1);
+  for (int i = 0; i < kTotalPins; ++i) {
+    db.pin2node_map[i] = i;
+    db.pin2net_map[i] = (i < kHfnDeg) ? 0 : 1;
+    db.flat_net2pin_map[i] = i;
+    db.flat_node2pin_map[i] = i;
+    db.flat_node2pin_start_map[i] = i;
+  }
+  db.flat_node2pin_start_map[kTotalPins] = kTotalPins;
+  db.flat_net2pin_start_map = {0, kHfnDeg, kTotalPins};
+  db.unit_horizontal_capacities = {4.0f, 0.0f, 4.0f, 0.0f};
+  db.unit_vertical_capacities = {0.0f, 4.0f, 0.0f, 4.0f};
+
+  std::vector<float> pos_v(2 * kTotalPins, 0.0f);
+  for (int i = 0; i < kHfnDeg; ++i) {
+    pos_v[i] = 1.0f + static_cast<float>(i % 14);
+    pos_v[kTotalPins + i] = 1.0f + static_cast<float>((i / 14) % 14);
+  }
+  pos_v[kHfnDeg + 0] = 2.0f;  pos_v[kTotalPins + kHfnDeg + 0] = 2.0f;
+  pos_v[kHfnDeg + 1] = 10.0f; pos_v[kTotalPins + kHfnDeg + 1] = 2.0f;
+  auto pos = torch::tensor(pos_v, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+  ngr::NativeGPUGR op(cfg, db, dev);
+
+  auto g1 = op.run_gear1_dgr(pos, 16, 16);
+  CHECK_TRUE(g1.edge_l_directions.numel() == 1,
+             "Gear1 must skip 150-pin HFN (>= ignore_net_degree=100) and route only 2-pin net");
+  auto g2 = op.run_gear2_lz_maze(pos, 16, 16);
+  CHECK_TRUE(g2.gr_wirelength > 0.0 && g2.gr_wirelength < 30.0,
+             "Gear2 must skip 150-pin HFN (>= ignore_net_degree=100) and keep WL bounded to 2-pin net");
+
+  // 2. Unignored ultra-HFN (4096 pins > kMaxPrimRmstDeg=2048) must take fast
+  //    O(deg log deg)/O(deg) path and still form a valid acyclic spanning tree.
+  constexpr int kUltraDeg = 4096;
+  auto opts_i = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(999);
+  auto ultra_pos = (torch::rand({2 * kUltraDeg}, gen, torch::kFloat32) * 100.0f).to(dev);
+  auto fnp = torch::arange(kUltraDeg, opts_i);
+  auto nps = torch::tensor({0, kUltraDeg}, opts_i);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto out = ngr::build_rsmt(ultra_pos, fnp, nps, /*ignore_net_degree=*/0);
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  auto vtx_fa = out[6].cpu();
+  auto flat_to = out[7].cpu();
+  auto flat_from = out[8].cpu();
+  CHECK_TRUE(flat_from.numel() == kUltraDeg - 1, "4096-pin ultra-HFN must produce 4095 spanning edges");
+  CHECK_TRUE(vtx_fa[0].item<int32_t>() == -1, "Ultra-HFN spanning tree must be rooted at pin 0");
+  // Verify acyclicity + full connectivity via parent-pointer chain walk.
+  const int32_t* fa = vtx_fa.data_ptr<int32_t>();
+  std::vector<int8_t> state(kUltraDeg, 0);
+  state[0] = 2;
+  for (int i = 1; i < kUltraDeg; ++i) {
+    int cur = i;
+    int steps = 0;
+    while (cur >= 0 && state[cur] == 0) {
+      state[cur] = 1;
+      cur = fa[cur];
+      ++steps;
+      CHECK_TRUE(steps <= kUltraDeg, "Cycle detected in ultra-HFN spanning tree");
+    }
+    CHECK_TRUE(cur >= 0 && state[cur] == 2, "Ultra-HFN spanning tree must reach root 0");
+    cur = i;
+    while (cur >= 0 && state[cur] == 1) {
+      state[cur] = 2;
+      cur = fa[cur];
+    }
+  }
+  std::cout << "[bench] PO-GP-06 NativeGPUGR 4096-pin capped RSMT ("
+            << (dev.is_cuda() ? "CUDA" : "CPU") << "): " << ms << " ms\n";
+}
+
 void test_cpu_vs_cuda_parity() {
   if (!ngr::cuda_enabled() || !torch::cuda::is_available()) return;
   const torch::Device cpu(torch::kCPU);
@@ -482,7 +585,8 @@ void run_suite_on_device(torch::Device dev, const char* label) {
   test_exact_movable_obs_track_bitset_deduplication(dev);
   test_large_net_gt1024_and_layer_short_cost(dev);
   test_native_gpugr_high_level_operator(dev);
-  std::cout << "test_native_gpugr (" << label << "): ALL 8 TESTS PASSED\n";
+  test_hfn_ignore_degree_and_capped_rmst(dev);
+  std::cout << "test_native_gpugr (" << label << "): ALL 9 TESTS PASSED\n";
 }
 
 }  // namespace

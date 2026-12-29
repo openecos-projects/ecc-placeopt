@@ -617,6 +617,32 @@ __global__ void buildLargeNetPrimRmstBlockKernel(
     pin_local_topo[p_start] = 0;
   }
 
+  // Cap dense O(deg^2) Prim's RMST so unignored ultra-high-fanout nets do not
+  // stall a single CUDA block for seconds; use an O(deg) banded spanning tree.
+  constexpr int kMaxPrimRmstDeg = 2048;
+  if (deg > kMaxPrimRmstDeg) {
+    constexpr int kCudaBand = 16;
+    for (int i = tid + 1; i < deg; i += 256) {
+      const int gpi = flat_netpin[p_start + i];
+      const float xi = pin_x[gpi];
+      const float yi = pin_y[gpi];
+      int32_t best_p = 0;
+      float best_d = metric.dist(x0, y0, xi, yi);
+      const int j_beg = (i > kCudaBand) ? (i - kCudaBand) : 1;
+      for (int j = j_beg; j < i; ++j) {
+        const int gpj = flat_netpin[p_start + j];
+        const float d = metric.dist(pin_x[gpj], pin_y[gpj], xi, yi);
+        if (d < best_d || (d == best_d && j < best_p)) {
+          best_d = d;
+          best_p = j;
+        }
+      }
+      pin_local_fa[p_start + i] = best_p;
+      pin_local_topo[p_start + i] = i;
+    }
+    return;
+  }
+
   for (int i = tid; i < deg; i += 256) {
     if (i == 0) {
       g_in_tree[p_start] = 1;

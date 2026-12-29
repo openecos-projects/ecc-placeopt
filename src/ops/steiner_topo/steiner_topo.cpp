@@ -145,7 +145,7 @@ SteinerTopo::SteinerTopo(torch::Tensor flat_net2pin_map_, torch::Tensor flat_net
                          std::vector<int> ignored_net_ids_)
     : flat_net2pin_map(flat_net2pin_map_.contiguous()),
       flat_net2pin_start_map(flat_net2pin_start_map_.contiguous()),
-      ignore_net_degree(ignore_net_degree_.value_or(flat_net2pin_map_.numel())),
+      ignore_net_degree(ignore_net_degree_.value_or(flat_net2pin_map_.numel() + 1)),
       algorithm(std::move(algorithm_)),
       deterministic_flag(deterministic_flag_) {
   std::set<int> unique_ignored;

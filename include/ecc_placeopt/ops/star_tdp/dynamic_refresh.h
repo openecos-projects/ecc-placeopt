@@ -59,7 +59,8 @@ class DynamicRefreshController {
       bool clock_steiner_enabled = true,
       StarSurrogateMode surrogate_mode = StarSurrogateMode::CoalescedSteinerElmore,
       const torch::Tensor& clock_delay_weight = torch::Tensor(),
-      const torch::Tensor& clock_generic_caps = torch::Tensor());
+      const torch::Tensor& clock_generic_caps = torch::Tensor(),
+      const CoalescedSteiner* steiner = nullptr);
 
   /// Evaluate O(M) stiffness-coupled geometric trust-region criterion.
   DynamicRefreshDecision check_due(const torch::Tensor& pos,

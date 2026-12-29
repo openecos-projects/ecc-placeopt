@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace flute {
 
@@ -16,7 +18,7 @@ namespace flute {
 // #define MAXD 2008840  // max. degree of a net that can be handled
 #define MAXD 1000  // max. degree of a net that can be handled
 
-using DType = int;
+using DType = int64_t;
 
 // TODO:
 // 1. replace macros with constexpr variables

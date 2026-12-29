@@ -77,7 +77,7 @@ template <typename CoordType> class UnifiedUFS {
     }
     std::pair<int, int> getRelateVertex(int u, int limit, std::map<int, 
                                         std::vector<int>> &steiner_adj_vertices_map, 
-                                        std::vector<int> &newx, std::vector<int> &newy) {
+                                        std::vector<CoordType> &newx, std::vector<CoordType> &newy) {
         std::vector<int> relate_pins(2, -1);
         std::vector<int> root(Direction::COUNT);
         for (int direction = 0; direction < Direction::COUNT; ++direction) {

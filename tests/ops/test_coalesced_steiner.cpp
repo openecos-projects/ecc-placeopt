@@ -4,6 +4,7 @@
 #include <ecc_placeopt/ops/star_tdp/lcb_ff_clock.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
 
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <vector>
@@ -600,6 +601,128 @@ void check_offpath_sibling_and_impulse_exact_fd(const torch::Device& device) {
   }
 }
 
+void check_large_k_segment_rc_calibration_perf_and_64bit_dbu(const torch::Device& device) {
+  // Net 0: small 3-pin net (2 segments <= 128) at >4mm raw-DBU coordinates -> exact local bbox matching.
+  // Net 1: 1024-pin HFN (1023 edges, 2048 segments > 128) -> O(1) per-edge net-level directional RC, no O(K^2).
+  constexpr int64_t kSmallDeg = 3;
+  constexpr int64_t kBigDeg = 1024;
+  constexpr int64_t kPins = kSmallDeg + kBigDeg;
+  const int64_t kPairs = (kSmallDeg - 1) + (kBigDeg - 1);
+
+  std::vector<int64_t> arcs_vec;
+  arcs_vec.reserve(static_cast<size_t>(2 * kPairs));
+  arcs_vec.push_back(0); arcs_vec.push_back(1);
+  arcs_vec.push_back(0); arcs_vec.push_back(2);
+  for (int64_t i = 1; i < kBigDeg; ++i) {
+    arcs_vec.push_back(kSmallDeg);
+    arcs_vec.push_back(kSmallDeg + i);
+  }
+  auto arcs = torch::tensor(arcs_vec, torch::kLong).reshape({kPairs, 2});
+  auto t_starts = torch::tensor({int64_t{0}, kSmallDeg - 1, kPairs}, torch::kLong);
+  auto t_drivers = torch::tensor({int64_t{0}, kSmallDeg}, torch::kLong);
+  std::vector<int64_t> pin2net_vec(static_cast<size_t>(kPins), 1);
+  for (int64_t i = 0; i < kSmallDeg; ++i) pin2net_vec[static_cast<size_t>(i)] = 0;
+  auto pin2net = torch::tensor(pin2net_vec, torch::kLong);
+  auto pnet_start = torch::tensor({int64_t{0}, kSmallDeg, kPins}, torch::kLong);
+
+  StarPinPair star(arcs, t_starts, t_drivers, pin2net, pnet_start, 2048, 0.5, 0.1, 1.0);
+  star.to(device);
+
+  // Build simple rooted trees:
+  // Net 0: 0 -> 1 -> 2; Net 1: binary tree on kSmallDeg .. kPins-1
+  std::vector<int32_t> topo_vec(static_cast<size_t>(kPins));
+  std::vector<int32_t> fa_vec(static_cast<size_t>(kPins), -1);
+  std::vector<int32_t> rx_vec(static_cast<size_t>(kPins));
+  std::vector<int32_t> ry_vec(static_cast<size_t>(kPins));
+  for (int64_t i = 0; i < kPins; ++i) {
+    topo_vec[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+    rx_vec[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+    ry_vec[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+  }
+  fa_vec[0] = -1; fa_vec[1] = 0; fa_vec[2] = 1;
+  fa_vec[kSmallDeg] = -1;
+  for (int64_t i = 1; i < kBigDeg; ++i) {
+    fa_vec[static_cast<size_t>(kSmallDeg + i)] = static_cast<int32_t>(kSmallDeg + (i - 1) / 2);
+  }
+  auto topo_sort = torch::tensor(topo_vec, torch::kInt32);
+  auto topo_start = torch::tensor(
+      {int32_t{0}, static_cast<int32_t>(kSmallDeg), static_cast<int32_t>(kPins)}, torch::kInt32);
+  auto pin_fa = torch::tensor(fa_vec, torch::kInt32);
+  auto pin_rx = torch::tensor(rx_vec, torch::kInt32);
+  auto pin_ry = torch::tensor(ry_vec, torch::kInt32);
+
+  const auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+  std::vector<double> px_v(static_cast<size_t>(kPins), 0.0);
+  std::vector<double> py_v(static_cast<size_t>(kPins), 0.0);
+  // Net 0 at >4 mm DBU (coord_unscale = 1000 => x in [4000, 4050] um => 4e6..4.05e6 DBU)
+  px_v[0] = 4000.0; py_v[0] = 4000.0;
+  px_v[1] = 4020.0; py_v[1] = 4000.0;
+  px_v[2] = 4020.0; py_v[2] = 4030.0;
+  for (int64_t i = 0; i < kBigDeg; ++i) {
+    px_v[static_cast<size_t>(kSmallDeg + i)] = static_cast<double>((i % 32) * 10);
+    py_v[static_cast<size_t>(kSmallDeg + i)] = static_cast<double>((i / 32) * 10);
+  }
+  std::vector<double> pos_v;
+  pos_v.reserve(static_cast<size_t>(2 * kPins));
+  pos_v.insert(pos_v.end(), px_v.begin(), px_v.end());
+  pos_v.insert(pos_v.end(), py_v.begin(), py_v.end());
+  auto pin_pos = torch::tensor(pos_v, opts);
+  auto caps = torch::full({kPins}, 0.05, opts);
+
+  SteinerSegmentRcCalibration cal;
+  cal.num_placement_nets = 2;
+  cal.dbu_per_um = 1000.0;
+  cal.coord_unscale = 1000.0;
+  cal.gcell_pitch_dbu = 2000;
+  cal.min_r_bound = 0.05;
+  cal.max_r_bound = 5.0;
+  cal.min_c_bound = 0.005;
+  cal.max_c_bound = 1.0;
+  cal.net_valid = {1, 1};
+  cal.net_r_x = {0.50, 0.35};
+  cal.net_c_x = {0.10, 0.07};
+  cal.net_r_y = {0.60, 0.80};
+  cal.net_c_y = {0.12, 0.16};
+  cal.net_gr_len_x_um = {20.0, 1000.0};
+  cal.net_gr_len_y_um = {30.0, 1000.0};
+  // Net 0: 2 local segments with distinct RC (0.25 H, 1.25 V) at 4,000,000+ DBU.
+  // Net 1: 2048 routed segments (> kMaxLinearSegMatch = 128).
+  cal.net_seg_start = {0, 2, 2 + 2048};
+  cal.segs.reserve(2 + 2048);
+  cal.segs.push_back({4000000, 4000000, 4020000, 4000000, 1, 0.25f, 0.05f});
+  cal.segs.push_back({4020000, 4000000, 4020000, 4030000, 0, 1.25f, 0.22f});
+  for (int i = 0; i < 2048; ++i) {
+    cal.segs.push_back({(i % 64) * 5000, (i / 64) * 5000,
+                        (i % 64) * 5000 + 5000, (i / 64) * 5000,
+                        static_cast<uint8_t>(i & 1), 0.45f, 0.09f});
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto cs = CoalescedSteiner::build_from_tensors(
+      star, topo_sort, topo_start, pin_fa, pin_rx, pin_ry,
+      pnet_start, pin_pos, caps, 2048, 0.0, 1, nullptr, -1, &cal);
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+
+  TORCH_CHECK(cs.has_segment_rc_calibration() && cs.calibrated_edge_count() == kPairs,
+              "All edges including large-K HFN must receive segment RC calibration");
+  // Small net 0 edges (edge 0 is pure H, edge 1 is pure V) must pick up exact local segment RC!
+  near(cs.edge_r_cpu()[0], 0.25, 1e-4);
+  near(cs.edge_c_cpu()[0], 0.05, 1e-4);
+  near(cs.edge_r_cpu()[1], 1.25, 1e-4);
+  near(cs.edge_c_cpu()[1], 0.22, 1e-4);
+  // Large net 1 edges must all have finite calibrated RC within bounds.
+  for (int64_t e = 2; e < cs.num_edges(); ++e) {
+    const double re = cs.edge_r_cpu()[static_cast<size_t>(e)];
+    const double ce = cs.edge_c_cpu()[static_cast<size_t>(e)];
+    TORCH_CHECK(std::isfinite(re) && re >= cal.min_r_bound - 1e-9 && re <= cal.max_r_bound + 1e-9);
+    TORCH_CHECK(std::isfinite(ce) && ce >= cal.min_c_bound - 1e-9 && ce <= cal.max_c_bound + 1e-9);
+  }
+  if (device.is_cpu()) {
+    std::cout << "[bench] PO-GP-06 CoalescedSteiner 1024-edge x 2048-seg calibration: " << ms << " ms\n";
+  }
+}
+
 }  // namespace
 
 int main(int argc, char**) {
@@ -609,6 +732,7 @@ int main(int argc, char**) {
     const auto device = argc > 1 ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
     check_finite_diff_and_majorizer(device);
     check_calibrated_segment_rc_grad_and_hessian(device);
+    check_large_k_segment_rc_calibration_perf_and_64bit_dbu(device);
     check_offpath_sibling_and_impulse_exact_fd(device);
     check_lcb_ff_clock_autoguard_and_scalar_override();
     if (argc > 1) {

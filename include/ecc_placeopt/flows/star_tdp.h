@@ -8,6 +8,7 @@
 
 #include <array>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -110,6 +111,23 @@ torch::Tensor apply_shared_branch_cap_pricing(
     double cong_ratio = 0.0,
     const torch::Tensor& covered_net_mask = {});
 
+/// Decide whether a StarTdp timing refresh should invoke full-chip 3D ExactEGR
+/// calibration vs. reusing the previously cached segment RC calibration.
+/// Small/medium designs (`num_nets < large_net_threshold`) keep per-refresh
+/// resampling when `rc_resample_every_refresh` is enabled, while large designs
+/// (`num_nets >= large_net_threshold`) resample on first refresh, on each
+/// `rc_overflow_step` overflow drop, or every `large_refresh_stride` refreshes.
+bool should_run_exact_egr_resample(
+    bool has_cached_cal,
+    bool rc_resample_every_refresh,
+    int64_t num_nets,
+    double overflow,
+    double last_cal_overflow,
+    double rc_overflow_step,
+    int64_t refreshes_since_cal,
+    int64_t large_net_threshold = 50000,
+    int64_t large_refresh_stride = 4);
+
 /// Per-PlaceObj timing carrier implementing the Coalesced Smooth-Steiner (S4)
 /// + Clock=Steiner + Boundary-Layer Stabilizer (`drift_c1` x `Decoherence PI=2`
 /// + `fossil_kkt`) + `stiffness_bridge` mainline.
@@ -176,6 +194,7 @@ class StarTdp {
 
   bool needs_rc_calibration(const ops::RCModes& caps, double overflow) const;
   bool needs_teacher_rc(const ops::RCModes& caps, double overflow) const;
+  bool should_resample_exact_egr(int64_t num_nets, double overflow) const;
 
   ops::TimingMetrics refresh(const torch::Tensor& pos, const torch::Tensor& pin_pos,
       const ops::RCModes& caps, const ops::RCValues* teacher,
@@ -256,6 +275,9 @@ class StarTdp {
   double sync_pi_boost_ratio_ = 1.0;
 
   std::optional<Calibration> calibration_;
+  std::optional<ops::SteinerSegmentRcCalibration> last_seg_rc_cal_;
+  double last_exact_egr_overflow_ = std::numeric_limits<double>::infinity();
+  int64_t refreshes_since_exact_egr_ = 0;
   std::shared_ptr<ops::StarTimingAdjoint> timing_adjoint_;
   Adjoints history_;
   std::array<torch::Tensor, 2> nodrain_delay_history_;

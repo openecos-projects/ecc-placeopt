@@ -152,36 +152,87 @@ int computeSteinerTreeLauncher(
       continue;
     }
 
-    // Keep physical sites separate from synthesized Steiner locations.  The
-    // former defines stable terminal ownership; the latter never does.
-    std::map<Point<int>, std::vector<int>> pin_sites;
-    std::vector<int> vx, vy;
-    vx.reserve(degree);
-    vy.reserve(degree);
-    result.local2global_idx.resize(degree);
     const auto quantize_lattice_coordinate = [](double scaled_coordinate,
-                                                int *quantized_coordinate) {
+                                                int64_t *quantized_coordinate) {
+      constexpr double kMaxSafeCoord = 4.5e15;  // exact in IEEE-754 float64 and << INT64_MAX
       if (!std::isfinite(scaled_coordinate) ||
-          scaled_coordinate < std::numeric_limits<int>::min() - 0.5 ||
-          scaled_coordinate > std::numeric_limits<int>::max() + 0.5) {
+          scaled_coordinate < -kMaxSafeCoord ||
+          scaled_coordinate > kMaxSafeCoord) {
         return false;
       }
-      const long long rounded_coordinate = std::llround(scaled_coordinate);
-      if (rounded_coordinate < std::numeric_limits<int>::min() ||
-          rounded_coordinate > std::numeric_limits<int>::max()) {
-        return false;
-      }
-      *quantized_coordinate = static_cast<int>(rounded_coordinate);
+      *quantized_coordinate = static_cast<int64_t>(std::llround(scaled_coordinate));
       return true;
     };
+
+    const bool ignored_by_mask =
+        netid < static_cast<int>(ignored_net_mask.size()) &&
+        ignored_net_mask[netid] != 0;
+    const bool ignored_by_degree =
+        ignore_net_degree > 0 && degree >= ignore_net_degree;
+
+    result.local2global_idx.resize(degree);
+    result.newx.reserve(degree);
+    result.newy.reserve(degree);
+
+    if (ignored_by_mask || ignored_by_degree) {
+      // Fast O(degree) path for clock and high-fanout nets (>= ignore_net_degree):
+      // avoids building a std::map red-black tree or calling recursive FLUTE.
+      for (int cur_local_idx = 0; cur_local_idx < degree; ++cur_local_idx) {
+        const int pin_global_idx = flat_netpin[netpin_start[netid] + cur_local_idx];
+        const T raw_x = x[pin_global_idx];
+        const T raw_y = y[pin_global_idx];
+        const double scaled_x = static_cast<double>(raw_x) * scale;
+        const double scaled_y = static_cast<double>(raw_y) * scale;
+        int64_t quantized_x = 0;
+        int64_t quantized_y = 0;
+        if (!quantize_lattice_coordinate(scaled_x, &quantized_x) ||
+            !quantize_lattice_coordinate(scaled_y, &quantized_y)) {
+          std::ostringstream message;
+          message << "SteinerTopo build received a non-finite or out-of-range "
+                  << "coordinate: net=" << netid << ", local_pin="
+                  << cur_local_idx << ", global_pin=" << pin_global_idx
+                  << ", raw=(" << raw_x << ", " << raw_y << ")"
+                  << ", scaled=(" << scaled_x << ", " << scaled_y << ")";
+          result.error = message.str();
+          break;
+        }
+        result.local2global_idx[cur_local_idx] = pin_global_idx;
+        result.newx.push_back(quantized_x);
+        result.newy.push_back(quantized_y);
+      }
+      if (!result.error.empty()) {
+        continue;
+      }
+      wl[netid] = 0;
+      result.num_steiner = 0;
+      result.vtx_fa.assign(degree, -1);
+      result.vtx_relate_x.resize(degree);
+      result.vtx_relate_y.resize(degree);
+      result.net_flat_topo_idx.resize(degree);
+      for (int local_idx = 0; local_idx < degree; ++local_idx) {
+        result.vtx_relate_x[local_idx] = local_idx;
+        result.vtx_relate_y[local_idx] = local_idx;
+        result.net_flat_topo_idx[local_idx] = local_idx;
+      }
+      continue;
+    }
+
+    // Keep physical sites separate from synthesized Steiner locations.  The
+    // former defines stable terminal ownership; the latter never does.
+    std::map<Point<int64_t>, std::vector<int>> pin_sites;
+    std::vector<flute::DType> vx, vy;
+    vx.reserve(degree);
+    vy.reserve(degree);
+    int64_t x_min = std::numeric_limits<int64_t>::max();
+    int64_t y_min = std::numeric_limits<int64_t>::max();
     for (int cur_local_idx = 0; cur_local_idx < degree; ++cur_local_idx) {
       int pin_global_idx = flat_netpin[netpin_start[netid] + cur_local_idx];
       const T raw_x = x[pin_global_idx];
       const T raw_y = y[pin_global_idx];
       const double scaled_x = static_cast<double>(raw_x) * scale;
       const double scaled_y = static_cast<double>(raw_y) * scale;
-      int quantized_x = 0;
-      int quantized_y = 0;
+      int64_t quantized_x = 0;
+      int64_t quantized_y = 0;
       if (!quantize_lattice_coordinate(scaled_x, &quantized_x) ||
           !quantize_lattice_coordinate(scaled_y, &quantized_y)) {
         std::ostringstream message;
@@ -197,34 +248,20 @@ int computeSteinerTreeLauncher(
       // The integer FLUTE tree is a frozen quantized approximation.  Raw
       // continuous positions may remain elsewhere in the same lattice cell;
       // forward/backward gather those raw values through direct pin witnesses.
-      Point<int> point(quantized_x, quantized_y);
+      Point<int64_t> point(quantized_x, quantized_y);
       result.local2global_idx[cur_local_idx] = pin_global_idx;
       std::vector<int> &site_members = pin_sites[point];
       if (site_members.empty()) {
         vx.push_back(point.x());
         vy.push_back(point.y());
+        if (point.x() < x_min) x_min = point.x();
+        if (point.y() < y_min) y_min = point.y();
       }
       site_members.push_back(cur_local_idx);
       result.newx.push_back(point.x());
       result.newy.push_back(point.y());
     }
     if (!result.error.empty()) {
-      continue;
-    }
-
-    if (netid < static_cast<int>(ignored_net_mask.size()) &&
-        ignored_net_mask[netid] != 0) {
-      wl[netid] = 0;
-      result.num_steiner = 0;
-      result.vtx_fa.assign(degree, -1);
-      result.vtx_relate_x.resize(degree);
-      result.vtx_relate_y.resize(degree);
-      result.net_flat_topo_idx.resize(degree);
-      for (int local_idx = 0; local_idx < degree; ++local_idx) {
-        result.vtx_relate_x[local_idx] = local_idx;
-        result.vtx_relate_y[local_idx] = local_idx;
-        result.net_flat_topo_idx[local_idx] = local_idx;
-      }
       continue;
     }
 
@@ -274,14 +311,22 @@ int computeSteinerTreeLauncher(
       publish_real_pin_expansion();
     } else {
       // --- nets with >= 2 unique pin locations ---
+      // Shift per-net coordinates relative to (x_min, y_min) before FLUTE so
+      // internal float breakpoint scores stay well-conditioned on large dies.
+      for (int i = 0; i < num_valid_pins; ++i) {
+        vx[i] -= x_min;
+        vy[i] -= y_min;
+      }
       flute::Tree ftree =
           flute::flute(num_valid_pins, vx.data(), vy.data(), ACCURACY);
-      std::map<Point<int>, int> pos2steiner_map;
+      std::map<Point<int64_t>, int> pos2steiner_map;
       int num_steiner_points = 0;
 
       for (int bid = 0; bid < 2 * ftree.deg - 2; ++bid) {
         flute::Branch &b = ftree.branch[bid];
-        Point<int> p(b.x, b.y);
+        b.x += x_min;
+        b.y += y_min;
+        Point<int64_t> p(b.x, b.y);
         auto it = pin_sites.find(p);
         bool is_original_pin_loc =
             (it != pin_sites.end() && !it->second.empty());
@@ -298,7 +343,7 @@ int computeSteinerTreeLauncher(
       total_steiner += result.num_steiner;
 
       const int total_vertex_local = degree + result.num_steiner;
-      UnifiedUFS<int> ufs(total_vertex_local);
+      UnifiedUFS<int64_t> ufs(total_vertex_local);
 
       edge.resize(total_vertex_local);
       result.vtx_relate_x.resize(total_vertex_local);
@@ -308,10 +353,10 @@ int computeSteinerTreeLauncher(
 
       // store adjacency for Steiner diagonal connections
       std::map<int, std::vector<int>> steiner_adj_vertices_map;
-      int cur_wl = 0;
+      int64_t cur_wl = 0;
 
       auto local_for_point = [&pin_sites, &pos2steiner_map,
-                              &canonical_for_local](const Point<int> &point) {
+                              &canonical_for_local](const Point<int64_t> &point) {
         const auto pin_it = pin_sites.find(point);
         if (pin_it != pin_sites.end()) {
           return canonical_for_local[pin_it->second.front()];
@@ -325,8 +370,8 @@ int computeSteinerTreeLauncher(
         flute::Branch &b1 = ftree.branch[bid];
         flute::Branch &b2 = ftree.branch[b1.n];
 
-        Point<int> p1(b1.x, b1.y);
-        Point<int> p2(b2.x, b2.y);
+        Point<int64_t> p1(b1.x, b1.y);
+        Point<int64_t> p2(b2.x, b2.y);
 
         if (p1 == p2)
           continue;
@@ -374,7 +419,8 @@ int computeSteinerTreeLauncher(
       if (!result.error.empty()) {
         continue;
       }
-      wl[netid] = cur_wl;
+      wl[netid] = static_cast<int>(
+          std::min<int64_t>(cur_wl, std::numeric_limits<int>::max()));
 
       publish_real_pin_expansion();
       std::vector<int> raw_relate_x(total_vertex_local, -1);
@@ -391,14 +437,14 @@ int computeSteinerTreeLauncher(
         raw_relate_y[steiner_local] = y_candidate;
       }
 
-      std::map<int, std::vector<int>> x_witnesses;
-      std::map<int, std::vector<int>> y_witnesses;
+      std::map<int64_t, std::vector<int>> x_witnesses;
+      std::map<int64_t, std::vector<int>> y_witnesses;
       for (const auto &[point, site_members] : pin_sites) {
         const int canonical_local = canonical_for_local[site_members.front()];
         x_witnesses[point.x()].push_back(canonical_local);
         y_witnesses[point.y()].push_back(canonical_local);
       }
-      auto sort_witnesses = [&result](std::map<int, std::vector<int>> &table) {
+      auto sort_witnesses = [&result](std::map<int64_t, std::vector<int>> &table) {
         for (auto &[coordinate, candidates] : table) {
           std::sort(candidates.begin(), candidates.end(), [&result](int lhs,
                                                                     int rhs) {
@@ -414,13 +460,13 @@ int computeSteinerTreeLauncher(
 
       auto select_direct_witness =
           [&](int steiner_local, int raw_candidate, bool x_axis) {
-            const int cached_coordinate =
+            const int64_t cached_coordinate =
                 x_axis ? result.newx[steiner_local] : result.newy[steiner_local];
-            const int raw_coordinate =
+            const int64_t raw_coordinate =
                 raw_candidate >= 0 && raw_candidate < degree
                     ? (x_axis ? result.newx[raw_candidate]
                               : result.newy[raw_candidate])
-                    : std::numeric_limits<int>::min();
+                    : std::numeric_limits<int64_t>::min();
             if (raw_candidate >= 0 && raw_candidate < degree &&
                 raw_coordinate == cached_coordinate) {
               return canonical_for_local[raw_candidate];
@@ -442,20 +488,18 @@ int computeSteinerTreeLauncher(
             const std::vector<int> &candidates = witness_it->second;
             const auto best_candidate = std::min_element(
                 candidates.begin(), candidates.end(), [&](int lhs, int rhs) {
-                  const int lhs_other =
+                  const int64_t lhs_other =
                       x_axis ? result.newy[lhs] : result.newx[lhs];
-                  const int rhs_other =
+                  const int64_t rhs_other =
                       x_axis ? result.newy[rhs] : result.newx[rhs];
-                  const int steiner_other =
+                  const int64_t steiner_other =
                       x_axis ? result.newy[steiner_local]
                              : result.newx[steiner_local];
-                  const long long lhs_delta =
-                      static_cast<long long>(lhs_other) - steiner_other;
-                  const long long rhs_delta =
-                      static_cast<long long>(rhs_other) - steiner_other;
-                  const long long lhs_distance =
+                  const int64_t lhs_delta = lhs_other - steiner_other;
+                  const int64_t rhs_delta = rhs_other - steiner_other;
+                  const int64_t lhs_distance =
                       lhs_delta < 0 ? -lhs_delta : lhs_delta;
-                  const long long rhs_distance =
+                  const int64_t rhs_distance =
                       rhs_delta < 0 ? -rhs_delta : rhs_delta;
                   if (lhs_distance != rhs_distance) {
                     return lhs_distance < rhs_distance;
@@ -500,7 +544,7 @@ int computeSteinerTreeLauncher(
     for (int local_vertex = 0; local_vertex < total_vertex_local;
          ++local_vertex) {
       const auto validate_axis = [&](int relation_local, bool x_axis) {
-        const int cached_coordinate =
+        const int64_t cached_coordinate =
             x_axis ? result.newx[local_vertex] : result.newy[local_vertex];
         if (relation_local < 0 || relation_local >= degree) {
           std::ostringstream message;
@@ -512,7 +556,7 @@ int computeSteinerTreeLauncher(
           result.error = message.str();
           return;
         }
-        const int relation_coordinate =
+        const int64_t relation_coordinate =
             x_axis ? result.newx[relation_local] : result.newy[relation_local];
         if (relation_coordinate != cached_coordinate) {
           std::ostringstream message;
@@ -603,8 +647,8 @@ int computeSteinerTreeLauncher(
     };
     for (int local_id = 0; local_id < degree + degree_steiner; ++local_id) {
       int global_idx = local2global(local_id);
-      newx[global_idx] = static_cast<T>(net_result[netid].newx[local_id]) / static_cast<T>(scale);
-      newy[global_idx] = static_cast<T>(net_result[netid].newy[local_id]) / static_cast<T>(scale);
+      newx[global_idx] = static_cast<T>(static_cast<double>(net_result[netid].newx[local_id]) / static_cast<double>(scale));
+      newy[global_idx] = static_cast<T>(static_cast<double>(net_result[netid].newy[local_id]) / static_cast<double>(scale));
       vtx_fa[global_idx] = local2global(net_result[netid].vtx_fa[local_id]);
       vtx_relate_x[global_idx] = local2global(net_result[netid].vtx_relate_x[local_id]);
       vtx_relate_y[global_idx] = local2global(net_result[netid].vtx_relate_y[local_id]);

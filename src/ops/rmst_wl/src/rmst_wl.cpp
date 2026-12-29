@@ -55,9 +55,9 @@ int computeRMSTWLLauncher(const T* x, const T* y, const int* flat_netpin,
     ::flute::readLUT(POWVFILE, POSTFILE);
   }
   // temporary store x and y positions
-  std::vector<int> vx(ignore_net_degree, 0);
-  std::vector<int> vy(ignore_net_degree, 0);
-  int scale = 1000;  // scale factor, flute only supports integer
+  std::vector<::flute::DType> vx(ignore_net_degree, 0);
+  std::vector<::flute::DType> vy(ignore_net_degree, 0);
+  constexpr double scale = 1000.0;  // scale factor, flute only supports integer
   for (int i = 0; i < num_nets; ++i) {
     int degree = netpin_start[i + 1] - netpin_start[i];
     // ignore large degree nets
@@ -66,16 +66,24 @@ int computeRMSTWLLauncher(const T* x, const T* y, const int* flat_netpin,
       continue;
     }
 
-    std::fill(vx.begin(), vx.end(), 0);
-    std::fill(vy.begin(), vy.end(), 0);
+    std::fill(vx.begin(), vx.begin() + degree, 0);
+    std::fill(vy.begin(), vy.begin() + degree, 0);
+    ::flute::DType min_x = std::numeric_limits<::flute::DType>::max();
+    ::flute::DType min_y = std::numeric_limits<::flute::DType>::max();
     for (int j = netpin_start[i], k = 0; j < netpin_start[i + 1]; ++j, ++k) {
-      vx[k] = x[flat_netpin[j]] * scale;
-      vy[k] = y[flat_netpin[j]] * scale;
+      vx[k] = static_cast<::flute::DType>(std::llround(static_cast<double>(x[flat_netpin[j]]) * scale));
+      vy[k] = static_cast<::flute::DType>(std::llround(static_cast<double>(y[flat_netpin[j]]) * scale));
+      if (vx[k] < min_x) min_x = vx[k];
+      if (vy[k] < min_y) min_y = vy[k];
+    }
+    for (int k = 0; k < degree; ++k) {
+      vx[k] -= min_x;
+      vy[k] -= min_y;
     }
     // printf("net %d degree %d\n", i, degree);
-    int wl = ::flute::flute_wl(degree, vx.data(), vy.data(), ACCURACY);
+    ::flute::DType wl = ::flute::flute_wl(degree, vx.data(), vy.data(), ACCURACY);
     // printf("net %d wl %g\n", i, wl/(double)scale);
-    rmst_wl[i] = wl / (T)scale;
+    rmst_wl[i] = static_cast<T>(static_cast<double>(wl) / scale);
   }
 
   return 0;

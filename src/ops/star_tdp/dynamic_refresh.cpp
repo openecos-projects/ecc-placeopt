@@ -50,7 +50,8 @@ void DynamicRefreshController::on_snapshot_published(
     bool clock_steiner_enabled,
     StarSurrogateMode surrogate_mode,
     const torch::Tensor& clock_delay_weight,
-    const torch::Tensor& clock_generic_caps) {
+    const torch::Tensor& clock_generic_caps,
+    const CoalescedSteiner* steiner) {
   torch::NoGradGuard no_grad;
   const int64_t m = std::max<int64_t>(0, num_movable);
   const int64_t n = std::max<int64_t>(m, num_nodes);
@@ -91,7 +92,7 @@ void DynamicRefreshController::on_snapshot_published(
   if (coeff > 0.0 && pairs.pair_count() > 0 && delay_weight.defined()
       && delay_weight.numel() == pairs.pair_count()) {
     const auto weight = delay_weight.detach().to(device, torch::kFloat32);
-    const auto load_pos = (total_pair_load.defined() && total_pair_load.numel() == weight.numel())
+    const auto load_pos_raw = (total_pair_load.defined() && total_pair_load.numel() == weight.numel())
         ? total_pair_load.detach().to(device, torch::kFloat32).clamp_min(0.0)
         : torch::zeros_like(weight);
     const auto sink_cap = generic_caps.index_select(0, pairs.sinks).detach().to(device, torch::kFloat32);
@@ -100,12 +101,26 @@ void DynamicRefreshController::on_snapshot_published(
     const double r_unit = std::max(pairs.r_unit, 0.0);
     const auto wire_slope = (r_unit * (sink_cap + c_unit * length_um)).clamp_min(0.0);
 
+    // Normalize per-pair root load sensitivity by per-group fanout so high-fanout
+    // nets do not incur FO-fold driver load inflation from Star pair replication.
+    const bool has_group_ids =
+        pairs.num_groups() > 0 && pairs.pair_net.defined() && pairs.pair_net.numel() == weight.numel();
+    torch::Tensor net_ids;
+    torch::Tensor pair_fo;
+    torch::Tensor load_pos = load_pos_raw;
+    torch::Tensor group_load_sens;
     torch::Tensor pair_net_w;
-    if (pairs.num_groups() > 0 && pairs.pair_net.defined() && pairs.pair_net.numel() == weight.numel()) {
-      const auto net_ids = pairs.pair_net.to(device, torch::kLong);
+    if (has_group_ids) {
+      net_ids = pairs.pair_net.to(device, torch::kLong);
+      auto group_fo = torch::zeros({pairs.num_groups()}, f32_opts);
+      group_fo.scatter_add_(0, net_ids, torch::ones_like(weight));
+      pair_fo = group_fo.index_select(0, net_ids).clamp_min(1.0);
+      load_pos = load_pos_raw / pair_fo;
+      group_load_sens = torch::zeros({pairs.num_groups()}, f32_opts);
+      group_load_sens.scatter_add_(0, net_ids, load_pos);
       auto net_abs_w = torch::zeros({pairs.num_groups()}, f32_opts);
       net_abs_w.scatter_add_(0, net_ids, weight.abs());
-      pair_net_w = net_abs_w.index_select(0, net_ids);
+      pair_net_w = net_abs_w.index_select(0, net_ids) / pair_fo;
     } else {
       pair_net_w = weight.abs();
     }
@@ -130,28 +145,86 @@ void DynamicRefreshController::on_snapshot_published(
       fallback_branch_um = std::max(branch_char_um.mean().item<double>(), row_h_um);
     }
 
-    const auto pair_slope = (coeff * (weight.abs() * wire_slope + load_pos) / pos_per_um).clamp_min(0.0);
-    const auto pair_slope_len = pair_slope * branch_char_um;
+    const bool use_data_steiner = steiner != nullptr
+        && surrogate_mode == StarSurrogateMode::CoalescedSteinerElmore
+        && steiner->num_edges() > 0;
+    torch::Tensor weight_rem = weight;
+    torch::Tensor load_rem = load_pos;
+    if (use_data_steiner) {
+      auto [d_g_edge_raw, d_elen_um] = steiner->edge_delay_slopes(pin_pos, weight);
+      auto d_g_edge = d_g_edge_raw.to(device, torch::kFloat32).clamp_min(0.0);
+      if (group_load_sens.defined() && steiner->edge_group.defined()
+          && steiner->edge_group.numel() == steiner->num_edges()) {
+        const auto eg = steiner->edge_group.to(device, torch::kLong);
+        const auto edge_c_scale = (steiner->edge_c.defined() && steiner->edge_c.numel() == steiner->num_edges())
+            ? (steiner->edge_c.to(device, torch::kFloat32) / static_cast<float>(c_unit))
+            : torch::ones_like(d_g_edge);
+        const auto edge_load_slope =
+            (group_load_sens.index_select(0, eg) * edge_c_scale / static_cast<float>(pos_per_um)).clamp_min(0.0);
+        d_g_edge = d_g_edge + edge_load_slope;
+      }
+      d_g_edge = (coeff * d_g_edge).clamp_min(0.0);
+      const auto d_elen = d_elen_um.to(device, torch::kFloat32);
+      const auto d_desc_len_um = steiner->bottom_up_descendant_sum(d_elen);
+      const auto d_edge_char_um = (l_drv_mean_um
+          + steiner->subtree_base_cap.to(device, torch::kFloat32) / static_cast<float>(c_unit)
+          + d_elen + d_desc_len_um).clamp_min(row_h_um);
+      const auto d_edge_ones = torch::ones_like(d_edge_char_um);
+      const auto act_x_b = steiner->active_x.to(device, torch::kBool);
+      const auto act_y_b = steiner->active_y.to(device, torch::kBool);
+      const auto axis_share = torch::where(act_x_b & act_y_b,
+                                           torch::full_like(d_g_edge, 0.5f),
+                                           torch::ones_like(d_g_edge));
 
-    const auto drv = pinmap.index_select(0, pairs.drivers.to(device, torch::kLong));
-    const auto snk = pinmap.index_select(0, pairs.sinks.to(device, torch::kLong));
-    const auto distinct = drv != snk;
-    const auto drv_mov = distinct & (drv >= 0) & (drv < m);
-    const auto snk_mov = distinct & (snk >= 0) & (snk < m);
-    const auto ones_pair = torch::ones_like(branch_char_um);
-    if (drv_mov.any().item<bool>()) {
-      const auto d_idx = drv.index({drv_mov});
-      f_time.scatter_add_(0, d_idx, pair_slope.index({drv_mov}));
-      f_time_len.scatter_add_(0, d_idx, pair_slope_len.index({drv_mov}));
-      conn_len_sum.scatter_add_(0, d_idx, branch_char_um.index({drv_mov}));
-      conn_deg.scatter_add_(0, d_idx, ones_pair.index({drv_mov}));
+      auto scatter_data_axis = [&](const torch::Tensor& act_mask, const torch::Tensor& pu, const torch::Tensor& pv) {
+        const auto nu = pinmap.index_select(0, pu.to(device, torch::kLong));
+        const auto nv = pinmap.index_select(0, pv.to(device, torch::kLong));
+        const auto diff = act_mask & (nu != nv) & (d_g_edge > 0.0);
+        for (const auto& ep : {nu, nv}) {
+          const auto mask = diff & (ep >= 0) & (ep < m);
+          if (mask.any().item<bool>()) {
+            const auto ep_idx = ep.index({mask});
+            const auto share = axis_share.index({mask});
+            const auto eg_w = share * d_g_edge.index({mask});
+            const auto ec = d_edge_char_um.index({mask});
+            f_time.scatter_add_(0, ep_idx, eg_w);
+            f_time_len.scatter_add_(0, ep_idx, eg_w * ec);
+            conn_len_sum.scatter_add_(0, ep_idx, share * ec);
+            conn_deg.scatter_add_(0, ep_idx, share * d_edge_ones.index({mask}));
+          }
+        }
+      };
+      scatter_data_axis(act_x_b, steiner->px_u, steiner->px_v);
+      scatter_data_axis(act_y_b, steiner->py_u, steiner->py_v);
+
+      const auto uncov = steiner->uncovered_pair_mask.to(device, torch::kBool);
+      weight_rem = torch::where(uncov, weight, torch::zeros_like(weight));
+      load_rem = torch::where(uncov, load_pos, torch::zeros_like(load_pos));
     }
-    if (snk_mov.any().item<bool>()) {
-      const auto s_idx = snk.index({snk_mov});
-      f_time.scatter_add_(0, s_idx, pair_slope.index({snk_mov}));
-      f_time_len.scatter_add_(0, s_idx, pair_slope_len.index({snk_mov}));
-      conn_len_sum.scatter_add_(0, s_idx, branch_char_um.index({snk_mov}));
-      conn_deg.scatter_add_(0, s_idx, ones_pair.index({snk_mov}));
+
+    const auto pair_slope = (coeff * (weight_rem.abs() * wire_slope + load_rem) / pos_per_um).clamp_min(0.0);
+    if ((pair_slope > 0.0).any().item<bool>()) {
+      const auto pair_slope_len = pair_slope * branch_char_um;
+      const auto drv = pinmap.index_select(0, pairs.drivers.to(device, torch::kLong));
+      const auto snk = pinmap.index_select(0, pairs.sinks.to(device, torch::kLong));
+      const auto distinct = (drv != snk) & (pair_slope > 0.0);
+      const auto drv_mov = distinct & (drv >= 0) & (drv < m);
+      const auto snk_mov = distinct & (snk >= 0) & (snk < m);
+      const auto ones_pair = torch::ones_like(branch_char_um);
+      if (drv_mov.any().item<bool>()) {
+        const auto d_idx = drv.index({drv_mov});
+        f_time.scatter_add_(0, d_idx, pair_slope.index({drv_mov}));
+        f_time_len.scatter_add_(0, d_idx, pair_slope_len.index({drv_mov}));
+        conn_len_sum.scatter_add_(0, d_idx, branch_char_um.index({drv_mov}));
+        conn_deg.scatter_add_(0, d_idx, ones_pair.index({drv_mov}));
+      }
+      if (snk_mov.any().item<bool>()) {
+        const auto s_idx = snk.index({snk_mov});
+        f_time.scatter_add_(0, s_idx, pair_slope.index({snk_mov}));
+        f_time_len.scatter_add_(0, s_idx, pair_slope_len.index({snk_mov}));
+        conn_len_sum.scatter_add_(0, s_idx, branch_char_um.index({snk_mov}));
+        conn_deg.scatter_add_(0, s_idx, ones_pair.index({snk_mov}));
+      }
     }
 
     // LCB->FF leaf clock domain contribution (Steiner edges + uncovered / Star fallback)

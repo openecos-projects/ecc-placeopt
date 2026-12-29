@@ -907,12 +907,19 @@ CoalescedSteiner CoalescedSteiner::build_from_tensors(
     const double unscale = seg_rc_cal->coord_unscale;
     const double shx = seg_rc_cal->shift_x_dbu;
     const double shy = seg_rc_cal->shift_y_dbu;
-    const int32_t pad = std::max<int32_t>(1, seg_rc_cal->gcell_pitch_dbu);
+    const int64_t pad = std::max<int64_t>(1, seg_rc_cal->gcell_pitch_dbu);
     const bool has_segs = !seg_rc_cal->segs.empty() &&
         static_cast<int64_t>(seg_rc_cal->net_seg_start.size()) == seg_rc_cal->num_placement_nets + 1;
+    // Cap exact linear per-segment bbox matching to bounded-degree nets so
+    // high-fanout nets avoid O(K^2) matching and use their net-level directional
+    // 3D layer RC averages in O(1) per edge.
+    constexpr int64_t kMaxLinearSegMatch = 128;
     double sum_rs = 0.0, sum_cs = 0.0;
     int64_t cal_cnt = 0;
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 256) reduction(+ : sum_rs, sum_cs, cal_cnt) if (total_edges >= 256)
+#endif
     for (int64_t e = 0; e < total_edges; ++e) {
       const size_t idx = static_cast<size_t>(e);
       const size_t g = static_cast<size_t>(st.edge_group_cpu_[idx]);
@@ -936,41 +943,47 @@ CoalescedSteiner CoalescedSteiner::build_from_tensors(
       double cy = seg_rc_cal->net_c_y[nu] > 0.0 ? seg_rc_cal->net_c_y[nu] : st.c_unit;
 
       if (has_segs && dt > 1e-9) {
-        const int32_t ux_d = static_cast<int32_t>(std::llround(x0[st.px_u_cpu_[idx]] * unscale + shx));
-        const int32_t vx_d = static_cast<int32_t>(std::llround(x0[st.px_v_cpu_[idx]] * unscale + shx));
-        const int32_t uy_d = static_cast<int32_t>(std::llround(y0[st.py_u_cpu_[idx]] * unscale + shy));
-        const int32_t vy_d = static_cast<int32_t>(std::llround(y0[st.py_v_cpu_[idx]] * unscale + shy));
-        const int32_t bxl = std::min(ux_d, vx_d) - pad;
-        const int32_t bxh = std::max(ux_d, vx_d) + pad;
-        const int32_t byl = std::min(uy_d, vy_d) - pad;
-        const int32_t byh = std::max(uy_d, vy_d) + pad;
-
-        double lrx = 0.0, lcx = 0.0, llx = 0.0;
-        double lry = 0.0, lcy = 0.0, lly = 0.0;
         const int64_t sb = seg_rc_cal->net_seg_start[nu];
         const int64_t se = seg_rc_cal->net_seg_start[nu + 1];
-        for (int64_t si = sb; si < se; ++si) {
-          const auto& ws = seg_rc_cal->segs[static_cast<size_t>(si)];
-          const int32_t sxl = std::min(ws.x1_dbu, ws.x2_dbu);
-          const int32_t sxh = std::max(ws.x1_dbu, ws.x2_dbu);
-          const int32_t syl = std::min(ws.y1_dbu, ws.y2_dbu);
-          const int32_t syh = std::max(ws.y1_dbu, ws.y2_dbu);
-          if (sxh < bxl || sxl > bxh || syh < byl || syl > byh) continue;
-          const double slen = static_cast<double>(std::abs(ws.x2_dbu - ws.x1_dbu) +
-                                                  std::abs(ws.y2_dbu - ws.y1_dbu));
-          if (slen <= 0.0) continue;
-          if (ws.is_horiz) {
-            lrx += static_cast<double>(ws.r_per_um) * slen;
-            lcx += static_cast<double>(ws.c_per_um) * slen;
-            llx += slen;
-          } else {
-            lry += static_cast<double>(ws.r_per_um) * slen;
-            lcy += static_cast<double>(ws.c_per_um) * slen;
-            lly += slen;
+        const int64_t seg_cnt = se - sb;
+        if (seg_cnt > 0 && seg_cnt <= kMaxLinearSegMatch) {
+          const int64_t ux_d = static_cast<int64_t>(std::llround(x0[st.px_u_cpu_[idx]] * unscale + shx));
+          const int64_t vx_d = static_cast<int64_t>(std::llround(x0[st.px_v_cpu_[idx]] * unscale + shx));
+          const int64_t uy_d = static_cast<int64_t>(std::llround(y0[st.py_u_cpu_[idx]] * unscale + shy));
+          const int64_t vy_d = static_cast<int64_t>(std::llround(y0[st.py_v_cpu_[idx]] * unscale + shy));
+          const int64_t bxl = std::min(ux_d, vx_d) - pad;
+          const int64_t bxh = std::max(ux_d, vx_d) + pad;
+          const int64_t byl = std::min(uy_d, vy_d) - pad;
+          const int64_t byh = std::max(uy_d, vy_d) + pad;
+
+          double lrx = 0.0, lcx = 0.0, llx = 0.0;
+          double lry = 0.0, lcy = 0.0, lly = 0.0;
+          for (int64_t si = sb; si < se; ++si) {
+            const auto& ws = seg_rc_cal->segs[static_cast<size_t>(si)];
+            const int64_t sx1 = static_cast<int64_t>(ws.x1_dbu);
+            const int64_t sx2 = static_cast<int64_t>(ws.x2_dbu);
+            const int64_t sy1 = static_cast<int64_t>(ws.y1_dbu);
+            const int64_t sy2 = static_cast<int64_t>(ws.y2_dbu);
+            const int64_t sxl = std::min(sx1, sx2);
+            const int64_t sxh = std::max(sx1, sx2);
+            const int64_t syl = std::min(sy1, sy2);
+            const int64_t syh = std::max(sy1, sy2);
+            if (sxh < bxl || sxl > bxh || syh < byl || syl > byh) continue;
+            const double slen = static_cast<double>(std::abs(sx2 - sx1) + std::abs(sy2 - sy1));
+            if (slen <= 0.0) continue;
+            if (ws.is_horiz) {
+              lrx += static_cast<double>(ws.r_per_um) * slen;
+              lcx += static_cast<double>(ws.c_per_um) * slen;
+              llx += slen;
+            } else {
+              lry += static_cast<double>(ws.r_per_um) * slen;
+              lcy += static_cast<double>(ws.c_per_um) * slen;
+              lly += slen;
+            }
           }
+          if (llx > 0.0) { rx = lrx / llx; cx = lcx / llx; }
+          if (lly > 0.0) { ry = lry / lly; cy = lcy / lly; }
         }
-        if (llx > 0.0) { rx = lrx / llx; cx = lcx / llx; }
-        if (lly > 0.0) { ry = lry / lly; cy = lcy / lly; }
       }
 
       const double re = std::clamp(wx * alpha_x[g] * rx + wy * alpha_y[g] * ry, r_lo, r_hi);

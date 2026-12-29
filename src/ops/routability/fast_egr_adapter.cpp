@@ -78,6 +78,8 @@ struct FastEgrAdapterState {
     parasitics::CapTable3DModel captbl_model;
     std::vector<int8_t> pin_phys_layer;
     std::unordered_set<int32_t> clock_nets;
+    GRPinMapping gr_mapping;
+    bool gr_mapping_ready = false;
     double min_r_bound = 0.0;
     double max_r_bound = 0.0;
     double min_c_bound = 0.0;
@@ -1087,6 +1089,24 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
 
   const auto clk_ids = ignored_clock_net_ids(placedb);
   cache.clock_nets.insert(clk_ids.begin(), clk_ids.end());
+
+  // Pre-build reusable GRPinMapping string lookup tables once per placement
+  // topology so repeated StarTdp ExactEGR refreshes avoid re-hashing millions
+  // of pin and net names.
+  if (static_cast<int64_t>(placedb.timing->net2driver_pin_map.data.size()) >= nn) {
+    cache.gr_mapping = GRPinMapping{};
+    cache.gr_mapping.pin_net = placedb.pin2net_map;
+    cache.gr_mapping.driver_pin = placedb.timing->net2driver_pin_map.data;
+    cache.gr_mapping.eligible_nets.assign(static_cast<size_t>(nn), 0);
+    for (int32_t pid = 0; pid < static_cast<int32_t>(np); ++pid) {
+      cache.gr_mapping.pin_names.emplace(placedb.pin_names[static_cast<size_t>(pid)], pid);
+    }
+    for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
+      cache.gr_mapping.net_names.emplace(placedb.net_names[static_cast<size_t>(nid)], nid);
+    }
+    cache.gr_mapping_ready = true;
+  }
+
   cache.available = true;
   return true;
 }
@@ -1452,16 +1472,22 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   pack.net_vertex_start.push_back(0);
   pack.net_edge_start.push_back(0);
 
-  GRPinMapping mapping;
-  mapping.pin_net = placedb.pin2net_map;
-  mapping.driver_pin = drv_map;
+  if (!cache.gr_mapping_ready ||
+      cache.gr_mapping.pin_net.size() != placedb.pin2net_map.size() ||
+      cache.gr_mapping.driver_pin.size() != drv_map.size()) {
+    cache.gr_mapping = GRPinMapping{};
+    cache.gr_mapping.pin_net = placedb.pin2net_map;
+    cache.gr_mapping.driver_pin = drv_map;
+    for (int32_t pid = 0; pid < static_cast<int32_t>(np); ++pid) {
+      cache.gr_mapping.pin_names.emplace(placedb.pin_names[static_cast<size_t>(pid)], pid);
+    }
+    for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
+      cache.gr_mapping.net_names.emplace(placedb.net_names[static_cast<size_t>(nid)], nid);
+    }
+    cache.gr_mapping_ready = true;
+  }
+  auto& mapping = cache.gr_mapping;
   mapping.eligible_nets.assign(static_cast<size_t>(nn), 0);
-  for (int32_t pid = 0; pid < static_cast<int32_t>(np); ++pid) {
-    mapping.pin_names.emplace(placedb.pin_names[static_cast<size_t>(pid)], pid);
-  }
-  for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
-    mapping.net_names.emplace(placedb.net_names[static_cast<size_t>(nid)], nid);
-  }
 
   auto& cal = out.seg_rc_cal;
   cal.num_placement_nets = nn;

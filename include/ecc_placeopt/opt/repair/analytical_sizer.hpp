@@ -341,6 +341,8 @@ struct AnalyticalPreProbeResult {
   std::vector<AnalyticalSizingCandidate> candidates;
   uint32_t drivers_evaluated = 0;
   uint32_t masters_evaluated = 0;
+  uint64_t pin_cap_cache_hits = 0;
+  uint64_t pin_cap_cache_misses = 0;
 };
 
 /// Fast read-only 2-stage NLDM pre-prober scanning up to `max_drivers` cone

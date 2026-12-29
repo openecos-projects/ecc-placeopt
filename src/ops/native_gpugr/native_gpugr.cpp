@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -544,8 +545,11 @@ Gear1Result NativeGPUGR::run_gear1_dgr(
                     ? (pin_pos.device() == device_ ? pin_pos.contiguous() : pin_pos.to(device_).contiguous())
                     : compute_pin_pos(pos_dev);
 
-  const bool physical_cal = cfg_->l_shape.l_shape_physical_calibration_flag;
-  const int32_t ignore_deg = physical_cal ? static_cast<int32_t>(cfg_->geometry.ignore_net_degree) : 0;
+  const int32_t ignore_deg =
+      (cfg_->geometry.ignore_net_degree > 0.0 &&
+       cfg_->geometry.ignore_net_degree < static_cast<double>(std::numeric_limits<int32_t>::max()))
+          ? static_cast<int32_t>(cfg_->geometry.ignore_net_degree)
+          : 0;
 
   auto rsmt = build_rsmt(pp_dev, ignore_deg, obstacle_cost_maps);
   const auto& newx = rsmt.cache_tuple[0];
@@ -656,7 +660,12 @@ Gear2Result NativeGPUGR::run_gear2_lz_maze(
   const double gcell_w = (xh - xl) / std::max(static_cast<double>(route_xsize), 1.0);
   const double gcell_h = (yh - yl) / std::max(static_cast<double>(route_ysize), 1.0);
 
-  auto rsmt = build_rsmt(pp_dev, /*ignore_net_degree=*/0, std::nullopt);
+  const int32_t ignore_deg =
+      (cfg_->geometry.ignore_net_degree > 0.0 &&
+       cfg_->geometry.ignore_net_degree < static_cast<double>(std::numeric_limits<int32_t>::max()))
+          ? static_cast<int32_t>(cfg_->geometry.ignore_net_degree)
+          : 0;
+  auto rsmt = build_rsmt(pp_dev, ignore_deg, std::nullopt);
   const auto& newx = rsmt.cache_tuple[0];
   const auto& newy = rsmt.cache_tuple[1];
   const auto& flat_to = rsmt.cache_tuple[7];

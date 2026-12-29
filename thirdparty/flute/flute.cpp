@@ -496,12 +496,12 @@ DType flutes_wl_MD(int d, DType* xs, DType* ys, int* s, int acc) {
     if (acc >= nbp) acc = nbp - 1;
   }
 
-  minl = (DType)INT_MAX;
+  minl = std::numeric_limits<DType>::max();
   for (i = 0; i < acc; i++) {
     maxbp = 0;
     for (bp = 1; bp < nbp; bp++)
       if (score[maxbp] < score[bp]) maxbp = bp;
-    score[maxbp] = -9e9f;
+    score[maxbp] = -std::numeric_limits<float>::infinity();
 
 #define BreakPt(bp) ((bp) / 2 + lb)
 #define BreakInX(bp) ((bp) % 2 == 0)
@@ -1063,13 +1063,13 @@ Tree flutes_MD(int d, DType* xs, DType* ys, int* s, int acc) {
     if (acc >= nbp) acc = nbp - 1;
   }
 
-  minl = (DType)INT_MAX;
+  minl = std::numeric_limits<DType>::max();
   bestt1.branch = bestt2.branch = nullptr;
   for (i = 0; i < acc; i++) {
     maxbp = 0;
     for (bp = 1; bp < nbp; bp++)
       if (score[maxbp] < score[bp]) maxbp = bp;
-    score[maxbp] = -9e9f;
+    score[maxbp] = -std::numeric_limits<float>::infinity();
 
 #define BreakPt(bp) ((bp) / 2 + lb)
 #define BreakInX(bp) ((bp) % 2 == 0)

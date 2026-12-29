@@ -338,7 +338,8 @@ ops::TimingMetrics PlaceObj::refresh_star_tdp(const torch::Tensor& pos, int64_t 
         d.conn.net_flat_topo_sort_start, d.conn.pin_fa, d.conn.flat_pin_to_start,
         d.conn.flat_pin_to, d.conn.flat_pin_from, caps[0].to(geom.new_x.device()),
         caps[1].to(geom.new_x.device()), caps[2].to(geom.new_x.device()));
-    if (cfg_.timing.star.exact_egr_rc_calibration && !placedb_.gr_sizing) {
+    if (cfg_.timing.star.exact_egr_rc_calibration && !placedb_.gr_sizing &&
+        star_tdp->should_resample_exact_egr(placedb_.num_nets(), overflow_value)) {
       auto cal = ops::compute_exact_egr_star_tdp_calibration(cfg_, placedb_, pin_pos, caps, *teacher);
       if (cal.active) {
         teacher = cal.teacher_rc;

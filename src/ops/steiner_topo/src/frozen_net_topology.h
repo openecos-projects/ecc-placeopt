@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -11,7 +12,7 @@ DREAMPLACE_BEGIN_NAMESPACE
 struct NetResult {
   int num_steiner = 0;
   int netid = 0;
-  std::vector<int> newx, newy;
+  std::vector<int64_t> newx, newy;
   std::vector<int> vtx_relate_x, vtx_relate_y, vtx_fa;
   std::vector<int> net_flat_topo_idx, local2global_idx;
   std::string error;
@@ -101,12 +102,13 @@ std::vector<NetResult> restoreFrozenNets(
         const int witness = axis == 0 ? relate_x[global] : relate_y[global];
         const int witness_local = local_id(witness);
         TORCH_CHECK(witness_local < degree, "frozen coordinate witness must be a real pin");
-        const double coordinate = double(axis == 0 ? x[witness] : y[witness]) * 1000;
+        const double coordinate = double(axis == 0 ? x[witness] : y[witness]) * 1000.0;
+        constexpr double kMaxSafeCoord = 4.5e15;  // exact in IEEE-754 float64 and << INT64_MAX
         TORCH_CHECK(std::isfinite(coordinate) &&
-                        coordinate >= std::numeric_limits<int>::min() &&
-                        coordinate <= std::numeric_limits<int>::max(),
+                        coordinate >= -kMaxSafeCoord &&
+                        coordinate <= kMaxSafeCoord,
                     "frozen tree received a non-finite or out-of-range coordinate");
-        (axis == 0 ? record.newx : record.newy)[index] = int(std::llround(coordinate));
+        (axis == 0 ? record.newx : record.newy)[index] = static_cast<int64_t>(std::llround(coordinate));
         (axis == 0 ? record.vtx_relate_x : record.vtx_relate_y)[index] = witness_local;
       }
     }

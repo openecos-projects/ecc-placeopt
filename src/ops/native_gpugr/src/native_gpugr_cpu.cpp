@@ -2415,12 +2415,9 @@ std::vector<at::Tensor> build_rsmt_cpu(
     }
 
     if (deg > kMaxSmallDeg) {
-      // Exact deterministic Prim's RMST matching buildLargeNetPrimRmstBlockKernel
+      constexpr int kMaxPrimRmstDeg = 2048;
       actual_st_cnt[n] = 0;
       actual_vtx_cnt[n] = deg;
-      std::vector<float> min_dist(deg, 0.0f);
-      std::vector<int32_t> best_from(deg, 0);
-      std::vector<uint8_t> in_tree(deg, 0);
       std::vector<float> px_local(deg);
       std::vector<float> py_local(deg);
       for (int i = 0; i < deg; ++i) {
@@ -2428,6 +2425,71 @@ std::vector<at::Tensor> build_rsmt_cpu(
         px_local[i] = pin_x[gp];
         py_local[i] = pin_y[gp];
       }
+
+      if (deg > kMaxPrimRmstDeg) {
+        // O(deg log deg) deterministic Morton-ordered sliding-window spanning tree
+        // rooted at pin 0 to avoid O(deg^2) Prim's blowup on unignored ultra-HFNs.
+        float min_x = px_local[0], max_x = px_local[0];
+        float min_y = py_local[0], max_y = py_local[0];
+        for (int i = 1; i < deg; ++i) {
+          min_x = std::min(min_x, px_local[i]);
+          max_x = std::max(max_x, px_local[i]);
+          min_y = std::min(min_y, py_local[i]);
+          max_y = std::max(max_y, py_local[i]);
+        }
+        const double inv_dx = (max_x > min_x) ? (65535.0 / static_cast<double>(max_x - min_x)) : 0.0;
+        const double inv_dy = (max_y > min_y) ? (65535.0 / static_cast<double>(max_y - min_y)) : 0.0;
+        auto split_bits = [](uint32_t v) -> uint32_t {
+          v &= 0xFFFFu;
+          v = (v | (v << 8)) & 0x00FF00FFu;
+          v = (v | (v << 4)) & 0x0F0F0F0Fu;
+          v = (v | (v << 2)) & 0x33333333u;
+          v = (v | (v << 1)) & 0x55555555u;
+          return v;
+        };
+        std::vector<uint32_t> morton(deg, 0u);
+        std::vector<int32_t> order(deg);
+        for (int i = 0; i < deg; ++i) {
+          const uint32_t qx = static_cast<uint32_t>(
+              std::clamp(static_cast<double>(px_local[i] - min_x) * inv_dx, 0.0, 65535.0));
+          const uint32_t qy = static_cast<uint32_t>(
+              std::clamp(static_cast<double>(py_local[i] - min_y) * inv_dy, 0.0, 65535.0));
+          morton[i] = split_bits(qx) | (split_bits(qy) << 1);
+          order[i] = i;
+        }
+        std::sort(order.begin() + 1, order.end(), [&](int32_t a, int32_t b) {
+          if (morton[a] != morton[b]) return morton[a] < morton[b];
+          return a < b;
+        });
+
+        constexpr int kMortonWindow = 16;
+        pin_local_fa[p_start + 0] = -1;
+        pin_local_topo[p_start + 0] = 0;
+        for (int step = 1; step < deg; ++step) {
+          const int32_t u = order[step];
+          const float ux = px_local[u];
+          const float uy = py_local[u];
+          int32_t best_p = 0;
+          float best_d = metric.dist(px_local[0], py_local[0], ux, uy);
+          const int j_beg = std::max(1, step - kMortonWindow);
+          for (int j = j_beg; j < step; ++j) {
+            const int32_t cand = order[j];
+            const float d = metric.dist(px_local[cand], py_local[cand], ux, uy);
+            if (d < best_d || (d == best_d && cand < best_p)) {
+              best_d = d;
+              best_p = cand;
+            }
+          }
+          pin_local_fa[p_start + u] = best_p;
+          pin_local_topo[p_start + step] = u;
+        }
+        continue;
+      }
+
+      // Exact deterministic Prim's RMST matching buildLargeNetPrimRmstBlockKernel
+      std::vector<float> min_dist(deg, 0.0f);
+      std::vector<int32_t> best_from(deg, 0);
+      std::vector<uint8_t> in_tree(deg, 0);
       in_tree[0] = 1;
       best_from[0] = -1;
       pin_local_fa[p_start + 0] = -1;

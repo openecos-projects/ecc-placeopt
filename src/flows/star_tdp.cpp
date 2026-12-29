@@ -441,6 +441,9 @@ void StarTdp::restart() {
   first_refresh_iteration_ = -1;
   previous_iteration_ = -1;
   calibration_.reset();
+  last_seg_rc_cal_.reset();
+  last_exact_egr_overflow_ = std::numeric_limits<double>::infinity();
+  refreshes_since_exact_egr_ = 0;
   steiner_.reset();
   clock_steiner_.reset();
   if (timing_adjoint_) timing_adjoint_->clear_history();
@@ -488,6 +491,27 @@ ops::DynamicRefreshDecision StarTdp::check_dynamic_refresh_due(const torch::Tens
   return dynamic_refresh_->check_due(pos, iteration, sync_mult_, intra_window_sync_ratio());
 }
 
+bool should_run_exact_egr_resample(
+    bool has_cached_cal,
+    bool rc_resample_every_refresh,
+    int64_t num_nets,
+    double overflow,
+    double last_cal_overflow,
+    double rc_overflow_step,
+    int64_t refreshes_since_cal,
+    int64_t large_net_threshold,
+    int64_t large_refresh_stride) {
+  if (!has_cached_cal) return true;
+  if (rc_resample_every_refresh && num_nets < large_net_threshold) return true;
+  const double step = std::max(rc_overflow_step, 1e-6);
+  if (std::isfinite(overflow) && std::isfinite(last_cal_overflow) &&
+      overflow <= last_cal_overflow - step + 1e-12) {
+    return true;
+  }
+  const int64_t stride = std::max<int64_t>(1, large_refresh_stride);
+  return refreshes_since_cal >= stride;
+}
+
 bool StarTdp::needs_rc_calibration(const ops::RCModes& caps, double overflow) const {
   if (!cfg_.rc_calibration || pairs_.pair_count() == 0) return false;
   if (!calibration_ || cfg_.rc_resample_every_refresh || overflow <= calibration_->next_overflow) return true;
@@ -499,6 +523,18 @@ bool StarTdp::needs_rc_calibration(const ops::RCModes& caps, double overflow) co
 
 bool StarTdp::needs_teacher_rc(const ops::RCModes& caps, double overflow) const {
   return needs_rc_calibration(caps, overflow) || (has_clock() && cfg_.rc_calibration);
+}
+
+bool StarTdp::should_resample_exact_egr(int64_t num_nets, double overflow) const {
+  if (!cfg_.exact_egr_rc_calibration || pairs_.pair_count() == 0) return false;
+  return should_run_exact_egr_resample(
+      last_seg_rc_cal_.has_value(),
+      cfg_.rc_resample_every_refresh,
+      num_nets,
+      overflow,
+      last_exact_egr_overflow_,
+      cfg_.rc_overflow_step,
+      refreshes_since_exact_egr_);
 }
 
 double StarTdp::compute_unit_force_scale(
@@ -673,7 +709,17 @@ ops::TimingMetrics StarTdp::refresh(const torch::Tensor& pos, const torch::Tenso
     const double cong_headroom = 1.0 / (1.0 + std::max(0.0, cr - 1.0) / 3.0);
     return base_m + cong_headroom * std::max(0.0, 2.5 - base_m);
   };
-  const double cur_cong_ratio = (seg_rc_cal != nullptr) ? seg_rc_cal->egr_congestion_ratio : -1.0;
+  const ops::SteinerSegmentRcCalibration* effective_seg_rc_cal = seg_rc_cal;
+  if (seg_rc_cal != nullptr) {
+    last_seg_rc_cal_ = *seg_rc_cal;
+    last_exact_egr_overflow_ = overflow;
+    refreshes_since_exact_egr_ = 0;
+  } else if (cfg_.exact_egr_rc_calibration && last_seg_rc_cal_.has_value()) {
+    effective_seg_rc_cal = &*last_seg_rc_cal_;
+    ++refreshes_since_exact_egr_;
+  }
+  const double cur_cong_ratio =
+      (effective_seg_rc_cal != nullptr) ? effective_seg_rc_cal->egr_congestion_ratio : -1.0;
   const double prev_cong_ratio = (steiner_ && steiner_->has_segment_rc_calibration())
       ? steiner_->egr_congestion_ratio() : -1.0;
   const double eff_kappa = compute_eff_kappa(cur_cong_ratio, progress_ramp);
@@ -952,7 +998,7 @@ ops::TimingMetrics StarTdp::refresh(const torch::Tensor& pos, const torch::Tenso
     ECC_PLACEOPT_PROFILE_SCOPE("star.refresh.build_coalesced_steiner");
     next_steiner = ops::CoalescedSteiner::build(
         pairs_, *steiner_topo, pin_pos, caps[0], cfg_.steiner_max_degree, coalesce_tau,
-        nullptr, -1, seg_rc_cal);
+        nullptr, -1, effective_seg_rc_cal);
   }
   const torch::Tensor covered_mask = next_steiner ? next_steiner->covered_net_mask : torch::Tensor();
 
@@ -1255,7 +1301,8 @@ ops::TimingMetrics StarTdp::refresh(const torch::Tensor& pos, const torch::Tenso
         delay_weight_, total_pair_load_proxy_, generic_caps_,
         pin_to_node_, num_nodes_, num_movable_, row_height_, lambda_,
         clock(), clock_steiner(), cfg_.lcb_ff_clock_steiner_enabled,
-        cfg_.surrogate_mode, clock_delay_weight_, clock_generic_caps_);
+        cfg_.surrogate_mode, clock_delay_weight_, clock_generic_caps_,
+        steiner());
   }
   std::clog << "StarTdp refresh iter=" << iteration << " gen=" << generation_
             << " pairs=" << pairs_.pair_count()

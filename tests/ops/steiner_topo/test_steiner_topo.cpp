@@ -6,6 +6,7 @@
 #include <torch/cuda.h>
 #endif
 
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
@@ -118,6 +119,73 @@ void check_ignored_nets(torch::ScalarType dtype, bool deterministic) {
   TORCH_CHECK(x.numel() == 7 && y.numel() == 7);
 }
 
+void check_ignore_net_degree_and_large_dbu(torch::ScalarType dtype, bool deterministic) {
+  // 1. High-fanout net (deg >= ignore_net_degree) must be skipped before FLUTE
+  //    while regular nets build normal Steiner trees.
+  constexpr int32_t kHfnDeg = 5000;
+  constexpr int32_t kNormDeg = 4;
+  constexpr int32_t kTotalPins = kHfnDeg + kNormDeg;
+  ecc_placeopt::ops::SteinerTopo hfn_topo(
+      torch::arange(kTotalPins, torch::kInt),
+      torch::tensor({0, kHfnDeg, kTotalPins}, torch::kInt),
+      /*ignore_net_degree=*/100,
+      "FLUTE",
+      deterministic);
+  auto px = torch::zeros({kTotalPins}, dtype);
+  auto py = torch::zeros({kTotalPins}, dtype);
+  for (int32_t i = 0; i < kHfnDeg; ++i) {
+    px[i] = static_cast<double>((i * 73) % 5000);
+    py[i] = static_cast<double>((i * 137) % 5000);
+  }
+  px[kHfnDeg + 0] = 0.0;   py[kHfnDeg + 0] = 0.0;
+  px[kHfnDeg + 1] = 10.0;  py[kHfnDeg + 1] = 0.0;
+  px[kHfnDeg + 2] = 5.0;   py[kHfnDeg + 2] = 10.0;
+  px[kHfnDeg + 3] = 12.0;  py[kHfnDeg + 3] = 8.0;
+  auto hfn_pos = torch::cat({px, py}, 0);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  hfn_topo.rebuild_tree(hfn_pos);
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  // Net 0 (5000 pins >= 100) has 0 Steiner points and all pin_fa == -1.
+  TORCH_CHECK(hfn_topo.net_steiner_start[0].item<int32_t>() == kTotalPins);
+  TORCH_CHECK(hfn_topo.net_steiner_start[1].item<int32_t>() == kTotalPins,
+              "HFN net >= ignore_net_degree must produce 0 Steiner points");
+  TORCH_CHECK(hfn_topo.net_steiner_start[2].item<int32_t>() > kTotalPins,
+              "Normal 4-pin net must still produce Steiner points");
+  TORCH_CHECK(torch::equal(hfn_topo.pin_fa.slice(0, 0, kHfnDeg),
+                           torch::full({kHfnDeg}, -1, torch::kInt)));
+  TORCH_CHECK(torch::equal(hfn_topo.pin_relate_x.slice(0, 0, kHfnDeg),
+                           torch::arange(kHfnDeg, torch::kInt)));
+  TORCH_CHECK(torch::equal(hfn_topo.pin_relate_y.slice(0, 0, kHfnDeg),
+                           torch::arange(kHfnDeg, torch::kInt)));
+  if (dtype == torch::kFloat64 && deterministic) {
+    std::cout << "[bench] PO-GP-05 SteinerTopo 5000-pin HFN skip: " << ms << " ms\n";
+  }
+
+  // 2. Large raw-DBU coordinates (> 2.14 mm / > 2.14e6 DBU where int32*1000 overflows)
+  //    must build valid Steiner trees and finite gradients without aborting.
+  ecc_placeopt::ops::SteinerTopo big_topo(
+      torch::arange(6, torch::kInt),
+      torch::tensor({0, 3, 6}, torch::kInt),
+      std::nullopt,
+      "FLUTE",
+      deterministic);
+  const double base = (dtype == torch::kFloat64) ? 50000000.0 : 3000000.0;
+  auto big_pos = torch::tensor({
+      base + 0.0, base + 1000.0, base + 2000.0,
+      base + 10000.0, base + 11000.0, base + 12000.0,
+      base + 0.0, base + 3000.0, base + 0.0,
+      base + 0.0, base + 2000.0, base + 0.0}, dtype).requires_grad_(true);
+  big_topo.rebuild_tree(big_pos.detach());
+  TORCH_CHECK(torch::equal(big_topo.net_steiner_start, torch::tensor({6, 7, 8}, torch::kInt)),
+              "Large-DBU SteinerTopo must build 1 Steiner point per 3-pin net");
+  auto [bx, by] = big_topo(big_pos);
+  TORCH_CHECK(torch::isfinite(bx).all().item<bool>() && torch::isfinite(by).all().item<bool>());
+  auto bg = torch::autograd::grad({(bx + by).sum()}, {big_pos})[0];
+  TORCH_CHECK(torch::isfinite(bg).all().item<bool>());
+}
+
 #if ECC_PLACEOPT_HAS_CUDA
 void check_cuda_frozen_forward(torch::ScalarType dtype, bool deterministic) {
   if (!torch::cuda::is_available()) return;
@@ -169,6 +237,7 @@ int main() {
       for (bool deterministic : {false, true}) {
         check_retained_tree(dtype, deterministic);
         check_ignored_nets(dtype, deterministic);
+        check_ignore_net_degree_and_large_dbu(dtype, deterministic);
 #if ECC_PLACEOPT_HAS_CUDA
         check_cuda_frozen_forward(dtype, deterministic);
 #endif

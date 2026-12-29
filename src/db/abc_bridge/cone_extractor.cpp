@@ -66,7 +66,8 @@ bool isSupplyPinTerm(std::string_view t) {
 
 bool isEligibleConeInst(const ieco::DesignView& design, const ieco::TimingView& timing,
                         ieco::InstId iid, bool exclude_hfn_inv, bool exclude_hfn_buf,
-                        std::string& out_term, std::vector<ieco::LogicTermToken>& out_rpn) {
+                        std::string& out_term, std::vector<ieco::LogicTermToken>& out_rpn,
+                        NetProtectionCache* prot_cache = nullptr) {
   if (!design.isInstAlive(iid) || design.isInstFixed(iid) || design.isInstDontTouch(iid) ||
       design.isInstProtected(iid)) {
     return false;
@@ -88,7 +89,11 @@ bool isEligibleConeInst(const ieco::DesignView& design, const ieco::TimingView& 
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId nid = design.pinNet(p);
-    if (nid != ieco::kInvalidId && isProtectedOrClockOrTristateNet(design, timing, nid)) {
+    const bool net_prot =
+        (nid != ieco::kInvalidId) &&
+        (prot_cache ? prot_cache->isProtected(design, timing, nid)
+                    : isProtectedOrClockOrTristateNet(design, timing, nid));
+    if (net_prot) {
       return false;
     }
     if (dir == ieco::PinDir::kOutput) {
@@ -170,6 +175,71 @@ bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
     }
   }
   return false;
+}
+
+uint8_t NetProtectionCache::eval(const ieco::DesignView& design, const ieco::TimingView& timing,
+                                 ieco::NetId nid) {
+  if (nid == ieco::kInvalidId) return 0x3u;  // cached | protected, !single_driver
+  const bool in_flat = (static_cast<size_t>(nid) < flat_.size());
+  if (in_flat) {
+    const uint8_t cur = flat_[static_cast<size_t>(nid)];
+    if (cur & 0x1u) return cur;
+  } else {
+    auto it = sparse_.find(nid);
+    if (it != sparse_.end() && (it->second & 0x1u)) return it->second;
+  }
+
+  uint8_t flags = 0x1u;  // cached
+  if (!design.isNetAlive(nid)) {
+    flags |= 0x2u;  // protected
+  } else {
+    bool prot =
+        design.isClockNet(nid) || timing.isClockNet(nid) || design.isDontTouchNet(nid);
+    uint32_t drv_cnt = 0u;
+    for (ieco::PinId np : design.netPins(nid)) {
+      if (!design.isPinAlive(np)) continue;
+      if (timing.isClockPin(np)) prot = true;
+      const auto dir = design.pinDir(np);
+      if (dir == ieco::PinDir::kInout) prot = true;
+      const bool is_drv = design.pinIsIoPort(np) ? (dir == ieco::PinDir::kInput)
+                                                 : (dir == ieco::PinDir::kOutput);
+      if (is_drv) {
+        ++drv_cnt;
+        if (drv_cnt > 1u) {
+          prot = true;
+          break;  // protected=true and drv_cnt!=1 are both final!
+        }
+        if (!prot && !design.pinIsIoPort(np)) {
+          const ieco::InstId di = design.pinInst(np);
+          if (di != ieco::kInvalidId && design.isInstAlive(di) &&
+              timing.isMasterThreeState(design.instMaster(di))) {
+            prot = true;
+          }
+        }
+      }
+    }
+    if (prot) flags |= 0x2u;
+    if (drv_cnt == 1u) flags |= 0x4u;
+  }
+
+  if (in_flat) {
+    flat_[static_cast<size_t>(nid)] = flags;
+  } else {
+    sparse_[nid] = flags;
+  }
+  return flags;
+}
+
+bool NetProtectionCache::isProtected(const ieco::DesignView& design,
+                                     const ieco::TimingView& timing,
+                                     ieco::NetId nid) {
+  return (eval(design, timing, nid) & 0x2u) != 0u;
+}
+
+bool NetProtectionCache::hasSingleDriver(const ieco::DesignView& design,
+                                         const ieco::TimingView& timing,
+                                         ieco::NetId nid) {
+  return (eval(design, timing, nid) & 0x4u) != 0u;
 }
 
 bool allConnectedInputsCoveredByRpn(const ieco::DesignView& design,
@@ -287,6 +357,10 @@ ExtractedCone collectCombinationalCone(const ieco::DesignView& design,
     return best;
   };
 
+  NetProtectionCache local_prot_cache;
+  NetProtectionCache* prot_cache =
+      opts.net_protection_cache ? opts.net_protection_cache : &local_prot_cache;
+
   std::unordered_set<ieco::InstId> selected;
   if (opts.filter_fanin_by_slack) {
     // Worst-slack-first localized critical sub-cone expansion: guarantees the complete
@@ -309,7 +383,7 @@ ExtractedCone collectCombinationalCone(const ieco::DesignView& design,
       std::string ot;
       std::vector<ieco::LogicTermToken> rpn;
       if (allowed(sid) && isEligibleConeInst(design, timing, sid, opts.exclude_hfn_inv_trees,
-                             opts.exclude_hfn_buf_trees, ot, rpn) &&
+                             opts.exclude_hfn_buf_trees, ot, rpn, prot_cache) &&
           selected.insert(sid).second) {
         const float sl = queryInstLateSlack(sid, ieco::kInvalidId);
         pq.push({std::isfinite(sl) ? sl : 0.0f, 0u, sid});
@@ -337,7 +411,7 @@ ExtractedCone collectCombinationalCone(const ieco::DesignView& design,
         std::string ot;
         std::vector<ieco::LogicTermToken> rpn;
         if (!isEligibleConeInst(design, timing, drv_inst, opts.exclude_hfn_inv_trees,
-                                opts.exclude_hfn_buf_trees, ot, rpn)) {
+                                opts.exclude_hfn_buf_trees, ot, rpn, prot_cache)) {
           continue;
         }
 
@@ -365,7 +439,7 @@ ExtractedCone collectCombinationalCone(const ieco::DesignView& design,
       std::string ot;
       std::vector<ieco::LogicTermToken> rpn;
       if (allowed(sid) && isEligibleConeInst(design, timing, sid, opts.exclude_hfn_inv_trees,
-                             opts.exclude_hfn_buf_trees, ot, rpn) &&
+                             opts.exclude_hfn_buf_trees, ot, rpn, prot_cache) &&
           selected.insert(sid).second) {
         bfs.push({sid, 0});
       }
@@ -390,7 +464,7 @@ ExtractedCone collectCombinationalCone(const ieco::DesignView& design,
         std::string ot;
         std::vector<ieco::LogicTermToken> rpn;
         if (!isEligibleConeInst(design, timing, drv_inst, opts.exclude_hfn_inv_trees,
-                                opts.exclude_hfn_buf_trees, ot, rpn)) {
+                                opts.exclude_hfn_buf_trees, ot, rpn, prot_cache)) {
           continue;
         }
 

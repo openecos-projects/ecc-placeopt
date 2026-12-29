@@ -22,6 +22,8 @@ using Abc_Ntk_t = Abc_Ntk_t_;
 
 namespace ecc_placeopt::abc_bridge {
 
+class NetProtectionCache;
+
 struct ConeExtractOptions {
   uint32_t max_fanin_hops = 3;
   uint32_t max_cone_insts = 32;
@@ -57,6 +59,9 @@ struct ConeExtractOptions {
   bool require_convex_boundary = true;
   /// Optional writable region. Protect every gate outside it, including traversal through it.
   const std::unordered_set<ieco::InstId>* allowed_insts = nullptr;
+  /// Optional per-pass memoization cache for net protection checks (avoids O(F^2) pin scans
+  /// across mega-fanout broadcast nets when extracting many cones on one read-only snapshot).
+  NetProtectionCache* net_protection_cache = nullptr;
 };
 
 struct BoundaryManifest {
@@ -112,6 +117,41 @@ uint32_t countNetDrivers(const ieco::DesignView& design, ieco::NetId nid);
 bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
                                      const ieco::TimingView& timing,
                                      ieco::NetId nid);
+
+/// Per-pass memoizing cache for `isProtectedOrClockOrTristateNet` and `countNetDrivers == 1`.
+/// Uses a flat O(1) vector when constructed with `net_slots > 0`, or a sparse hash map when
+/// constructed with `net_slots == 0` (for single-cone calls without O(N_nets) allocation).
+class NetProtectionCache {
+ public:
+  explicit NetProtectionCache(size_t net_slots = 0) : flat_(net_slots, 0u) {}
+
+  void reset(size_t net_slots) {
+    flat_.assign(net_slots, 0u);
+    sparse_.clear();
+  }
+
+  void invalidate(ieco::NetId nid) {
+    if (nid == ieco::kInvalidId) return;
+    if (static_cast<size_t>(nid) < flat_.size()) {
+      flat_[static_cast<size_t>(nid)] = 0u;
+    } else {
+      sparse_.erase(nid);
+    }
+  }
+
+  bool isProtected(const ieco::DesignView& design, const ieco::TimingView& timing,
+                   ieco::NetId nid);
+
+  bool hasSingleDriver(const ieco::DesignView& design, const ieco::TimingView& timing,
+                       ieco::NetId nid);
+
+ private:
+  // Bit 0: cached, bit 1: protected, bit 2: exact single driver (drv_cnt == 1).
+  uint8_t eval(const ieco::DesignView& design, const ieco::TimingView& timing, ieco::NetId nid);
+
+  std::vector<uint8_t> flat_;
+  std::unordered_map<ieco::NetId, uint8_t> sparse_;
+};
 
 /// Returns true iff `rpn` is non-empty and every alive non-supply signal `PinDir::kInput` pin on
 /// `inst` is referenced as a `kPort` operand in `rpn` (and no `PinDir::kInout` pin is present).

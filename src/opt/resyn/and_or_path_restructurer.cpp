@@ -301,11 +301,18 @@ double shortWireSlopeSecPerUm(const analysis::TechDesignScale& scale, double ref
 struct ObstacleProjector {
   ieco::BoxDbu core;
   std::vector<ieco::BoxDbu> obstacles;
+  static constexpr int32_t kGridN = 64;
+  int64_t bin_w_ = 1;
+  int64_t bin_h_ = 1;
+  std::vector<std::vector<uint32_t>> grid_;
+  std::vector<uint32_t> large_obstacles_;
 
   void build(const ieco::DesignView& design) {
     core = design.coreBox();
     if (!core.valid()) core = design.dieBox();
     obstacles.clear();
+    grid_.clear();
+    large_obstacles_.clear();
     const uint32_t ni = design.numInstSlots();
     for (ieco::InstId id = 0; id < ni; ++id) {
       if (!design.isInstAlive(id)) continue;
@@ -323,6 +330,32 @@ struct ObstacleProjector {
     for (const auto& blk : design.placementBlockages()) {
       if (blk.valid()) obstacles.push_back(blk);
     }
+    if (core.valid() && obstacles.size() > 32u) {
+      bin_w_ = std::max<int64_t>(1, (static_cast<int64_t>(core.xh) - core.xl + kGridN - 1) / kGridN);
+      bin_h_ = std::max<int64_t>(1, (static_cast<int64_t>(core.yh) - core.yl + kGridN - 1) / kGridN);
+      grid_.resize(static_cast<size_t>(kGridN) * static_cast<size_t>(kGridN));
+      for (uint32_t oi = 0; oi < static_cast<uint32_t>(obstacles.size()); ++oi) {
+        const auto& ob = obstacles[oi];
+        const int32_t bx0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.xl) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t bx1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.xh) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t by0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.yl) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int32_t by1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.yh) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int64_t span_bins = static_cast<int64_t>(bx1 - bx0 + 1) * static_cast<int64_t>(by1 - by0 + 1);
+        if (span_bins > 16) {
+          large_obstacles_.push_back(oi);
+        } else {
+          for (int32_t by = by0; by <= by1; ++by) {
+            for (int32_t bx = bx0; bx <= bx1; ++bx) {
+              grid_[static_cast<size_t>(by) * kGridN + static_cast<size_t>(bx)].push_back(oi);
+            }
+          }
+        }
+      }
+    }
   }
 
   ieco::PointDbu project(ieco::PointDbu p, int32_t cell_w = 0, int32_t cell_h = 0) const {
@@ -334,33 +367,59 @@ struct ObstacleProjector {
       q.y = std::clamp(q.y, core.yl, max_y);
       return q;
     };
-    p = clampCore(p);
-    for (int pass = 0; pass < 3; ++pass) {
-      bool moved = false;
-      for (const auto& ob : obstacles) {
-        const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
-        const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
-        if (pxh > ob.xl && p.x < ob.xh && pyh > ob.yl && p.y < ob.yh) {
-          const std::array<ieco::PointDbu, 4> cands = {{
-              clampCore({ob.xl - cell_w, p.y}),
-              clampCore({ob.xh, p.y}),
-              clampCore({p.x, ob.yl - cell_h}),
-              clampCore({p.x, ob.yh}),
-          }};
-          int64_t best_d = std::numeric_limits<int64_t>::max();
-          ieco::PointDbu best_p = p;
-          for (const auto& c : cands) {
-            const int64_t d = std::abs(int64_t(c.x) - p.x) + std::abs(int64_t(c.y) - p.y);
-            if (d < best_d) {
-              best_d = d;
-              best_p = c;
-            }
-          }
-          if (best_p != p) {
-            p = best_p;
-            moved = true;
+    auto applyObstacle = [&](const ieco::BoxDbu& ob, bool& moved) {
+      const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
+      const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
+      if (pxh > ob.xl && p.x < ob.xh && pyh > ob.yl && p.y < ob.yh) {
+        const std::array<ieco::PointDbu, 4> cands = {{
+            clampCore({ob.xl - cell_w, p.y}),
+            clampCore({ob.xh, p.y}),
+            clampCore({p.x, ob.yl - cell_h}),
+            clampCore({p.x, ob.yh}),
+        }};
+        int64_t best_d = std::numeric_limits<int64_t>::max();
+        ieco::PointDbu best_p = p;
+        for (const auto& c : cands) {
+          const int64_t d = std::abs(int64_t(c.x) - p.x) + std::abs(int64_t(c.y) - p.y);
+          if (d < best_d) {
+            best_d = d;
+            best_p = c;
           }
         }
+        if (best_p != p) {
+          p = best_p;
+          moved = true;
+        }
+      }
+    };
+    p = clampCore(p);
+    std::vector<uint32_t> cand_obs;
+    for (int pass = 0; pass < 3; ++pass) {
+      bool moved = false;
+      if (grid_.empty()) {
+        for (const auto& ob : obstacles) applyObstacle(ob, moved);
+      } else {
+        cand_obs.clear();
+        for (uint32_t oi : large_obstacles_) cand_obs.push_back(oi);
+        const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
+        const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
+        const int32_t bx0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(p.x) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t bx1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(pxh) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t by0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(p.y) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int32_t by1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(pyh) - core.yl) / bin_h_, 0, kGridN - 1));
+        for (int32_t by = by0; by <= by1; ++by) {
+          for (int32_t bx = bx0; bx <= bx1; ++bx) {
+            const auto& cell = grid_[static_cast<size_t>(by) * kGridN + static_cast<size_t>(bx)];
+            cand_obs.insert(cand_obs.end(), cell.begin(), cell.end());
+          }
+        }
+        std::sort(cand_obs.begin(), cand_obs.end());
+        cand_obs.erase(std::unique(cand_obs.begin(), cand_obs.end()), cand_obs.end());
+        for (uint32_t oi : cand_obs) applyObstacle(obstacles[oi], moved);
       }
       if (!moved) break;
     }
@@ -477,7 +536,8 @@ bool detectMux2Pins(const MasterCandidateInfo& info, std::string& out_s, std::st
 }
 
 bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingView& timing,
-                            ieco::InstId inst, ieco::PinId& out_pin, std::string& out_term) {
+                            ieco::InstId inst, ieco::PinId& out_pin, std::string& out_term,
+                            abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
   if (design.isInstProtected(inst)) return false;
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
@@ -491,6 +551,10 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
                                          /*protect_buf=*/true)) {
     return false;
   }
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
   out_pin = ieco::kInvalidId;
   int out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
@@ -503,17 +567,19 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (isNetProt(inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+  if (isNetProt(onet)) {
     return false;
   }
-  if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
+  const bool single_drv = prot_cache ? prot_cache->hasSingleDriver(design, timing, onet)
+                                     : (abc_bridge::countNetDrivers(design, onet) == 1u);
+  if (!single_drv) return false;
   out_term = design.pinTermName(out_pin);
   if (out_term.empty()) return false;
   const auto rpn = timing.masterOutputFunction(mid, out_term);
@@ -527,7 +593,8 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
 bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
                                         const ieco::TimingView& timing, ieco::InstId inst,
                                         ieco::PinId& out_pin, std::string& out_term,
-                                        bool& out_is_hfn_repeater) {
+                                        bool& out_is_hfn_repeater,
+                                        abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   out_is_hfn_repeater = false;
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
   if (design.isInstProtected(inst)) return false;
@@ -541,6 +608,10 @@ bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
   out_is_hfn_repeater = abc_bridge::isProtectedHfnRepeater(design, timing, inst,
                                                            /*protect_inv=*/true,
                                                            /*protect_buf=*/true);
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
   out_pin = ieco::kInvalidId;
   int out_cnt = 0;
   for (ieco::PinId p : design.instPins(inst)) {
@@ -553,17 +624,19 @@ bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (isNetProt(inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+  if (isNetProt(onet)) {
     return false;
   }
-  if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
+  const bool single_drv = prot_cache ? prot_cache->hasSingleDriver(design, timing, onet)
+                                     : (abc_bridge::countNetDrivers(design, onet) == 1u);
+  if (!single_drv) return false;
   out_term = design.pinTermName(out_pin);
   if (out_term.empty()) return false;
   const auto rpn = timing.masterOutputFunction(mid, out_term);
@@ -2180,7 +2253,8 @@ struct ParityLibrary {
 
 bool classifyParityGate(const ieco::DesignView& design, const ieco::TimingView& timing,
                         const CellCandidates& candidates, ieco::InstId inst, bool& is_xnor,
-                        ieco::NetId& out_net, std::vector<ieco::NetId>& in_nets) {
+                        ieco::NetId& out_net, std::vector<ieco::NetId>& in_nets,
+                        abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstFixed(inst) ||
       design.isInstDontTouch(inst) || design.isInstProtected(inst))
     return false;
@@ -2197,6 +2271,10 @@ bool classifyParityGate(const ieco::DesignView& design, const ieco::TimingView& 
   } else {
     return false;
   }
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
   out_net = ieco::kInvalidId;
   in_nets.clear();
   uint32_t out_cnt = 0;
@@ -2206,7 +2284,7 @@ bool classifyParityGate(const ieco::DesignView& design, const ieco::TimingView& 
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId n = design.pinNet(p);
-    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n))
+    if (isNetProt(n))
       return false;
     if (dir == ieco::PinDir::kOutput) {
       out_net = n;
@@ -2224,8 +2302,11 @@ bool classifyParityGate(const ieco::DesignView& design, const ieco::TimingView& 
 bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const ieco::TimingView& timing,
                                  const CellCandidates& candidates, ieco::InstId inst,
                                  bool& is_xnor, ieco::NetId& out_net,
-                                 std::vector<ieco::NetId>& in_nets) {
-  if (classifyParityGate(design, timing, candidates, inst, is_xnor, out_net, in_nets)) return true;
+                                 std::vector<ieco::NetId>& in_nets,
+                                 abc_bridge::NetProtectionCache* prot_cache = nullptr) {
+  if (classifyParityGate(design, timing, candidates, inst, is_xnor, out_net, in_nets, prot_cache)) {
+    return true;
+  }
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstFixed(inst) ||
       design.isInstDontTouch(inst) || design.isInstProtected(inst)) {
     return false;
@@ -2236,6 +2317,10 @@ bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const ieco::Tim
   bool mux_inv = false;
   if (!detectMux2Pins(*ci, s_t, d1_t, d0_t, mux_inv)) return false;
 
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
   out_net = ieco::kInvalidId;
   ieco::NetId net_s = ieco::kInvalidId;
   ieco::NetId net_d1 = ieco::kInvalidId;
@@ -2247,7 +2332,7 @@ bool classifyParityOrCompMuxGate(const ieco::DesignView& design, const ieco::Tim
     const auto dir = design.pinDir(p);
     if (dir == ieco::PinDir::kInout) return false;
     const ieco::NetId n = design.pinNet(p);
-    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
+    if (isNetProt(n)) {
       return false;
     }
     if (dir == ieco::PinDir::kOutput) {
@@ -6069,13 +6154,41 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       }
       pre_wave_max_dens = std::max(pre_wave_max_dens, c.pre_local_dens);
       const ieco::PinId drv = design.netDriverPin(c.out_net);
-      for (ieco::PinId sp : design.netPins(c.out_net)) {
-        if (sp == drv || !design.isPinAlive(sp)) continue;
-        // Only watch constrained sink pins (unconstrained/false-path pins have +inf
-        // required time and would falsely trip `requireds_complete` in LocalConeEvaluator!).
-        const float s_slk = timing.pinWorstSlack(sp, ieco::CornerMode::kLate);
-        if (!std::isfinite(s_slk) || std::abs(s_slk) >= 1e-3f) continue;
-        if (w_seen.insert(sp).second) watched.push_back(sp);
+      const auto out_pins = design.netPins(c.out_net);
+      constexpr size_t kMaxWatchedPerNet = 128u;
+      if (out_pins.size() <= kMaxWatchedPerNet + 1u) {
+        for (ieco::PinId sp : out_pins) {
+          if (sp == drv || !design.isPinAlive(sp)) continue;
+          // Only watch constrained sink pins (unconstrained/false-path pins have +inf
+          // required time and would falsely trip `requireds_complete` in LocalConeEvaluator!).
+          const float s_slk = timing.pinWorstSlack(sp, ieco::CornerMode::kLate);
+          if (!std::isfinite(s_slk) || std::abs(s_slk) >= 1e-3f) continue;
+          if (w_seen.insert(sp).second) watched.push_back(sp);
+        }
+      } else {
+        // Mega-fanout net safety: bound watched-pin collection to top-K most critical sinks
+        // instead of pushing tens/hundreds of thousands of sinks into LocalConeEvaluator.
+        std::vector<std::pair<float, ieco::PinId>> top_sinks;
+        top_sinks.reserve(kMaxWatchedPerNet + 1u);
+        for (ieco::PinId sp : out_pins) {
+          if (sp == drv || !design.isPinAlive(sp)) continue;
+          const float s_slk = timing.pinWorstSlack(sp, ieco::CornerMode::kLate);
+          if (!std::isfinite(s_slk) || std::abs(s_slk) >= 1e-3f) continue;
+          if (top_sinks.size() < kMaxWatchedPerNet) {
+            top_sinks.emplace_back(s_slk, sp);
+            if (top_sinks.size() == kMaxWatchedPerNet) {
+              std::make_heap(top_sinks.begin(), top_sinks.end());
+            }
+          } else if (s_slk < top_sinks.front().first) {
+            std::pop_heap(top_sinks.begin(), top_sinks.end());
+            top_sinks.back() = {s_slk, sp};
+            std::push_heap(top_sinks.begin(), top_sinks.end());
+          }
+        }
+        for (const auto& [slk_v, sp] : top_sinks) {
+          (void)slk_v;
+          if (w_seen.insert(sp).second) watched.push_back(sp);
+        }
       }
     }
     if (s_batch.empty()) return 0u;
@@ -6329,6 +6442,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               double score = 0.0;
             };
             std::vector<LocalDown> lpool;
+            abc_bridge::NetProtectionCache local_prot_cache;
             const uint32_t ni_s = design.numInstSlots();
             for (ieco::InstId rid = 0; rid < ni_s; ++rid) {
               if (!design.isInstAlive(rid) || cr_set.count(rid) || rid == batch[0].inst) continue;
@@ -6336,7 +6450,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               if (rloc.x < wx0 || rloc.x > wx1 || rloc.y < wy0 || rloc.y > wy1) continue;
               ieco::PinId rop = ieco::kInvalidId;
               std::string rot;
-              if (!isSingleOutputCombGate(design, timing, rid, rop, rot)) continue;
+              if (!isSingleOutputCombGate(design, timing, rid, rop, rot, &local_prot_cache)) continue;
               const float slk = timing.pinWorstSlack(rop, ieco::CornerMode::kLate);
               if (!std::isfinite(slk) || slk < min_slk) continue;
               const ieco::MasterId rmid = design.instMaster(rid);
@@ -6620,13 +6734,14 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
     const float min_slk = static_cast<float>(3.0 * d_fo4);
     const float vt_slk = static_cast<float>(8.0 * d_fo4);
     std::vector<ReclaimOp> rpool;
+    abc_bridge::NetProtectionCache reclaim_prot_cache(design.numNetSlots());
     const uint32_t ni = design.numInstSlots();
     for (ieco::InstId id = 0; id < ni; ++id) {
       if (tried_reclaim.count(id)) continue;
       if (!design.isInstAlive(id) || design.isInstFixed(id) || design.isInstProtected(id)) continue;
       ieco::PinId out_p = ieco::kInvalidId;
       std::string out_t;
-      if (!isSingleOutputCombGate(design, timing, id, out_p, out_t)) continue;
+      if (!isSingleOutputCombGate(design, timing, id, out_p, out_t, &reclaim_prot_cache)) continue;
       const float slk = timing.pinWorstSlack(out_p, ieco::CornerMode::kLate);
       if (!std::isfinite(slk) || slk < min_slk || slk > 1e-3f) continue;
       const ieco::MasterId orig = design.instMaster(id);
@@ -6641,7 +6756,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       for (ieco::PinId p : design.instPins(id)) {
         if (!design.isPinAlive(p)) continue;
         const ieco::NetId n = design.pinNet(p);
-        if (timing.isClockPin(p) || abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
+        if (timing.isClockPin(p) || reclaim_prot_cache.isProtected(design, timing, n)) {
           nets_ok = false;
           break;
         }
@@ -6904,6 +7019,11 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       TargetStateKey state_key;
       uint8_t rej_op_mask = 0u;
     };
+    // Upper fanout cap for single-gate Path-B cloning / receiver isolation.
+    // All normal fanout nets (<= 128 sinks) retain exact evaluation; mega-HFN broadcast nets
+    // (> 128 sinks) belong to SpatialHfn / RepeaterTreeOpt and never trigger O(F^2) cuts.
+    constexpr uint32_t kMaxCloneIsoFanout = 128u;
+    abc_bridge::NetProtectionCache wave_prot_cache(design.numNetSlots());
     std::vector<RawTarget> targets;
     const uint32_t ni = design.numInstSlots();
     for (ieco::InstId inst = 0; inst < ni; ++inst) {
@@ -6916,11 +7036,11 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       std::string out_term;
       bool is_hfn_rep = false;
       if (!isSingleOutputCombOrRepeaterDriver(design, timing, inst, out_pin, out_term,
-                                              is_hfn_rep)) {
+                                              is_hfn_rep, &wave_prot_cache)) {
         continue;
       }
       const ieco::NetId out_net = design.pinNet(out_pin);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net)) {
+      if (wave_prot_cache.isProtected(design, timing, out_net)) {
         continue;
       }
       const float oslk = timing.pinWorstSlack(out_pin, ieco::CornerMode::kLate);
@@ -7007,7 +7127,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
         ieco::NetId root_on = ieco::kInvalidId;
         std::vector<ieco::NetId> root_ins;
         if (classifyParityOrCompMuxGate(design, timing, candidates, inst, root_is_xn, root_on,
-                                        root_ins)) {
+                                        root_ins, &wave_prot_cache)) {
           for (ieco::NetId in_n : root_ins) {
             const ieco::PinId drv = design.netDriverPin(in_n);
             if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) {
@@ -7015,7 +7135,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
             }
             uint32_t in_fo = 0u;
             for (ieco::PinId np : design.netPins(in_n)) {
-              if (design.isPinAlive(np) && np != drv) ++in_fo;
+              if (design.isPinAlive(np) && np != drv) {
+                if (++in_fo > 4u) break;
+              }
             }
             if (in_fo == 0u || in_fo > 4u) continue;
             const ieco::InstId di = design.pinInst(drv);
@@ -7023,7 +7145,8 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
             bool d_xn = false;
             ieco::NetId d_on = ieco::kInvalidId;
             std::vector<ieco::NetId> d_ins;
-            if (classifyParityOrCompMuxGate(design, timing, candidates, di, d_xn, d_on, d_ins)) {
+            if (classifyParityOrCompMuxGate(design, timing, candidates, di, d_xn, d_on, d_ins,
+                                            &wave_prot_cache)) {
               is_parity_root = true;
               break;
             }
@@ -7062,7 +7185,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       float min_ls = std::numeric_limits<float>::infinity();
       float max_ls = -std::numeric_limits<float>::infinity();
       int32_t s_minx = iloc.x, s_maxx = iloc.x, s_miny = iloc.y, s_maxy = iloc.y;
-      if (fanout >= 2u && (opts.enable_fanout_cloning || opts.enable_receiver_isolation)) {
+      const bool eligible_clone_iso_fo = (fanout >= 2u && fanout <= kMaxCloneIsoFanout);
+      if (eligible_clone_iso_fo &&
+          (opts.enable_fanout_cloning || opts.enable_receiver_isolation)) {
         for (ieco::PinId np : out_net_pins) {
           if (!design.isPinAlive(np) || np == out_pin) continue;
           const float rslk = timing.pinWorstSlack(np, ieco::CornerMode::kLate);
@@ -7080,9 +7205,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       const int64_t net_span_dbu =
           static_cast<int64_t>(s_maxx - s_minx) + static_cast<int64_t>(s_maxy - s_miny);
       const bool b_skew_ok =
-          (fanout >= 2u) && ((max_ls - min_ls) >= static_cast<float>(0.65 * d_fo4));
+          eligible_clone_iso_fo && ((max_ls - min_ls) >= static_cast<float>(0.65 * d_fo4));
       const bool b_spatial_ok =
-          (fanout >= 2u) &&
+          eligible_clone_iso_fo &&
           (net_span_dbu >= static_cast<int64_t>(8) * static_cast<int64_t>(scale.row_h_dbu));
       const bool is_clone =
           (opts.enable_fanout_cloning && (b_skew_ok || b_spatial_ok)) ||
@@ -7183,7 +7308,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       for (ieco::PinId p : design.instPins(t.inst)) {
         if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput) continue;
         const ieco::NetId n = design.pinNet(p);
-        if (timing.isClockPin(p) || abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) {
+        if (timing.isClockPin(p) || wave_prot_cache.isProtected(design, timing, n)) {
           pins_ok = false;
           break;
         }
@@ -7224,8 +7349,17 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       const double incumbent_arr = ref_pred_arr;
 
       std::vector<ieco::PointDbu> ext_sink_locs;
-      for (ieco::PinId p : design.netPins(t.out_net)) {
-        if (design.isPinAlive(p) && p != t.out_pin) ext_sink_locs.push_back(design.pinLocation(p));
+      {
+        const auto net_pins = design.netPins(t.out_net);
+        const size_t stride =
+            (net_pins.size() > kMaxCloneIsoFanout + 1u)
+                ? std::max<size_t>(1u, net_pins.size() / kMaxCloneIsoFanout)
+                : 1u;
+        ext_sink_locs.reserve(std::min<size_t>(net_pins.size(), kMaxCloneIsoFanout + 1u));
+        for (size_t idx = 0u; idx < net_pins.size(); idx += stride) {
+          const ieco::PinId p = net_pins[idx];
+          if (design.isPinAlive(p) && p != t.out_pin) ext_sink_locs.push_back(design.pinLocation(p));
+        }
       }
       ieco::PointDbu raw_anchor = iloc;
       if (!ext_sink_locs.empty()) {
@@ -7306,7 +7440,8 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               bool gxnor = false;
               ieco::NetId gon = ieco::kInvalidId;
               std::vector<ieco::NetId> gins;
-              if (!classifyParityOrCompMuxGate(design, timing, candidates, g, gxnor, gon, gins)) {
+              if (!classifyParityOrCompMuxGate(design, timing, candidates, g, gxnor, gon, gins,
+                                               &wave_prot_cache)) {
                 return false;
               }
               p_in_stack.insert(g);
@@ -7320,7 +7455,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
                 if (drv != ieco::kInvalidId && design.isPinAlive(drv) && !design.pinIsIoPort(drv)) {
                   uint32_t fo = 0u;
                   for (ieco::PinId np : design.netPins(in_n)) {
-                    if (design.isPinAlive(np) && np != drv) ++fo;
+                    if (design.isPinAlive(np) && np != drv) {
+                      if (++fo > 4u) break;
+                    }
                   }
                   const ieco::InstId di = design.pinInst(drv);
                   const bool di_committed =
@@ -8305,7 +8442,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
       // gates (`AO/OA`, `XOR/XNOR`) AND frozen repeaters (`midhfn`, `eco_clone`, `iso_buf`)!
       // Competes directly against Path A and keeps the strictly higher net-gain candidate!
       // -----------------------------------------------------------------------
-      if (t.is_clone_cand && ext_out_cap >= 2.5f * scale.c_typ) {
+      if (t.is_clone_cand && t.fanout <= kMaxCloneIsoFanout && ext_out_cap >= 2.5f * scale.c_typ) {
         struct LoadInfo {
           ieco::PinId pin = ieco::kInvalidId;
           float slack = 0.0f;
@@ -8317,8 +8454,15 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
         float min_ls = std::numeric_limits<float>::infinity();
         float max_ls = -std::numeric_limits<float>::infinity();
         int32_t s_minx = iloc.x, s_maxx = iloc.x, s_miny = iloc.y, s_maxy = iloc.y;
-        for (ieco::PinId lp : design.netPins(t.out_net)) {
+        const auto net_pins_b = design.netPins(t.out_net);
+        loads.reserve(std::min<size_t>(net_pins_b.size(), kMaxCloneIsoFanout + 1u));
+        bool exceeded_fo_cap = false;
+        for (ieco::PinId lp : net_pins_b) {
           if (!design.isPinAlive(lp) || lp == t.out_pin) continue;
+          if (loads.size() >= kMaxCloneIsoFanout) {
+            exceeded_fo_cap = true;
+            break;
+          }
           const float raw_slk = timing.pinWorstSlack(lp, ieco::CornerMode::kLate);
           // Unconstrained / false-path receivers (+inf slack) are the safest non-critical
           // loads to isolate behind a buffer or shed from a clone; never skip them!
@@ -8347,6 +8491,7 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
           s_maxy = std::max(s_maxy, lpt.y);
           loads.push_back({lp, slk, lcap, lpt, is_io});
         }
+        if (exceeded_fo_cap) loads.clear();
 
         const int64_t net_span_dbu =
             static_cast<int64_t>(s_maxx - s_minx) + static_cast<int64_t>(s_maxy - s_miny);
@@ -8362,8 +8507,8 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
         // Option B1: Zero-upstream-load Non-Critical / Near-Far Receiver Isolation
         // (`kIsolateReceivers`) + Atomic Compound `{XOR3/XNOR3 Decomp + Near-Far
         // Receiver Isolation}`: evaluates BOTH slack-sorted AND spatial-distance-sorted cuts
-        // across all 1 <= k_crit < loads.size(), accounting for live 3D CapTable `local_cw_f_um` and
-        // exact post-isolation root speed-up (`worst_iso_slk + root_gain - buf_d`).
+        // across all 1 <= k_crit < loads.size(), using O(F) prefix/suffix cap & bbox tables
+        // and early max-cap pruning before median/obstacle projection.
         struct BestIsoCut {
           bool valid = false;
           std::vector<ieco::PinId> iso_pins;
@@ -8386,6 +8531,15 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               raw_drv_slew,
               static_cast<float>(std::max(15e-12, 1.5 * static_cast<double>(scale.slew_typ))));
           const float dslim = timing.designMaxSlewLimit();
+          float max_iso_buf_cap = 0.0f;
+          bool any_unbounded_iso_buf = false;
+          for (const auto& bp : iso_bufs) {
+            if (std::isfinite(bp.max_cap_f) && bp.max_cap_f > 0.0f) {
+              max_iso_buf_cap = std::max(max_iso_buf_cap, bp.max_cap_f);
+            } else {
+              any_unbounded_iso_buf = true;
+            }
+          }
 
           std::vector<std::vector<LoadInfo>> orderings;
           if (has_slack_skew) {
@@ -8416,30 +8570,67 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
             orderings.push_back(std::move(sp));
           }
 
+          std::vector<ieco::PointDbu> iso_locs;
           for (const auto& sloads : orderings) {
-            for (size_t k_crit = 1u; k_crit < sloads.size(); ++k_crit) {
-              std::vector<ieco::PinId> iso_pins;
-              std::vector<ieco::PointDbu> iso_locs;
-              std::vector<ieco::PointDbu> crit_locs;
-              float crit_pin_cap = 0.0f;
-              float iso_pin_cap = 0.0f;
-              float worst_iso_slk = std::numeric_limits<float>::infinity();
-              for (size_t j = 0; j < sloads.size(); ++j) {
-                if (j < k_crit) {
-                  crit_pin_cap += sloads[j].cap;
-                  crit_locs.push_back(sloads[j].loc);
-                } else {
-                  if (sloads[j].io_port) continue;
-                  iso_pins.push_back(sloads[j].pin);
-                  iso_locs.push_back(sloads[j].loc);
-                  iso_pin_cap += sloads[j].cap;
-                  worst_iso_slk = std::min(worst_iso_slk, sloads[j].slack);
-                }
+            const size_t nf = sloads.size();
+            // O(F) prefix (critical side) and suffix (isolated side) cap & bbox tables.
+            std::vector<float> pref_crit_cap(nf + 1u, 0.0f);
+            std::vector<int32_t> pref_minx(nf + 1u, iloc.x), pref_maxx(nf + 1u, iloc.x);
+            std::vector<int32_t> pref_miny(nf + 1u, iloc.y), pref_maxy(nf + 1u, iloc.y);
+            for (size_t j = 0; j < nf; ++j) {
+              pref_crit_cap[j + 1u] = pref_crit_cap[j] + sloads[j].cap;
+              pref_minx[j + 1u] = std::min(pref_minx[j], sloads[j].loc.x);
+              pref_maxx[j + 1u] = std::max(pref_maxx[j], sloads[j].loc.x);
+              pref_miny[j + 1u] = std::min(pref_miny[j], sloads[j].loc.y);
+              pref_maxy[j + 1u] = std::max(pref_maxy[j], sloads[j].loc.y);
+            }
+            std::vector<float> suf_iso_cap(nf + 1u, 0.0f);
+            std::vector<float> suf_worst_slk(nf + 1u, std::numeric_limits<float>::infinity());
+            std::vector<uint32_t> suf_cnt(nf + 1u, 0u);
+            std::vector<int32_t> suf_minx(nf + 1u, std::numeric_limits<int32_t>::max());
+            std::vector<int32_t> suf_maxx(nf + 1u, std::numeric_limits<int32_t>::min());
+            std::vector<int32_t> suf_miny(nf + 1u, std::numeric_limits<int32_t>::max());
+            std::vector<int32_t> suf_maxy(nf + 1u, std::numeric_limits<int32_t>::min());
+            for (size_t j = nf; j > 0; --j) {
+              const size_t idx = j - 1u;
+              suf_iso_cap[idx] = suf_iso_cap[j];
+              suf_worst_slk[idx] = suf_worst_slk[j];
+              suf_cnt[idx] = suf_cnt[j];
+              suf_minx[idx] = suf_minx[j];
+              suf_maxx[idx] = suf_maxx[j];
+              suf_miny[idx] = suf_miny[j];
+              suf_maxy[idx] = suf_maxy[j];
+              if (!sloads[idx].io_port) {
+                suf_iso_cap[idx] += sloads[idx].cap;
+                suf_worst_slk[idx] = std::min(suf_worst_slk[idx], sloads[idx].slack);
+                ++suf_cnt[idx];
+                suf_minx[idx] = std::min(suf_minx[idx], sloads[idx].loc.x);
+                suf_maxx[idx] = std::max(suf_maxx[idx], sloads[idx].loc.x);
+                suf_miny[idx] = std::min(suf_miny[idx], sloads[idx].loc.y);
+                suf_maxy[idx] = std::max(suf_maxy[idx], sloads[idx].loc.y);
               }
-              if (iso_pins.empty() || !std::isfinite(worst_iso_slk)) continue;
+            }
+
+            const size_t max_k_crit =
+                (nf <= kMaxCloneIsoFanout) ? (nf - 1u) : std::min<size_t>(32u, nf - 1u);
+            for (size_t k_crit = 1u; k_crit <= max_k_crit; ++k_crit) {
+              if (suf_cnt[k_crit] == 0u || !std::isfinite(suf_worst_slk[k_crit])) continue;
+              const float worst_iso_slk = suf_worst_slk[k_crit];
               // Never isolate the worst-slack sink itself.
               if (worst_iso_slk <= min_ls + 1e-13f) continue;
+              const float iso_pin_cap = suf_iso_cap[k_crit];
+              // O(1) electrical feasibility pre-check BEFORE computing median or obstacle projection.
+              if (!any_unbounded_iso_buf && max_iso_buf_cap > 0.0f &&
+                  iso_pin_cap > max_iso_buf_cap * 0.78f) {
+                continue;
+              }
+              const float crit_pin_cap = pref_crit_cap[k_crit];
 
+              iso_locs.clear();
+              iso_locs.reserve(suf_cnt[k_crit]);
+              for (size_t j = k_crit; j < nf; ++j) {
+                if (!sloads[j].io_port) iso_locs.push_back(sloads[j].loc);
+              }
               const auto iso_med = componentMedian(iso_locs);
               const int32_t max_sh = std::max<int32_t>(1, 4 * scale.row_h_dbu);
               const ieco::PointDbu raw_iso_loc{
@@ -8448,18 +8639,29 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
                   iloc.y + std::clamp(static_cast<int32_t>((iso_med.y - iloc.y) / 3), -max_sh,
                                       max_sh)};
 
-              int32_t iminx = raw_iso_loc.x, imaxx = raw_iso_loc.x, iminy = raw_iso_loc.y,
-                      imaxy = raw_iso_loc.y;
-              for (const auto& pt : iso_locs) {
-                iminx = std::min(iminx, pt.x); imaxx = std::max(imaxx, pt.x);
-                iminy = std::min(iminy, pt.y); imaxy = std::max(imaxy, pt.y);
-              }
+              const int32_t iminx = std::min(raw_iso_loc.x, suf_minx[k_crit]);
+              const int32_t imaxx = std::max(raw_iso_loc.x, suf_maxx[k_crit]);
+              const int32_t iminy = std::min(raw_iso_loc.y, suf_miny[k_crit]);
+              const int32_t imaxy = std::max(raw_iso_loc.y, suf_maxy[k_crit]);
               const double iso_hpwl_um =
                   (static_cast<double>(imaxx - iminx) + static_cast<double>(imaxy - iminy)) /
                   dbu_per_um;
               const float est_iso_cap = std::max(
                   static_cast<float>(scale.c_typ),
                   iso_pin_cap + static_cast<float>(local_cw_f_um * 1.15 * iso_hpwl_um));
+              if (!any_unbounded_iso_buf && max_iso_buf_cap > 0.0f &&
+                  est_iso_cap > max_iso_buf_cap * 0.78f) {
+                continue;
+              }
+
+              auto collectIsoPins = [&]() {
+                std::vector<ieco::PinId> pins;
+                pins.reserve(suf_cnt[k_crit]);
+                for (size_t j = k_crit; j < nf; ++j) {
+                  if (!sloads[j].io_port) pins.push_back(sloads[j].pin);
+                }
+                return pins;
+              };
 
               // Pick minimum-in_cap buffer that safely clears est_iso_cap & keeps worst_iso_slk safe.
               for (const auto& bp : iso_bufs) {
@@ -8485,13 +8687,10 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
                 const double buf_d =
                     std::max(static_cast<double>(pr.delay_s), static_cast<double>(pf.delay_s));
                 const ieco::PointDbu iso_loc = proj.project(raw_iso_loc, bp.w, bp.h);
-                int32_t cminx = iloc.x, cmaxx = iloc.x, cminy = iloc.y, cmaxy = iloc.y;
-                for (const auto& pt : crit_locs) {
-                  cminx = std::min(cminx, pt.x); cmaxx = std::max(cmaxx, pt.x);
-                  cminy = std::min(cminy, pt.y); cmaxy = std::max(cmaxy, pt.y);
-                }
-                cminx = std::min(cminx, iso_loc.x); cmaxx = std::max(cmaxx, iso_loc.x);
-                cminy = std::min(cminy, iso_loc.y); cmaxy = std::max(cmaxy, iso_loc.y);
+                const int32_t cminx = std::min(pref_minx[k_crit], iso_loc.x);
+                const int32_t cmaxx = std::max(pref_maxx[k_crit], iso_loc.x);
+                const int32_t cminy = std::min(pref_miny[k_crit], iso_loc.y);
+                const int32_t cmaxy = std::max(pref_maxy[k_crit], iso_loc.y);
                 const double crit_hpwl_um =
                     (static_cast<double>(cmaxx - cminx) + static_cast<double>(cmaxy - cminy)) /
                     dbu_per_um;
@@ -8510,22 +8709,9 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
                     continue;
                   }
                   if (!best_iso_cut.valid || est_crit_cap < best_iso_cut.est_crit_cap) {
-                    best_iso_cut = {true, iso_pins, iso_loc, &bp, est_crit_cap, worst_iso_slk,
-                                    buf_d};
+                    best_iso_cut = {true, collectIsoPins(), iso_loc, &bp, est_crit_cap,
+                                    worst_iso_slk, buf_d};
                   }
-                  // Guard net TNS on isolated non-critical receivers.
-                  double iso_tns_pen_s = 0.0;
-                  const double net_iso_delta = buf_d - pred_gain_s;
-                  if (net_iso_delta > 0.0) {
-                    for (size_t j = k_crit; j < sloads.size(); ++j) {
-                      if (sloads[j].io_port) continue;
-                      const double post_s = static_cast<double>(sloads[j].slack) - net_iso_delta;
-                      if (post_s < 0.0) iso_tns_pen_s += std::min(net_iso_delta, -post_s);
-                    }
-                  }
-                  const bool tns_safe =
-                      (iso_tns_pen_s <= 1e-13) ||
-                      (static_cast<double>(k_crit) * pred_gain_s >= iso_tns_pen_s * 0.85);
                   const double est_da_um2 = bp.area_dbu2 * dbu2_to_um2;
                   const bool budget_ok =
                       opts.enable_self_funding_reclaim ||
@@ -8533,31 +8719,46 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
                         res.net_area_delta_um2 + est_da_um2 > opts.max_area_growth_um2);
                   const double net_sc = pred_gain_s - area_price_s_per_dbu2 * bp.area_dbu2;
                   const double post_cost = iso_pred_arr + area_price_s_per_dbu2 * bp.area_dbu2;
-                  if (budget_ok && tns_safe && pred_gain_s >= min_pred_gain_s && net_sc > 0.0 &&
+                  if (budget_ok && pred_gain_s >= min_pred_gain_s && net_sc > 0.0 &&
                       net_sc > best_b_net_gain) {
-                    best_b_valid = true;
-                    best_b_net_gain = net_sc;
-                    BatchCand bc;
-                    bc.inst = t.inst;
-                    bc.out_net = t.out_net;
-                    bc.touched_nets = in_nets;
-                    bc.touched_nets.push_back(t.out_net);
-                    bc.kind = BatchOpKind::kIsolateReceivers;
-                    bc.state_key = t.state_key;
-                    bc.clone_loads = iso_pins;
-                    bc.clone_loc = iso_loc;
-                    bc.isolate_buf_master = bp.master;
-                    bc.old_area_dbu2 = 0.0;
-                    bc.new_area_dbu2 = bp.area_dbu2;
-                    bc.est_da_um2 = est_da_um2;
-                    bc.pre_local_dens = pre_dens;
-                    const double priority_gain_s = std::max(0.0, incumbent_arr - iso_pred_arr);
-                    bc.pred_gain_s = pred_gain_s;
-                    bc.post_cost_s = post_cost;
-                    bc.out_slack_s = t.out_slack_s;
-                    bc.priority = (-static_cast<double>(t.out_slack_s) * 1e12) +
-                                  2.0 * (priority_gain_s * 1e12);
-                    best_b_cand = std::move(bc);
+                    // Guard net TNS on isolated non-critical receivers.
+                    double iso_tns_pen_s = 0.0;
+                    const double net_iso_delta = buf_d - pred_gain_s;
+                    if (net_iso_delta > 0.0) {
+                      for (size_t j = k_crit; j < nf; ++j) {
+                        if (sloads[j].io_port) continue;
+                        const double post_s = static_cast<double>(sloads[j].slack) - net_iso_delta;
+                        if (post_s < 0.0) iso_tns_pen_s += std::min(net_iso_delta, -post_s);
+                      }
+                    }
+                    const bool tns_safe =
+                        (iso_tns_pen_s <= 1e-13) ||
+                        (static_cast<double>(k_crit) * pred_gain_s >= iso_tns_pen_s * 0.85);
+                    if (tns_safe) {
+                      best_b_valid = true;
+                      best_b_net_gain = net_sc;
+                      BatchCand bc;
+                      bc.inst = t.inst;
+                      bc.out_net = t.out_net;
+                      bc.touched_nets = in_nets;
+                      bc.touched_nets.push_back(t.out_net);
+                      bc.kind = BatchOpKind::kIsolateReceivers;
+                      bc.state_key = t.state_key;
+                      bc.clone_loads = collectIsoPins();
+                      bc.clone_loc = iso_loc;
+                      bc.isolate_buf_master = bp.master;
+                      bc.old_area_dbu2 = 0.0;
+                      bc.new_area_dbu2 = bp.area_dbu2;
+                      bc.est_da_um2 = est_da_um2;
+                      bc.pre_local_dens = pre_dens;
+                      const double priority_gain_s = std::max(0.0, incumbent_arr - iso_pred_arr);
+                      bc.pred_gain_s = pred_gain_s;
+                      bc.post_cost_s = post_cost;
+                      bc.out_slack_s = t.out_slack_s;
+                      bc.priority = (-static_cast<double>(t.out_slack_s) * 1e12) +
+                                    2.0 * (priority_gain_s * 1e12);
+                      best_b_cand = std::move(bc);
+                    }
                   }
                 }
                 break;  // first electrically valid min-in_cap buffer is optimal for this cut

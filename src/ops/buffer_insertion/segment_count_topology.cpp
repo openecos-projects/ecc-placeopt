@@ -16,6 +16,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -58,7 +59,7 @@ struct LiveArrays {
 struct NetTree {
   int64_t net_id = -1, driver_pin = -1;
   std::vector<int64_t> pins, preorder;
-  std::map<int64_t, std::vector<int64_t>> children;
+  std::unordered_map<int64_t, std::vector<int64_t>> children;
   std::unordered_map<int64_t, int64_t> parent;
   std::unordered_map<int64_t, int64_t> depth;
   std::unordered_map<int64_t, int64_t> local;
@@ -85,7 +86,13 @@ bool build_net_tree(const CandidateSetInputs& in, const LiveArrays& live, int64_
   if (topo_begin < 0 || topo_end <= topo_begin || topo_end > static_cast<int64_t>(live.topo.size())) return false;
   if (driver >= static_cast<int64_t>(live.pin_fa.size()) || live.pin_fa[driver] >= 0) return false;
 
-  std::set<int64_t> nodes(in.flat_net2pin->begin() + begin, in.flat_net2pin->begin() + end);
+  const size_t approx_nodes =
+      static_cast<size_t>((end - begin) + (topo_end - topo_begin)) + 4u;
+  std::unordered_set<int64_t> nodes;
+  nodes.reserve(approx_nodes);
+  for (auto idx = begin; idx < end; ++idx) nodes.insert((*in.flat_net2pin)[idx]);
+  result.parent.reserve(approx_nodes);
+  result.children.reserve(approx_nodes);
   for (auto offset = topo_begin; offset < topo_end; ++offset) {
     const auto node = live.topo[offset];
     if (node < 0 || node >= static_cast<int64_t>(live.pin_fa.size())) return false;
@@ -104,8 +111,10 @@ bool build_net_tree(const CandidateSetInputs& in, const LiveArrays& live, int64_
     std::sort(children.begin(), children.end());
     if (std::adjacent_find(children.begin(), children.end()) != children.end()) return false;
   }
+  result.preorder.reserve(nodes.size());
   std::vector<int64_t> stack{driver};
   std::unordered_set<int64_t> visited;
+  visited.reserve(nodes.size() * 2u + 4u);
   while (!stack.empty()) {
     const auto node = stack.back();
     stack.pop_back();
@@ -116,6 +125,7 @@ bool build_net_tree(const CandidateSetInputs& in, const LiveArrays& live, int64_
   }
   if (visited.size() != nodes.size()) return false;
   for (const auto node : result.preorder) if (!finite_node(live, node)) return false;
+  result.depth.reserve(nodes.size() * 2u + 4u);
   result.depth[driver] = 0;
   std::deque<int64_t> queue{driver};
   while (!queue.empty()) {
@@ -133,7 +143,7 @@ bool build_net_tree(const CandidateSetInputs& in, const LiveArrays& live, int64_
 }
 
 struct SegmentRow {
-  int64_t net_id = -1, parent = -1, child = -1;
+  int64_t net_id = -1, net_index = -1, parent = -1, child = -1;
   int64_t parent_x = 0, parent_y = 0, child_x = 0, child_y = 0;
 };
 
@@ -832,6 +842,16 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
       excluded_nets.insert(static_cast<int64_t>(nid));
     }
   }
+  auto iequals_ascii = [](std::string_view a, std::string_view b) -> bool {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (std::toupper(static_cast<unsigned char>(a[i])) !=
+          static_cast<unsigned char>(b[i])) {
+        return false;
+      }
+    }
+    return true;
+  };
   auto has_inout_or_multi_driver = [&](int64_t net_id) -> bool {
     if (!inputs.pin_direct || !inputs.flat_net2pin || !inputs.flat_net2pin_start) return false;
     if (net_id < 0 || static_cast<size_t>(net_id + 1) >= inputs.flat_net2pin_start->size()) {
@@ -843,10 +863,12 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
     for (auto idx = begin; idx < end; ++idx) {
       const auto pid = (*inputs.flat_net2pin)[idx];
       if (pid < 0 || static_cast<size_t>(pid) >= inputs.pin_direct->size()) continue;
-      std::string dir = (*inputs.pin_direct)[static_cast<size_t>(pid)];
-      for (char& ch : dir) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-      if (dir == "INOUT" || dir == "TRISTATE" || dir == "OUTPUT_TRISTATE") return true;
-      if (dir == "OUTPUT") {
+      const std::string_view dir = (*inputs.pin_direct)[static_cast<size_t>(pid)];
+      if (iequals_ascii(dir, "INOUT") || iequals_ascii(dir, "TRISTATE") ||
+          iequals_ascii(dir, "OUTPUT_TRISTATE")) {
+        return true;
+      }
+      if (iequals_ascii(dir, "OUTPUT")) {
         if (++out_cnt > 1) return true;
       }
     }
@@ -866,8 +888,8 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
     bool has_segment = false;
     for (const auto& [parent, children] : net.children) {
       for (const auto child : children) {
-        const auto identity = SegmentIdentity{net_id, parent, child};
-        if (retained_segment_set.count(identity)
+        if ((!retained_segment_set.empty() &&
+             retained_segment_set.count(SegmentIdentity{net_id, parent, child}) != 0)
             || py_round(live.node_x[parent]) != py_round(live.node_x[child])
             || py_round(live.node_y[parent]) != py_round(live.node_y[child])) {
           has_segment = true;
@@ -881,7 +903,11 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
     net_ids.push_back(net_id);
     driver_pins.push_back(net.driver_pin);
     const auto node_base = static_cast<int64_t>(flat_nodes.size());
+    net.local.reserve(net.preorder.size() * 2u + 4u);
     for (const auto node : net.preorder) net.local.emplace(node, static_cast<int64_t>(net.local.size()));
+    std::unordered_set<int64_t> pin_set;
+    pin_set.reserve(net.pins.size() * 2u + 4u);
+    for (const auto pin : net.pins) pin_set.insert(pin);
     for (const auto node : net.preorder) {
       const auto compact = node_base + net.local.at(node);
       flat_nodes.push_back(compact);
@@ -896,7 +922,7 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
           && std::isfinite(pin_caps_fall[node]) && pin_caps_fall[node] >= 0.0) {
         cap_fall = pin_caps_fall[node];
       }
-      if (node != net.driver_pin && std::find(net.pins.begin(), net.pins.end(), node) != net.pins.end()) {
+      if (node != net.driver_pin && pin_set.count(node) != 0) {
         if (node < 0 || node >= static_cast<int64_t>(inputs.pin2node->size())) {
           throw std::invalid_argument("segment-count topology is missing a sink pin instance");
         }
@@ -928,14 +954,17 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
         // build_segment_count_state sees them.  DBU coordinates are retained
         // for projection geometry and equal-spacing fractions, but they do
         // not participate in this zero-length predicate.
-        const auto retained = retained_segment_set.count(SegmentIdentity{net_id, node, child}) != 0;
+        const auto retained =
+            !retained_segment_set.empty() &&
+            retained_segment_set.count(SegmentIdentity{net_id, node, child}) != 0;
         if (!retained && py_round(live.node_x[node]) == py_round(live.node_x[child])
             && py_round(live.node_y[node]) == py_round(live.node_y[child])) {
           edge_to_segment.push_back(-1);
         } else {
           edge_to_segment.push_back(static_cast<int64_t>(segments.size()));
-          segments.push_back({net_id, node, child, py_round(live.node_x_dbu[node]), py_round(live.node_y_dbu[node]),
-                              py_round(live.node_x_dbu[child]), py_round(live.node_y_dbu[child])});
+          segments.push_back({net_id, net_index, node, child, py_round(live.node_x_dbu[node]),
+                              py_round(live.node_y_dbu[node]), py_round(live.node_x_dbu[child]),
+                              py_round(live.node_y_dbu[child])});
         }
         (void)edge;
       }
@@ -1009,14 +1038,28 @@ SegmentCountTopology build_segment_count_topology(const CandidateSetInputs& inpu
   std::vector<int64_t> segment_net, segment_parent_x, segment_parent_y, segment_child_x, segment_child_y;
   std::vector<double> segment_parent_x_real, segment_parent_y_real,
       segment_child_x_real, segment_child_y_real;
+  segment_parent.reserve(segments.size());
+  segment_child.reserve(segments.size());
+  segment_net_index.reserve(segments.size());
+  segment_net.reserve(segments.size());
+  segment_parent_x.reserve(segments.size());
+  segment_parent_y.reserve(segments.size());
+  segment_child_x.reserve(segments.size());
+  segment_child_y.reserve(segments.size());
+  segment_parent_x_real.reserve(segments.size());
+  segment_parent_y_real.reserve(segments.size());
+  segment_child_x_real.reserve(segments.size());
+  segment_child_y_real.reserve(segments.size());
   std::vector<double> parent_fraction(static_cast<size_t>(segments.size() * (max_repeater_count + 1)), 0.0);
   std::vector<double> child_fraction(parent_fraction.size(), 0.0);
   std::vector<double> sub_fraction(static_cast<size_t>(segments.size() * (max_repeater_count + 1) * (max_repeater_count + 1)), 0.0);
   for (size_t segment = 0; segment < segments.size(); ++segment) {
     segment_net.push_back(segments[segment].net_id);
-    const auto compact_net = std::find(net_ids.begin(), net_ids.end(), segments[segment].net_id);
-    if (compact_net == net_ids.end()) throw std::logic_error("segment-count segment lost its compact net");
-    segment_net_index.push_back(static_cast<int64_t>(std::distance(net_ids.begin(), compact_net)));
+    if (segments[segment].net_index < 0 ||
+        static_cast<size_t>(segments[segment].net_index) >= net_ids.size()) {
+      throw std::logic_error("segment-count segment lost its compact net");
+    }
+    segment_net_index.push_back(segments[segment].net_index);
     segment_parent.push_back(segments[segment].parent); segment_child.push_back(segments[segment].child);
     segment_parent_x.push_back(segments[segment].parent_x); segment_parent_y.push_back(segments[segment].parent_y);
     segment_child_x.push_back(segments[segment].child_x); segment_child_y.push_back(segments[segment].child_y);

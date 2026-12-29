@@ -220,6 +220,7 @@ std::vector<Window> collectWindows(ieco::EcoSession& session, const LowStackPhys
                                    uint32_t max_fanout, Phase2Summary& stats) {
   auto& design = session.design();
   auto& timing = session.timing();
+  abc_bridge::NetProtectionCache prot_cache(design.numNetSlots());
   std::unordered_set<ieco::InstId> available;
   struct SeedEntry {
     float slack_s = 0.0f;
@@ -229,7 +230,7 @@ std::vector<Window> collectWindows(ieco::EcoSession& session, const LowStackPhys
   std::vector<SeedEntry> seeds;
   float min_slack_s = std::numeric_limits<float>::infinity();
   for (const auto i : lens.selected_insts) {
-    if (!isLowStackWindowGate(design, timing, i, max_fanout)) continue;
+    if (!isLowStackWindowGate(design, timing, i, max_fanout, false, &prot_cache)) continue;
     available.insert(i);
     auto it = lens.seed_slack_s.find(i);
     if (it != lens.seed_slack_s.end() && std::isfinite(it->second)) {
@@ -274,6 +275,7 @@ std::vector<Window> collectWindows(ieco::EcoSession& session, const LowStackPhys
   extract.allowed_insts = &available;
   extract.exclude_hfn_buf_trees = true;
   extract.require_convex_boundary = true;
+  extract.net_protection_cache = &prot_cache;
   std::vector<Window> windows;
   stats.manifest = design.computeStructureHash();
   for (const auto& entry : seeds) {

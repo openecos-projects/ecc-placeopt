@@ -166,18 +166,49 @@ BufferCommitRequest build_segment_count_commit_request(
   const auto edge_parent = topology.edge_parent_compact_id.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto edge_child = topology.edge_child_compact_id.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto edge_to_segment = topology.edge_to_segment_id.detach().to(torch::kCPU, torch::kLong).contiguous();
+  const auto node_level = topology.node_level.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto sink_nodes = topology.sink_node_id.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto sink_pins = topology.sink_pin_id.detach().to(torch::kCPU, torch::kLong).contiguous();
-  std::vector<std::vector<int64_t>> children(static_cast<size_t>(topology.node_capacitance.numel()));
-  std::unordered_map<int64_t, std::vector<int64_t>> sinks_by_node;
-  for (int64_t edge = 0; edge < edge_parent.numel(); ++edge) {
-    children[static_cast<size_t>(edge_parent[edge].item<int64_t>())].push_back(edge_child[edge].item<int64_t>());
-  }
-  for (int64_t row = 0; row < sink_nodes.numel(); ++row) sinks_by_node[sink_nodes[row].item<int64_t>()].push_back(sink_pins[row].item<int64_t>());
-  std::unordered_map<int64_t, int64_t> net_row_by_id;
   const auto topo_net_ids = topology.net_ids.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto drivers = topology.driver_pin_id.detach().to(torch::kCPU, torch::kLong).contiguous();
-  for (int64_t row = 0; row < topo_net_ids.numel(); ++row) net_row_by_id[topo_net_ids[row].item<int64_t>()] = row;
+
+  const double* z_ptr = z.data_ptr<double>();
+  const int64_t* net_ids_ptr = net_ids.data_ptr<int64_t>();
+  const int64_t* parent_ptr = parent.data_ptr<int64_t>();
+  const int64_t* child_ptr = child.data_ptr<int64_t>();
+  const double* px_ptr = px.data_ptr<double>();
+  const double* py_ptr = py.data_ptr<double>();
+  const double* cx_ptr = cx.data_ptr<double>();
+  const double* cy_ptr = cy.data_ptr<double>();
+  const int64_t* edge_parent_ptr = edge_parent.data_ptr<int64_t>();
+  const int64_t* edge_child_ptr = edge_child.data_ptr<int64_t>();
+  const int64_t* edge_to_segment_ptr = edge_to_segment.data_ptr<int64_t>();
+  const int64_t* node_level_ptr = node_level.data_ptr<int64_t>();
+  const int64_t* sink_nodes_ptr = sink_nodes.data_ptr<int64_t>();
+  const int64_t* sink_pins_ptr = sink_pins.data_ptr<int64_t>();
+  const int64_t* topo_net_ids_ptr = topo_net_ids.data_ptr<int64_t>();
+  const int64_t* drivers_ptr = drivers.data_ptr<int64_t>();
+
+  std::vector<std::vector<int64_t>> children(static_cast<size_t>(topology.node_capacitance.numel()));
+  std::vector<int64_t> edge_of_segment(static_cast<size_t>(segment_count), -1);
+  const int64_t edge_count = edge_parent.numel();
+  for (int64_t edge = 0; edge < edge_count; ++edge) {
+    children[static_cast<size_t>(edge_parent_ptr[edge])].push_back(edge_child_ptr[edge]);
+    const int64_t seg = edge_to_segment_ptr[edge];
+    if (seg >= 0 && seg < segment_count && edge_of_segment[static_cast<size_t>(seg)] < 0) {
+      edge_of_segment[static_cast<size_t>(seg)] = edge;
+    }
+  }
+  std::unordered_map<int64_t, std::vector<int64_t>> sinks_by_node;
+  sinks_by_node.reserve(static_cast<size_t>(sink_nodes.numel()) * 2u + 4u);
+  for (int64_t row = 0; row < sink_nodes.numel(); ++row) {
+    sinks_by_node[sink_nodes_ptr[row]].push_back(sink_pins_ptr[row]);
+  }
+  std::unordered_map<int64_t, int64_t> net_row_by_id;
+  net_row_by_id.reserve(static_cast<size_t>(topo_net_ids.numel()) * 2u + 4u);
+  for (int64_t row = 0; row < topo_net_ids.numel(); ++row) {
+    net_row_by_id[topo_net_ids_ptr[row]] = row;
+  }
 
   BufferCommitRequest request;
   request.mode = "segment";
@@ -185,22 +216,19 @@ BufferCommitRequest build_segment_count_commit_request(
   request.reason = reason;
   request.commit_enabled = commit_enabled;
   for (int64_t segment = 0; segment < segment_count; ++segment) {
-    const auto count = projected_count(z[segment].item<double>(), state.max_repeater_count, context.min_z_to_insert);
+    const auto count = projected_count(z_ptr[segment], state.max_repeater_count, context.min_z_to_insert);
     if (!count) continue;
-    const auto net_id = net_ids[segment].item<int64_t>();
+    const auto net_id = net_ids_ptr[segment];
     const auto net_name = require_name(context.net_names, net_id, "net");
     const auto net_row = net_row_by_id.at(net_id);
-    const auto driver_pin = drivers[net_row].item<int64_t>();
+    const auto driver_pin = drivers_ptr[net_row];
     const auto driver_name = require_name(context.pin_names, driver_pin, "driver pin");
 
-    // Find the compact edge and walk the child subtree to collect all sink
+    // Look up the compact edge in O(1) and walk the child subtree to collect all sink
     // pin names moved behind each inserted repeater.
-    int64_t segment_edge = -1;
-    for (int64_t edge = 0; edge < edge_to_segment.numel(); ++edge) {
-      if (edge_to_segment[edge].item<int64_t>() == segment) { segment_edge = edge; break; }
-    }
+    const int64_t segment_edge = edge_of_segment[static_cast<size_t>(segment)];
     TORCH_CHECK(segment_edge >= 0, "segment-count projection lost its segment edge");
-    const auto child_compact = edge_child[segment_edge].item<int64_t>();
+    const auto child_compact = edge_child_ptr[segment_edge];
     std::vector<int64_t> downstream;
     std::vector<int64_t> stack{child_compact};
     std::unordered_set<int64_t> visited;
@@ -214,12 +242,12 @@ BufferCommitRequest build_segment_count_commit_request(
     downstream.erase(std::unique(downstream.begin(), downstream.end()), downstream.end());
     TORCH_CHECK(!downstream.empty(), "segment-count projection has no downstream load pins");
 
-    const double x0 = px[segment].item<double>(), y0 = py[segment].item<double>();
-    const double x1 = cx[segment].item<double>(), y1 = cy[segment].item<double>();
+    const double x0 = px_ptr[segment], y0 = py_ptr[segment];
+    const double x1 = cx_ptr[segment], y1 = cy_ptr[segment];
     const double dx = x1 - x0, dy = y1 - y0;
     const double x_length = std::abs(dx), y_length = std::abs(dy);
     const double total_length = x_length + y_length;
-    const auto tree_depth = topology.node_level.index({edge_parent[segment_edge]}).item<int64_t>();
+    const auto tree_depth = node_level_ptr[edge_parent_ptr[segment_edge]];
     for (int64_t index = 0; index < count; ++index) {
       const auto ratio = static_cast<double>(index + 1) / static_cast<double>(count + 1);
       python_interface::BufferAction action;
@@ -247,9 +275,10 @@ BufferCommitRequest build_segment_count_commit_request(
       action.x = static_cast<int32_t>(std::nearbyint(projected_x));
       action.y = static_cast<int32_t>(std::nearbyint(projected_y));
       action.segment_tree_depth = static_cast<int32_t>(tree_depth);
-      action.segment_parent_node_id = static_cast<int32_t>(parent[segment].item<int64_t>());
-      action.segment_child_node_id = static_cast<int32_t>(child[segment].item<int64_t>());
+      action.segment_parent_node_id = static_cast<int32_t>(parent_ptr[segment]);
+      action.segment_child_node_id = static_cast<int32_t>(child_ptr[segment]);
       action.segment_split_ratio = ratio;
+      action.load_pin_names.reserve(downstream.size());
       for (const auto pin : downstream) action.load_pin_names.push_back(require_name(context.pin_names, pin, "load pin"));
       request.actions.push_back(std::move(action));
     }

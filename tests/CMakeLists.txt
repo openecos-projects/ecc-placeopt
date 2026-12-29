@@ -541,3 +541,11 @@ add_executable(test_sparse_gp_bins flows/test_sparse_gp_bins.cpp)
 target_link_libraries(test_sparse_gp_bins PRIVATE ecc_placeopt_core)
 set_target_properties(test_sparse_gp_bins PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
 add_test(NAME sparse_gp_bins COMMAND test_sparse_gp_bins)
+
+add_executable(test_physyn_hfn_scale test_physyn_hfn_scale.cpp)
+target_link_libraries(test_physyn_hfn_scale PRIVATE ecc_placeopt_core)
+set_target_properties(test_physyn_hfn_scale PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME physyn_hfn_scale COMMAND test_physyn_hfn_scale)
+add_test(NAME no_python_runtime_physyn_hfn_scale
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_physyn_hfn_scale>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

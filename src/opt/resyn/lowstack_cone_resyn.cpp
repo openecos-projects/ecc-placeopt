@@ -102,16 +102,16 @@ bool isProtectedHfnOrDrvRepeater(const ieco::DesignView& design, const ieco::Tim
     // Admit bounded-fanout shared repeaters (e.g., FO <= max(max_internal_fanout, 24))
     // so Dynamic PhySyn can split/absorb critical branches while keeping all external
     // side-load sinks preserved as explicit cone PO ports verified by CEC + OpenSTA!
+    const std::uint32_t branch_fo_cap =
+        (max_internal_fanout > 0u) ? std::max<std::uint32_t>(max_internal_fanout, 24u) : 24u;
     std::uint32_t fanout = 0u;
     for (ieco::PinId p : design.netPins(onet)) {
       if (design.isPinAlive(p) &&
           (design.pinIsIoPort(p) || design.pinDir(p) == ieco::PinDir::kInput)) {
-        ++fanout;
+        if (++fanout > branch_fo_cap) return true;
       }
     }
-    const std::uint32_t branch_fo_cap =
-        (max_internal_fanout > 0u) ? std::max<std::uint32_t>(max_internal_fanout, 24u) : 24u;
-    return (fanout == 0u || fanout > branch_fo_cap);
+    return (fanout == 0u);
   }
   const std::string_view name = design.instName(inst);
   if (name.rfind("midhfn", 0) == 0 || name.rfind("rd_buf", 0) == 0 ||
@@ -121,15 +121,18 @@ bool isProtectedHfnOrDrvRepeater(const ieco::DesignView& design, const ieco::Tim
   }
   std::size_t fanout = 0;
   for (ieco::PinId p : design.netPins(onet)) {
-    if (design.isPinAlive(p) && design.pinDir(p) == ieco::PinDir::kInput) ++fanout;
+    if (design.isPinAlive(p) && design.pinDir(p) == ieco::PinDir::kInput) {
+      if (++fanout >= 4u) return true;
+    }
   }
-  return fanout >= 4u;
+  return false;
 }
 
 bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& timing,
                         ieco::InstId inst, bool protect_arithmetic_atoms,
                         bool protect_hfn_repeaters, std::uint32_t max_internal_fanout = 0,
-                        bool allow_branch_aware_repeaters = false) {
+                        bool allow_branch_aware_repeaters = false,
+                        abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
   if (design.isInstProtected(inst)) return false;
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
@@ -139,6 +142,10 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
       timing.isMasterThreeState(mid)) {
     return false;
   }
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
   ieco::PinId out_pin = ieco::kInvalidId;
   uint32_t out_cnt = 0;
   uint32_t in_cnt = 0;
@@ -153,17 +160,19 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
     } else if (dir == ieco::PinDir::kInput) {
       ++in_cnt;
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (isNetProt(inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1u || in_cnt == 0u || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+  if (isNetProt(onet)) {
     return false;
   }
-  if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
+  const bool single_drv = prot_cache ? prot_cache->hasSingleDriver(design, timing, onet)
+                                     : (abc_bridge::countNetDrivers(design, onet) == 1u);
+  if (!single_drv) return false;
   const bool is_rep = timing.isMasterBuffer(mid) || timing.isMasterInverter(mid);
   const std::uint32_t eff_fo_cap =
       (allow_branch_aware_repeaters && is_rep && max_internal_fanout > 0u)
@@ -326,12 +335,13 @@ RepeaterBranchInfo classifyRepeaterBranch(const ieco::DesignView& design,
 
 bool isLowStackWindowGate(const ieco::DesignView& design, const ieco::TimingView& timing,
                           ieco::InstId inst, uint32_t max_internal_fanout,
-                          bool allow_branch_aware_repeaters) {
+                          bool allow_branch_aware_repeaters,
+                          abc_bridge::NetProtectionCache* prot_cache) {
   // Multi-output arithmetic cells (ADDF/ADDH/FA/HA) are already excluded by `out_cnt != 1u`
   // inside isEligibleCombInst; allow single-output XOR3/XNOR3 inside Phase 2 PhySyn cones
   // so drive-capped X4 parity chains (e.g. multiplier trees) can be decomposed when beneficial.
   return isEligibleCombInst(design, timing, inst, false, true, max_internal_fanout,
-                            allow_branch_aware_repeaters);
+                            allow_branch_aware_repeaters, prot_cache);
 }
 
 LowStackPhysicalLens captureLowStackPhysicalLens(
@@ -343,6 +353,11 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
   auto& timing = session.timing();
   timing.updateIncremental();
   timing.ensureRequiredsReady();
+
+  // Memoize net-level clock/inout/dont_touch/multi-driver protection across the entire
+  // read-only lens snapshot so mega-fanout broadcast nets (10k-300k sinks) are scanned
+  // once in O(F) rather than O(F^2) across every sink gate.
+  abc_bridge::NetProtectionCache prot_cache(design.numNetSlots());
 
   // 1. Capture post-HFN physical arrival, slew, and load-cap ceiling for every original net.
   constexpr auto late = ieco::CornerMode::kLate;
@@ -361,7 +376,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
     }
   }
   for (ieco::NetId n : orig_nets) {
-    if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, n)) continue;
+    if (prot_cache.isProtected(design, timing, n)) continue;
     const ieco::PinId drv = design.netDriverPin(n);
     if (drv != ieco::kInvalidId && design.isPinAlive(drv)) {
       const float ar = timing.pinArrival(drv, late, ieco::RiseFall::kRise);
@@ -392,6 +407,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
   //    and backward-collect Top-XX% critical ORIGINAL combinational gates ranked by physical slack!
   std::vector<ieco::InstId> live_comb;
   std::unordered_map<ieco::InstId, std::uint32_t> live_idx;
+  std::vector<uint8_t> is_elig_orig;
   std::size_t eligible_orig_total = 0;
   for (ieco::InstId inst = 0; inst < design.numInstSlots(); ++inst) {
     if (!design.isInstAlive(inst)) continue;
@@ -401,8 +417,12 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
     const std::uint32_t idx = static_cast<std::uint32_t>(live_comb.size());
     live_idx[inst] = idx;
     live_comb.push_back(inst);
-    if (orig_comb_insts.count(inst) > 0 &&
-        isEligibleCombInst(design, timing, inst, protect_arithmetic_atoms, false)) {
+    const bool elig =
+        (orig_comb_insts.count(inst) > 0) &&
+        isEligibleCombInst(design, timing, inst, protect_arithmetic_atoms, false, 0, false,
+                           &prot_cache);
+    is_elig_orig.push_back(elig ? 1u : 0u);
+    if (elig) {
       ++eligible_orig_total;
     }
   }
@@ -410,10 +430,9 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
   if (M == 0u || eligible_orig_total == 0u) return lens;
 
   if (scope == "full") {
-    for (ieco::InstId inst : orig_comb_insts) {
-      if (design.isInstAlive(inst) &&
-          isEligibleCombInst(design, timing, inst, protect_arithmetic_atoms, false)) {
-        lens.selected_insts.insert(inst);
+    for (std::uint32_t u = 0; u < M; ++u) {
+      if (is_elig_orig[u]) {
+        lens.selected_insts.insert(live_comb[u]);
       }
     }
     lens.valid = !lens.selected_insts.empty();
@@ -426,7 +445,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
     for (ieco::PinId p : design.instPins(inst)) {
       if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput) continue;
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (prot_cache.isProtected(design, timing, inet)) {
         continue;
       }
       const ieco::PinId drv = design.netDriverPin(inet);
@@ -476,8 +495,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
       const std::uint32_t cur = bq.front();
       bq.pop();
       const ieco::InstId cinst = live_comb[cur];
-      if (orig_comb_insts.count(cinst) > 0 &&
-          isEligibleCombInst(design, timing, cinst, protect_arithmetic_atoms, false)) {
+      if (is_elig_orig[cur]) {
         lens.selected_insts.insert(cinst);
       }
       for (std::uint32_t prev : rev_adj[cur]) {
@@ -552,6 +570,7 @@ LowStackConeResynResult runLowStackConeResyn(ieco::EcoSession& session,
   }
 
   // 1. Collect all alive combinational instances and mark eligible subset.
+  abc_bridge::NetProtectionCache prot_cache(design.numNetSlots());
   std::vector<ieco::InstId> all_comb;
   std::unordered_map<ieco::InstId, std::uint32_t> comb_idx;
   std::vector<uint8_t> is_eligible;
@@ -564,7 +583,8 @@ LowStackConeResynResult runLowStackConeResyn(ieco::EcoSession& session,
     comb_idx[inst] = idx;
     all_comb.push_back(inst);
     is_eligible.push_back(isEligibleCombInst(design, timing, inst, opts.protect_arithmetic_atoms,
-                                             opts.protect_hfn_repeaters, opts.max_internal_fanout)
+                                             opts.protect_hfn_repeaters, opts.max_internal_fanout,
+                                             false, &prot_cache)
                               ? 1u
                               : 0u);
   }
@@ -584,7 +604,7 @@ LowStackConeResynResult runLowStackConeResyn(ieco::EcoSession& session,
     for (ieco::PinId op : design.instPins(inst)) {
       if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
       const ieco::NetId onet = design.pinNet(op);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+      if (prot_cache.isProtected(design, timing, onet)) {
         continue;
       }
       for (ieco::PinId sp : design.netPins(onet)) {

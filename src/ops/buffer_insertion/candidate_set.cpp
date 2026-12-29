@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -222,23 +223,43 @@ std::vector<BufferCandidate> sample_net_candidates(
   return result;
 }
 
-/// _downstream_sink_pin_ids: sinks in the subtree of the split child.
-std::vector<int64_t> downstream_sinks(const RootedNet& net, int64_t child,
-                                      std::unordered_map<int64_t, std::vector<int64_t>>& cache) {
+/// _downstream_sink_pin_ids: sinks in the subtree of `child`, memoized bottom-up
+/// with a prebuilt `sink_set` hoisted once per net (zero per-call O(F) hash rebuilds).
+const std::vector<int64_t>& downstream_sinks(
+    const RootedNet& net, const std::unordered_set<int64_t>& sink_set, int64_t child,
+    std::unordered_map<int64_t, std::vector<int64_t>>& cache) {
   if (auto it = cache.find(child); it != cache.end()) return it->second;
-  const std::unordered_set<int64_t> sinks(net.sink_pin_ids.begin(), net.sink_pin_ids.end());
-  std::vector<int64_t> stack{child}, found;
-  std::unordered_set<int64_t> visited;
+  // Iterative post-order traversal computes every uncached descendant once.
+  std::vector<std::pair<int64_t, bool>> stack{{child, false}};
+  std::unordered_set<int64_t> active;
   while (!stack.empty()) {
-    const auto node = stack.back();
+    const auto [node, expanded] = stack.back();
     stack.pop_back();
-    if (!visited.insert(node).second) continue;
-    if (sinks.count(node)) found.push_back(node);
-    if (auto it = net.children.find(node); it != net.children.end()) stack.insert(stack.end(), it->second.begin(), it->second.end());
+    if (cache.count(node)) continue;
+    if (!expanded) {
+      if (!active.insert(node).second) continue;
+      stack.emplace_back(node, true);
+      if (auto cit = net.children.find(node); cit != net.children.end()) {
+        for (const auto ch : cit->second) {
+          if (!cache.count(ch)) stack.emplace_back(ch, false);
+        }
+      }
+    } else {
+      std::vector<int64_t> found;
+      if (sink_set.count(node)) found.push_back(node);
+      if (auto cit = net.children.find(node); cit != net.children.end()) {
+        for (const auto ch : cit->second) {
+          if (auto dit = cache.find(ch); dit != cache.end()) {
+            found.insert(found.end(), dit->second.begin(), dit->second.end());
+          }
+        }
+      }
+      std::sort(found.begin(), found.end());
+      found.erase(std::unique(found.begin(), found.end()), found.end());
+      cache.emplace(node, std::move(found));
+    }
   }
-  std::sort(found.begin(), found.end());
-  found.erase(std::unique(found.begin(), found.end()), found.end());
-  return cache[child] = found;
+  return cache.at(child);
 }
 
 // ---- pack_candidate_topology (segment_count_packer.cpp) ----------------
@@ -377,10 +398,22 @@ ExpandedPlan expand_candidate_plan(const NetPlan& original, const std::vector<co
   for (auto& [parent, edge_specs] : by_parent) {
     std::unordered_map<int64_t, std::vector<const BufferCandidate*>> by_child;
     for (const auto* spec : edge_specs) by_child[spec->child_node_id].push_back(spec);
+    auto& list = children.at(parent);
+    std::unordered_map<int64_t, size_t> child_pos;
+    if (by_child.size() > 4u && list.size() > 4u) {
+      child_pos.reserve(list.size() * 2u + 4u);
+      for (size_t i = 0; i < list.size(); ++i) child_pos.emplace(list[i], i);
+    }
     for (auto& [child, child_specs] : by_child) {
-      auto& list = children.at(parent);
-      auto child_it = std::find(list.begin(), list.end(), child);
-      if (child_it == list.end()) throw std::runtime_error("candidate segment edge is absent from topology");
+      size_t list_idx = list.size();
+      if (!child_pos.empty()) {
+        auto pit = child_pos.find(child);
+        if (pit != child_pos.end()) list_idx = pit->second;
+      } else {
+        auto child_it = std::find(list.begin(), list.end(), child);
+        if (child_it != list.end()) list_idx = static_cast<size_t>(child_it - list.begin());
+      }
+      if (list_idx >= list.size()) throw std::runtime_error("candidate segment edge is absent from topology");
       std::sort(child_specs.begin(), child_specs.end(), [](const auto* a, const auto* b) {
         return a->split_ratio != b->split_ratio ? a->split_ratio < b->split_ratio : a->candidate_id < b->candidate_id;
       });
@@ -396,7 +429,7 @@ ExpandedPlan expand_candidate_plan(const NetPlan& original, const std::vector<co
         node_cap[synthetic] = 0.0;
         node_of_candidate[spec->candidate_id] = synthetic;
       }
-      *child_it = split_nodes.front();
+      list[list_idx] = split_nodes.front();
       for (size_t i = 0; i < split_nodes.size(); ++i) children[split_nodes[i]] = {i + 1 < split_nodes.size() ? split_nodes[i + 1] : child};
       const auto [r, c] = edge_rc.at(child);
       double previous = 0.0;
@@ -614,6 +647,16 @@ CandidateSet build_candidate_set(const CandidateSetInputs& in) {
   if (in.dont_touch_net_ids) {
     for (const auto nid : *in.dont_touch_net_ids) excluded.insert(static_cast<int64_t>(nid));
   }
+  auto iequals_ascii = [](std::string_view a, std::string_view b) -> bool {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (std::toupper(static_cast<unsigned char>(a[i])) !=
+          static_cast<unsigned char>(b[i])) {
+        return false;
+      }
+    }
+    return true;
+  };
   auto has_inout_or_multi_driver = [&](int64_t net_id) -> bool {
     if (!in.pin_direct || !in.flat_net2pin || !in.flat_net2pin_start) return false;
     if (net_id < 0 || static_cast<size_t>(net_id + 1) >= in.flat_net2pin_start->size()) return false;
@@ -623,15 +666,22 @@ CandidateSet build_candidate_set(const CandidateSetInputs& in) {
     for (auto idx = begin; idx < end; ++idx) {
       const auto pid = (*in.flat_net2pin)[idx];
       if (pid < 0 || static_cast<size_t>(pid) >= in.pin_direct->size()) continue;
-      std::string dir = (*in.pin_direct)[static_cast<size_t>(pid)];
-      for (char& ch : dir) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-      if (dir == "INOUT" || dir == "TRISTATE" || dir == "OUTPUT_TRISTATE") return true;
-      if (dir == "OUTPUT") {
+      const std::string_view dir = (*in.pin_direct)[static_cast<size_t>(pid)];
+      if (iequals_ascii(dir, "INOUT") || iequals_ascii(dir, "TRISTATE") ||
+          iequals_ascii(dir, "OUTPUT_TRISTATE")) {
+        return true;
+      }
+      if (iequals_ascii(dir, "OUTPUT")) {
         if (++out_cnt > 1) return true;
       }
     }
     return false;
   };
+  // Bound eager per-candidate downstream sink materialization to moderate fanout (<= 128 sinks):
+  // on high-fanout nets (e.g., 20k-265k sinks on spine Steiner trees), eager materialization
+  // requires O(F^2) time and multi-GB memory; build_buffer_commit_request resolves active
+  // high-fanout candidates lazily from `CandidateSet::packed` in O(|subtree|).
+  constexpr size_t kMaxEagerDownstreamFanout = 128u;
   CandidateSet set;
   const int64_t num_nets = static_cast<int64_t>(in.flat_net2pin_start->size()) - 1;
   std::vector<int64_t> net_index_of_candidate;
@@ -642,7 +692,13 @@ CandidateSet build_candidate_set(const CandidateSetInputs& in) {
     if (!native_net_accepted(live, in, net_id)) continue;
     auto local = sample_net_candidates(net, in.max_candidates_per_segment, in.candidate_site_policy);
     if (local.empty()) continue;
+    const bool eager_downstream = (net.sink_pin_ids.size() <= kMaxEagerDownstreamFanout);
+    std::unordered_set<int64_t> sink_set;
     std::unordered_map<int64_t, std::vector<int64_t>> downstream_cache;
+    if (eager_downstream) {
+      sink_set.reserve(net.sink_pin_ids.size() * 2u + 4u);
+      sink_set.insert(net.sink_pin_ids.begin(), net.sink_pin_ids.end());
+    }
     const int64_t net_row = static_cast<int64_t>(set.nets.size());
     set.nets.push_back({net_id, (*in.net_names)[net_id], net.driver_pin_id, (*in.pin_names)[net.driver_pin_id]});
     for (auto& candidate : local) {
@@ -650,7 +706,10 @@ CandidateSet build_candidate_set(const CandidateSetInputs& in) {
       // _bounded_candidates: segment candidates take decreasing synthetic ids.
       candidate.synthetic_node_id = -1 - candidate.candidate_id;
       candidate.tree_depth = net.depth.at(candidate.parent_node_id);
-      candidate.downstream_pin_ids = downstream_sinks(net, candidate.child_node_id, downstream_cache);
+      if (eager_downstream) {
+        candidate.downstream_pin_ids =
+            downstream_sinks(net, sink_set, candidate.child_node_id, downstream_cache);
+      }
       set.candidates.push_back(std::move(candidate));
       net_index_of_candidate.push_back(net_row);
     }

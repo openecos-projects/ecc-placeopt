@@ -957,15 +957,15 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
       if (in_net == ieco::kInvalidId || out_net == ieco::kInvalidId || in_net == out_net) {
         continue;
       }
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, in_net) ||
-          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net) ||
-          netHasIoPort(in_net) || netHasIoPort(out_net)) {
-        ++po_bufs_retained;
-        continue;
-      }
       const bool is_iface_in = (pi_net_set.count(in_net) > 0u || po_net_set.count(in_net) > 0u);
       const bool is_iface_out = (po_net_set.count(out_net) > 0u || pi_net_set.count(out_net) > 0u);
       if (is_iface_in || is_iface_out) {
+        ++po_bufs_retained;
+        continue;
+      }
+      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, in_net) ||
+          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net) ||
+          netHasIoPort(in_net) || netHasIoPort(out_net)) {
         ++po_bufs_retained;
         continue;
       }

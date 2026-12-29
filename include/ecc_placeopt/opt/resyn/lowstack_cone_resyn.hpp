@@ -14,6 +14,10 @@
 
 #include "ieco/eco_session.hpp"
 
+namespace ecc_placeopt::abc_bridge {
+class NetProtectionCache;
+}
+
 namespace ecc_placeopt::opt {
 
 /// Physical timing snapshot taken with HFN and temporary RD both present.
@@ -57,7 +61,8 @@ RepeaterBranchInfo classifyRepeaterBranch(const ieco::DesignView& design,
 /// split/absorb critical branches while preserving side-load fanouts as cone POs.
 bool isLowStackWindowGate(const ieco::DesignView& design, const ieco::TimingView& timing,
                           ieco::InstId inst, uint32_t max_internal_fanout,
-                          bool allow_branch_aware_repeaters = false);
+                          bool allow_branch_aware_repeaters = false,
+                          abc_bridge::NetProtectionCache* prot_cache = nullptr);
 
 struct LowStackConeResynOptions {
   std::string scope = "top30";  // "top30" (backward-closed critical cones) or "full"

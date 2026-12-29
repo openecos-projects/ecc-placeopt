@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ecc_placeopt::ops {
 namespace {
@@ -143,22 +144,88 @@ BufferCommitRequest build_buffer_commit_request(
               "buffer commit candidate id shape mismatch");
   const auto ids = candidate_ids.detach().to(torch::kCPU, torch::kLong).contiguous();
   const auto activation = state.activation.detach().cpu();
-  const auto active = activation.sum(1) == 1.;
+  const auto active = (activation.sum(1) == 1.).contiguous();
+  const auto cand_net_idx =
+      candidates.candidate_net_index.detach().to(torch::kCPU, torch::kLong).contiguous();
+  const int64_t* ids_ptr = ids.data_ptr<int64_t>();
+  const bool* active_ptr = active.data_ptr<bool>();
+  const int64_t* cand_net_idx_ptr = cand_net_idx.data_ptr<int64_t>();
+
   std::unordered_map<int64_t, size_t> candidate_row;
+  candidate_row.reserve(candidates.candidates.size() * 2u + 4u);
   for (size_t row = 0; row < candidates.candidates.size(); ++row) {
     candidate_row.emplace(candidates.candidates[row].candidate_id, row);
   }
+
+  // Lazy resolver for high-fanout candidates whose `downstream_pin_ids` were deferred
+  // during `build_candidate_set` to prevent O(F^2) time and multi-GB RAM blowups.
+  bool packed_ready = false;
+  torch::Tensor p_edge_start, p_flat_pin_to, p_cand_node, p_sink_node, p_sink_pin;
+  const int64_t* p_edge_start_ptr = nullptr;
+  const int64_t* p_flat_pin_to_ptr = nullptr;
+  const int64_t* p_cand_node_ptr = nullptr;
+  int64_t p_node_count = 0;
+  std::unordered_map<int64_t, std::vector<int64_t>> p_sinks_by_node;
+  auto resolve_packed_downstream = [&](int64_t cand_id) -> std::vector<int64_t> {
+    if (!packed_ready) {
+      const auto& pk = candidates.packed;
+      TORCH_CHECK(pk.edge_start.defined() && pk.flat_pin_to.defined() &&
+                      pk.candidate_node_id.defined() && pk.sink_node_id.defined() &&
+                      pk.sink_pin_id.defined(),
+                  "active candidate has deferred downstream pins but packed topology is unavailable");
+      p_edge_start = pk.edge_start.detach().to(torch::kCPU, torch::kLong).contiguous();
+      p_flat_pin_to = pk.flat_pin_to.detach().to(torch::kCPU, torch::kLong).contiguous();
+      p_cand_node = pk.candidate_node_id.detach().to(torch::kCPU, torch::kLong).contiguous();
+      p_sink_node = pk.sink_node_id.detach().to(torch::kCPU, torch::kLong).contiguous();
+      p_sink_pin = pk.sink_pin_id.detach().to(torch::kCPU, torch::kLong).contiguous();
+      p_edge_start_ptr = p_edge_start.data_ptr<int64_t>();
+      p_flat_pin_to_ptr = p_flat_pin_to.data_ptr<int64_t>();
+      p_cand_node_ptr = p_cand_node.data_ptr<int64_t>();
+      p_node_count = p_edge_start.numel() - 1;
+      const int64_t* sn_ptr = p_sink_node.data_ptr<int64_t>();
+      const int64_t* sp_ptr = p_sink_pin.data_ptr<int64_t>();
+      p_sinks_by_node.reserve(static_cast<size_t>(p_sink_node.numel()) * 2u + 4u);
+      for (int64_t i = 0; i < p_sink_node.numel(); ++i) {
+        p_sinks_by_node[sn_ptr[i]].push_back(sp_ptr[i]);
+      }
+      packed_ready = true;
+    }
+    TORCH_CHECK(cand_id >= 0 && cand_id < p_cand_node.numel(),
+                "active candidate id out of packed candidate_node_id range");
+    const int64_t root = p_cand_node_ptr[cand_id];
+    std::vector<int64_t> found;
+    if (root < 0 || root >= p_node_count) return found;
+    std::vector<int64_t> stack{root};
+    std::unordered_set<int64_t> visited;
+    while (!stack.empty()) {
+      const int64_t u = stack.back();
+      stack.pop_back();
+      if (!visited.insert(u).second) continue;
+      if (auto sit = p_sinks_by_node.find(u); sit != p_sinks_by_node.end()) {
+        found.insert(found.end(), sit->second.begin(), sit->second.end());
+      }
+      if (u >= 0 && u < p_node_count) {
+        const int64_t eb = p_edge_start_ptr[u];
+        const int64_t ee = p_edge_start_ptr[u + 1];
+        for (int64_t e = eb; e < ee; ++e) stack.push_back(p_flat_pin_to_ptr[e]);
+      }
+    }
+    std::sort(found.begin(), found.end());
+    found.erase(std::unique(found.begin(), found.end()), found.end());
+    return found;
+  };
+
   BufferCommitRequest request;
   request.iteration = iteration;
   request.reason = reason;
   request.commit_enabled = commit_enabled;
   for (int64_t row = 0; row < ids.numel(); ++row) {
-    if (!active[row].item<bool>()) continue;
-    const auto id = ids[row].item<int64_t>();
+    if (!active_ptr[row]) continue;
+    const auto id = ids_ptr[row];
     const auto candidate_it = candidate_row.find(id);
     TORCH_CHECK(candidate_it != candidate_row.end(), "active candidate id is absent from CandidateSet");
     const auto& candidate = candidates.candidates[candidate_it->second];
-    const auto net_index = candidates.candidate_net_index.index({static_cast<int64_t>(candidate_it->second)}).item<int64_t>();
+    const auto net_index = cand_net_idx_ptr[candidate_it->second];
     TORCH_CHECK(net_index >= 0 && net_index < static_cast<int64_t>(candidates.nets.size()),
                 "active candidate compact net index is out of range");
     const auto& net = candidates.nets[static_cast<size_t>(net_index)];
@@ -177,7 +244,18 @@ BufferCommitRequest build_buffer_commit_request(
     action.segment_parent_node_id = static_cast<int32_t>(candidate.parent_node_id);
     action.segment_child_node_id = static_cast<int32_t>(candidate.child_node_id);
     action.segment_split_ratio = candidate.split_ratio;
-    for (const auto pin : candidate.downstream_pin_ids) action.load_pin_names.push_back(pin_name(pin_names, pin));
+    if (!candidate.downstream_pin_ids.empty()) {
+      action.load_pin_names.reserve(candidate.downstream_pin_ids.size());
+      for (const auto pin : candidate.downstream_pin_ids) {
+        action.load_pin_names.push_back(pin_name(pin_names, pin));
+      }
+    } else {
+      const auto resolved = resolve_packed_downstream(candidate.candidate_id);
+      action.load_pin_names.reserve(resolved.size());
+      for (const auto pin : resolved) {
+        action.load_pin_names.push_back(pin_name(pin_names, pin));
+      }
+    }
     TORCH_CHECK(!action.load_pin_names.empty(), "active candidate has no downstream load pins");
     request.actions.push_back(std::move(action));
   }

@@ -54,11 +54,18 @@ double shortWireSlopeSecPerUm(const analysis::TechDesignScale& scale, double ref
 struct WindowObstacleProjector {
   ieco::BoxDbu core;
   std::vector<ieco::BoxDbu> obstacles;
+  static constexpr int32_t kGridN = 64;
+  int64_t bin_w_ = 1;
+  int64_t bin_h_ = 1;
+  std::vector<std::vector<uint32_t>> grid_;
+  std::vector<uint32_t> large_obstacles_;
 
   void build(const ieco::DesignView& design) {
     core = design.coreBox();
     if (!core.valid()) core = design.dieBox();
     obstacles.clear();
+    grid_.clear();
+    large_obstacles_.clear();
     const uint32_t ni = design.numInstSlots();
     for (ieco::InstId id = 0; id < ni; ++id) {
       if (!design.isInstAlive(id)) continue;
@@ -76,6 +83,32 @@ struct WindowObstacleProjector {
     for (const auto& blk : design.placementBlockages()) {
       if (blk.valid()) obstacles.push_back(blk);
     }
+    if (core.valid() && obstacles.size() > 32u) {
+      bin_w_ = std::max<int64_t>(1, (static_cast<int64_t>(core.xh) - core.xl + kGridN - 1) / kGridN);
+      bin_h_ = std::max<int64_t>(1, (static_cast<int64_t>(core.yh) - core.yl + kGridN - 1) / kGridN);
+      grid_.resize(static_cast<size_t>(kGridN) * static_cast<size_t>(kGridN));
+      for (uint32_t oi = 0; oi < static_cast<uint32_t>(obstacles.size()); ++oi) {
+        const auto& ob = obstacles[oi];
+        const int32_t bx0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.xl) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t bx1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.xh) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t by0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.yl) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int32_t by1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(ob.yh) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int64_t span_bins = static_cast<int64_t>(bx1 - bx0 + 1) * static_cast<int64_t>(by1 - by0 + 1);
+        if (span_bins > 16) {
+          large_obstacles_.push_back(oi);
+        } else {
+          for (int32_t by = by0; by <= by1; ++by) {
+            for (int32_t bx = bx0; bx <= bx1; ++bx) {
+              grid_[static_cast<size_t>(by) * kGridN + static_cast<size_t>(bx)].push_back(oi);
+            }
+          }
+        }
+      }
+    }
   }
 
   ieco::PointDbu project(ieco::PointDbu p, int32_t cell_w, int32_t cell_h) const {
@@ -87,33 +120,59 @@ struct WindowObstacleProjector {
       q.y = std::clamp(q.y, core.yl, max_y);
       return q;
     };
-    p = clampCore(p);
-    for (int pass = 0; pass < 3; ++pass) {
-      bool moved = false;
-      for (const auto& ob : obstacles) {
-        const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
-        const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
-        if (pxh > ob.xl && p.x < ob.xh && pyh > ob.yl && p.y < ob.yh) {
-          const std::array<ieco::PointDbu, 4> cands = {{
-              clampCore({ob.xl - cell_w, p.y}),
-              clampCore({ob.xh, p.y}),
-              clampCore({p.x, ob.yl - cell_h}),
-              clampCore({p.x, ob.yh}),
-          }};
-          int64_t best_d = std::numeric_limits<int64_t>::max();
-          ieco::PointDbu best_p = p;
-          for (const auto& c : cands) {
-            const int64_t d = distManhattanDbu(c, p);
-            if (d < best_d) {
-              best_d = d;
-              best_p = c;
-            }
-          }
-          if (best_p != p) {
-            p = best_p;
-            moved = true;
+    auto applyObstacle = [&](const ieco::BoxDbu& ob, bool& moved) {
+      const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
+      const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
+      if (pxh > ob.xl && p.x < ob.xh && pyh > ob.yl && p.y < ob.yh) {
+        const std::array<ieco::PointDbu, 4> cands = {{
+            clampCore({ob.xl - cell_w, p.y}),
+            clampCore({ob.xh, p.y}),
+            clampCore({p.x, ob.yl - cell_h}),
+            clampCore({p.x, ob.yh}),
+        }};
+        int64_t best_d = std::numeric_limits<int64_t>::max();
+        ieco::PointDbu best_p = p;
+        for (const auto& c : cands) {
+          const int64_t d = distManhattanDbu(c, p);
+          if (d < best_d) {
+            best_d = d;
+            best_p = c;
           }
         }
+        if (best_p != p) {
+          p = best_p;
+          moved = true;
+        }
+      }
+    };
+    p = clampCore(p);
+    std::vector<uint32_t> cand_obs;
+    for (int pass = 0; pass < 3; ++pass) {
+      bool moved = false;
+      if (grid_.empty()) {
+        for (const auto& ob : obstacles) applyObstacle(ob, moved);
+      } else {
+        cand_obs.clear();
+        for (uint32_t oi : large_obstacles_) cand_obs.push_back(oi);
+        const int32_t pxh = p.x + std::max<int32_t>(1, cell_w);
+        const int32_t pyh = p.y + std::max<int32_t>(1, cell_h);
+        const int32_t bx0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(p.x) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t bx1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(pxh) - core.xl) / bin_w_, 0, kGridN - 1));
+        const int32_t by0 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(p.y) - core.yl) / bin_h_, 0, kGridN - 1));
+        const int32_t by1 = static_cast<int32_t>(
+            std::clamp<int64_t>((static_cast<int64_t>(pyh) - core.yl) / bin_h_, 0, kGridN - 1));
+        for (int32_t by = by0; by <= by1; ++by) {
+          for (int32_t bx = bx0; bx <= bx1; ++bx) {
+            const auto& cell = grid_[static_cast<size_t>(by) * kGridN + static_cast<size_t>(bx)];
+            cand_obs.insert(cand_obs.end(), cell.begin(), cell.end());
+          }
+        }
+        std::sort(cand_obs.begin(), cand_obs.end());
+        cand_obs.erase(std::unique(cand_obs.begin(), cand_obs.end()), cand_obs.end());
+        for (uint32_t oi : cand_obs) applyObstacle(obstacles[oi], moved);
       }
       if (!moved) break;
     }
@@ -123,7 +182,8 @@ struct WindowObstacleProjector {
 
 // Single shared eligibility predicate used identically across M, F, T, witnesses, and closure.
 bool isWindowEligibleInst(const ieco::DesignView& design, const ieco::TimingView& timing,
-                          ieco::InstId inst) {
+                          ieco::InstId inst,
+                          abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
   if (design.isInstProtected(inst)) return false;
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
@@ -137,6 +197,10 @@ bool isWindowEligibleInst(const ieco::DesignView& design, const ieco::TimingView
                                          /*protect_buf=*/true)) {
     return false;
   }
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
 
   ieco::PinId out_pin = ieco::kInvalidId;
   int out_cnt = 0;
@@ -150,17 +214,19 @@ bool isWindowEligibleInst(const ieco::DesignView& design, const ieco::TimingView
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (isNetProt(inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+  if (isNetProt(onet)) {
     return false;
   }
-  if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
+  const bool single_drv = prot_cache ? prot_cache->hasSingleDriver(design, timing, onet)
+                                     : (abc_bridge::countNetDrivers(design, onet) == 1u);
+  if (!single_drv) return false;
   const auto rpn = timing.masterOutputFunction(mid, design.pinTermName(out_pin));
   return abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
@@ -337,7 +403,8 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
                                                      ieco::InstId pivot_inst,
                                                      const CompactWindowOptions& opts) {
   CompactWindowResult res;
-  if (!isWindowEligibleInst(design, timing, pivot_inst)) {
+  abc_bridge::NetProtectionCache local_prot_cache;
+  if (!isWindowEligibleInst(design, timing, pivot_inst, &local_prot_cache)) {
     res.reject_reason = "ineligible_pivot";
     return res;
   }
@@ -359,7 +426,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
         const ieco::PinId drv = design.netDriverPin(inet);
         if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) continue;
         const ieco::InstId di = design.pinInst(drv);
-        if (M.count(di) || !isWindowEligibleInst(design, timing, di)) continue;
+        if (M.count(di) || !isWindowEligibleInst(design, timing, di, &local_prot_cache)) continue;
         // Exclusive fanin check: every alive consumer of `inet` must already lie in M
         bool exclusive = true;
         for (ieco::PinId np : design.netPins(inet)) {
@@ -414,7 +481,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
         if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) continue;
         const ieco::InstId di = design.pinInst(drv);
         if (F.count(di)) continue;
-        if (!isWindowEligibleInst(design, timing, di) || !withinRadius(di)) continue;
+        if (!withinRadius(di) || !isWindowEligibleInst(design, timing, di, &local_prot_cache)) continue;
         if (F.size() >= opts.max_tfi_gates) break;
         F.insert(di);
         f_hop[di] = h + 1;
@@ -460,7 +527,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
         }
         const ieco::InstId ci = design.pinInst(np);
         if (ci == pivot_inst || F.count(ci)) continue;
-        if (!isWindowEligibleInst(design, timing, ci) || !withinRadius(ci)) continue;
+        if (!withinRadius(ci) || !isWindowEligibleInst(design, timing, ci, &local_prot_cache)) continue;
         t_parents_from_pivot[ci].push_back(u);
         if (!T.count(ci)) {
           if (T.size() >= opts.max_tfo_gates) break;
@@ -500,7 +567,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
           continue;
         }
         if (di != ieco::kInvalidId && !next_to_t.count(di) &&
-            isWindowEligibleInst(design, timing, di) && withinRadius(di)) {
+            withinRadius(di) && isWindowEligibleInst(design, timing, di, &local_prot_cache)) {
           next_to_t[di] = t_node;
           bq.push({di, 1});
         }
@@ -525,7 +592,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
             continue;
           }
           if (di != ieco::kInvalidId && !next_to_t.count(di) &&
-              isWindowEligibleInst(design, timing, di) && withinRadius(di)) {
+              withinRadius(di) && isWindowEligibleInst(design, timing, di, &local_prot_cache)) {
             next_to_t[di] = u;
             bq.push({di, depth + 1});
           }
@@ -681,7 +748,7 @@ CompactWindowResult extractCompactReconvergentWindow(const ieco::DesignView& des
           }
           const ieco::InstId ci = design.pinInst(np);
           if (W.count(ci) || fwd_ext.count(ci)) continue;
-          if (!isWindowEligibleInst(design, timing, ci)) continue;
+          if (!isWindowEligibleInst(design, timing, ci, &local_prot_cache)) continue;
           fwd_ext.insert(ci);
           const ieco::NetId onet = instOutputNet(design, ci);
           if (onet != ieco::kInvalidId && visited_n.insert(onet).second) fq.push(onet);
@@ -1002,8 +1069,12 @@ LocalWindowResynResult runLocalWindowResyn(analysis::LocalConeEvaluator& eval,
       double score;
     };
     std::vector<PivotTask> pivots;
+    abc_bridge::NetProtectionCache round_prot_cache;
     for (const auto& [id, p] : electrical) {
-      if (tried_pivots.count(id) || !isWindowEligibleInst(design, timing, id)) continue;
+      if (tried_pivots.count(id) ||
+          !isWindowEligibleInst(design, timing, id, &round_prot_cache)) {
+        continue;
+      }
       const auto* ci = candidates.info(design.instMaster(id));
       if (!ci) continue;
       // Intrinsic logic depth matters for light-load parity / MUX paths too.

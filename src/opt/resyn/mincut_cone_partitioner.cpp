@@ -116,7 +116,8 @@ class DinicGraph {
 // =============================================================================
 
 bool isPartitionEligibleInst(const ieco::DesignView& design, const ieco::TimingView& timing,
-                             ieco::InstId inst, bool allow_removable_hfn = true) {
+                             ieco::InstId inst, bool allow_removable_hfn = true,
+                             abc_bridge::NetProtectionCache* prot_cache = nullptr) {
   if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) return false;
   if (design.isInstProtected(inst)) return false;
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
@@ -131,6 +132,10 @@ bool isPartitionEligibleInst(const ieco::DesignView& design, const ieco::TimingV
                                          /*protect_buf=*/true)) {
     return false;
   }
+  auto isNetProt = [&](ieco::NetId nid) {
+    return prot_cache ? prot_cache->isProtected(design, timing, nid)
+                      : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
+  };
 
   ieco::PinId out_pin = ieco::kInvalidId;
   int out_cnt = 0;
@@ -144,17 +149,19 @@ bool isPartitionEligibleInst(const ieco::DesignView& design, const ieco::TimingV
       ++out_cnt;
     } else if (dir == ieco::PinDir::kInput) {
       const ieco::NetId inet = design.pinNet(p);
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, inet)) {
+      if (isNetProt(inet)) {
         return false;
       }
     }
   }
   if (out_cnt != 1 || out_pin == ieco::kInvalidId) return false;
   const ieco::NetId onet = design.pinNet(out_pin);
-  if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, onet)) {
+  if (isNetProt(onet)) {
     return false;
   }
-  if (abc_bridge::countNetDrivers(design, onet) != 1u) return false;
+  const bool single_drv = prot_cache ? prot_cache->hasSingleDriver(design, timing, onet)
+                                     : (abc_bridge::countNetDrivers(design, onet) == 1u);
+  if (!single_drv) return false;
   const auto rpn = timing.masterOutputFunction(mid, design.pinTermName(out_pin));
   return abc_bridge::allConnectedInputsCoveredByRpn(design, inst, rpn);
 }
@@ -900,6 +907,7 @@ MinCutPartitionSummary partitionCriticalConesForMidplace(const ieco::DesignView&
   const double eps_s = eps_ps * 1e-12;
 
   // Step B1.1: Build endpoint-conditioned epsilon-critical DAG G_eps over top violating endpoints
+  abc_bridge::NetProtectionCache part_prot_cache;
   std::unordered_set<ieco::InstId> G_eps;
   std::unordered_map<ieco::InstId, double> inst_urgency;
   std::vector<ieco::PinId> top_eps;
@@ -916,7 +924,7 @@ MinCutPartitionSummary partitionCriticalConesForMidplace(const ieco::DesignView&
       if (arc.is_wire || arc.is_clock_to_q) continue;
       const ieco::InstId iid = design.pinInst(arc.to);
       if (iid != ieco::kInvalidId && iid == design.pinInst(arc.from) &&
-          isPartitionEligibleInst(design, timing, iid)) {
+          isPartitionEligibleInst(design, timing, iid, true, &part_prot_cache)) {
         G_eps.insert(iid);
         const double urg = std::max(0.0, -p.slack_s) / std::max(1e-12, -worst_wns_s);
         inst_urgency[iid] = std::max(inst_urgency[iid], urg);
@@ -960,7 +968,7 @@ MinCutPartitionSummary partitionCriticalConesForMidplace(const ieco::DesignView&
 
         const ieco::InstId ui = design.pinInst(fa.from_pin);
         if (ui != ieco::kInvalidId && !design.pinIsIoPort(fa.from_pin)) {
-          if (isPartitionEligibleInst(design, timing, ui)) {
+          if (isPartitionEligibleInst(design, timing, ui, true, &part_prot_cache)) {
             G_eps.insert(ui);
             const double urg = std::clamp(1.0 - margin / std::max(1e-12, eps_s), 0.1, 1.0);
             inst_urgency[ui] = std::max(inst_urgency[ui], urg);
@@ -1020,7 +1028,8 @@ MinCutPartitionSummary partitionCriticalConesForMidplace(const ieco::DesignView&
       if (arc.is_wire || arc.is_clock_to_q) continue;
       const ieco::InstId iid = design.pinInst(arc.to);
       if (iid == ieco::kInvalidId || iid != design.pinInst(arc.from) ||
-          !isPartitionEligibleInst(design, timing, iid) || reserved_insts.count(iid)) {
+          !isPartitionEligibleInst(design, timing, iid, true, &part_prot_cache) ||
+          reserved_insts.count(iid)) {
         if (!cur_seg.empty()) {
           segs.push_back(std::move(cur_seg));
           cur_seg.clear();

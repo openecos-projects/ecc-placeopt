@@ -8,6 +8,7 @@
  */
 
 #include "dct/src/dct2_fft2.h"
+#include "dct/src/dct2_fft2_odd.h"
 
 DREAMPLACE_BEGIN_NAMESPACE
 
@@ -25,8 +26,13 @@ void dct2_fft2_forward(at::Tensor x, at::Tensor expkM, at::Tensor expkN,
   CHECK_CONTIGUOUS(out);
   CHECK_CONTIGUOUS(buf);
 
-  auto N = x.size(-1);
-  auto M = x.numel() / N;
+  detail::validate_dct2_fft2_inputs(x, expkM, expkN, out, buf);
+  auto M = x.size(0);
+  auto N = x.size(1);
+  if ((M & 1) != 0 || (N & 1) != 0) {
+    out.copy_(detail::dct2_separable_2n(x, expkM, expkN));
+    return;
+  }
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(x, "dct2_fft2_forward", [&] {
     dct2dPreprocessCpuLauncher<scalar_t>(
@@ -57,8 +63,13 @@ void idct2_fft2_forward(at::Tensor x, at::Tensor expkM, at::Tensor expkN,
   CHECK_CONTIGUOUS(out);
   CHECK_CONTIGUOUS(buf);
 
-  auto N = x.size(-1);
-  auto M = x.numel() / N;
+  detail::validate_dct2_fft2_inputs(x, expkM, expkN, out, buf);
+  auto M = x.size(0);
+  auto N = x.size(1);
+  if ((M & 1) != 0 || (N & 1) != 0) {
+    out.copy_(detail::idct2_separable_2n(x, expkM, expkN));
+    return;
+  }
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(x, "idct2_fft2_forward", [&] {
     idct2_fft2PreprocessCpuLauncher<scalar_t>(
@@ -89,8 +100,13 @@ void idct_idxst_forward(at::Tensor x, at::Tensor expkM, at::Tensor expkN,
   CHECK_CONTIGUOUS(out);
   CHECK_CONTIGUOUS(buf);
 
-  auto N = x.size(-1);
-  auto M = x.numel() / N;
+  detail::validate_dct2_fft2_inputs(x, expkM, expkN, out, buf);
+  auto M = x.size(0);
+  auto N = x.size(1);
+  if ((M & 1) != 0 || (N & 1) != 0) {
+    out.copy_(detail::idct_idxst_separable_2n(x, expkM, expkN));
+    return;
+  }
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(x, "idct_idxst_forward", [&] {
     idct_idxstPreprocessCpuLauncher<scalar_t>(
@@ -121,8 +137,13 @@ void idxst_idct_forward(at::Tensor x, at::Tensor expkM, at::Tensor expkN,
   CHECK_CONTIGUOUS(out);
   CHECK_CONTIGUOUS(buf);
 
-  auto N = x.size(-1);
-  auto M = x.numel() / N;
+  detail::validate_dct2_fft2_inputs(x, expkM, expkN, out, buf);
+  auto M = x.size(0);
+  auto N = x.size(1);
+  if ((M & 1) != 0 || (N & 1) != 0) {
+    out.copy_(detail::idxst_idct_separable_2n(x, expkM, expkN));
+    return;
+  }
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(x, "idxst_idct_forward", [&] {
     idxst_idctPreprocessCpuLauncher<scalar_t>(

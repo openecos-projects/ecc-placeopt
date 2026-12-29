@@ -424,10 +424,50 @@ Params::Json MidplaceSchedule::restore_inflated_geometry(NonLinearPlace& placer,
   if (restored == 0) return {{"restored_inflated_nodes", 0}};
 
   auto active_idx = idx.index({active});
+  auto ow_active = ow.index({active});
+  auto oh_active = oh.index({active});
   auto nw_active = nw.index({active});
   auto nh_active = nh.index({active});
-  auto dx = (nw_active - ow.index({active})) * 0.5;
-  auto dy = (nh_active - oh.index({active})) * 0.5;
+
+  // Scale down restored inflation bloat proportionally when midplace ECO area
+  // growth leaves insufficient headroom under 0.988 * capacity so warm-restart
+  // never exceeds die capacity.
+  double bloat_scale = 1.0;
+  const auto cur_w = dc.geom.node_size_x.index({active_idx}).to(torch::kDouble);
+  const auto cur_h = dc.geom.node_size_y.index({active_idx}).to(torch::kDouble);
+  const double cur_active_area = (cur_w * cur_h).sum().item<double>();
+  const double base_active_area = (ow_active * oh_active).sum().item<double>();
+  const double req_active_area = (nw_active * nh_active).sum().item<double>();
+  const double base_movable = before.movable - cur_active_area + base_active_area;
+  const double projected_movable = before.movable - cur_active_area + req_active_area;
+  const double safe_movable_cap = 0.988 * before.capacity;
+  if (projected_movable > safe_movable_cap) {
+    const double allowed_bloat = std::max(0.0, safe_movable_cap - base_movable);
+    if (allowed_bloat <= 1e-12) {
+      return {{"restored_inflated_nodes", 0}, {"bloat_scale", 0.0}};
+    }
+    auto dw = nw_active - ow_active;
+    auto dh = nh_active - oh_active;
+    const double b_coef = (ow_active * dh + oh_active * dw).sum().item<double>();
+    const double c_coef = (dw * dh).sum().item<double>();
+    if (c_coef > 1e-18) {
+      const double disc = std::max(0.0, b_coef * b_coef + 4.0 * c_coef * allowed_bloat);
+      bloat_scale = (2.0 * allowed_bloat) / (b_coef + std::sqrt(disc));
+    } else if (b_coef > 1e-18) {
+      bloat_scale = allowed_bloat / b_coef;
+    } else {
+      bloat_scale = 0.0;
+    }
+    bloat_scale = std::clamp(bloat_scale * 0.9999, 0.0, 1.0);
+    if (bloat_scale <= 1e-12) {
+      return {{"restored_inflated_nodes", 0}, {"bloat_scale", 0.0}};
+    }
+    nw_active = ow_active + dw * bloat_scale;
+    nh_active = oh_active + dh * bloat_scale;
+  }
+
+  auto dx = (nw_active - ow_active) * 0.5;
+  auto dy = (nh_active - oh_active) * 0.5;
 
   auto pos = placer.pos;
   dc.geom.node_size_x.index_put_({active_idx}, nw_active.to(dc.geom.node_size_x.scalar_type()));
@@ -464,14 +504,17 @@ Params::Json MidplaceSchedule::restore_inflated_geometry(NonLinearPlace& placer,
         dc.geom.original_pin_offset_y.index({pins}) + dy.index({node_offsets}).to(dc.geom.pin_offset_y.scalar_type()));
   }
 
-  dc.geom.node_areas.copy_(dc.geom.node_size_x * dc.geom.node_size_y);
   const auto after = capture_area(dc, placedb, 0.0, before.capacity);
   if (!after.fits()) {
     throw std::invalid_argument("combined movable footprint exceeds placement capacity");
   }
-  placedb.total_movable_node_area = after.movable;
-  placedb.total_filler_node_area = after.filler;
-  dc.geom.target_density.clamp_min_(after.density());
+  const double filler = rescale_filler_nodes(
+      before, after.movable, dc.geom, pos, placedb.num_filler_nodes);
+  const AreaState published{after.movable, filler, before.capacity};
+  dc.geom.node_areas.copy_(dc.geom.node_size_x * dc.geom.node_size_y);
+  placedb.total_movable_node_area = published.movable;
+  placedb.total_filler_node_area = published.filler;
+  dc.geom.target_density.clamp_min_(std::min(1.0, published.density()));
   dc.geom.sorted_node_map.copy_(torch::argsort(dc.geom.node_size_x.slice(0, 0, count)).to(torch::kInt32));
   {
     const auto sx_cpu = dc.geom.node_size_x.detach().cpu().to(torch::kFloat32).contiguous();
@@ -480,7 +523,7 @@ Params::Json MidplaceSchedule::restore_inflated_geometry(NonLinearPlace& placer,
     placedb.node_size_y.assign(sy_cpu.data_ptr<float>(), sy_cpu.data_ptr<float>() + sy_cpu.numel());
   }
   placedb.cooptimization_geometry = &dc;
-  return {{"restored_inflated_nodes", restored}};
+  return {{"restored_inflated_nodes", restored}, {"bloat_scale", bloat_scale}};
 }
 
 }  // namespace ecc_placeopt::flows

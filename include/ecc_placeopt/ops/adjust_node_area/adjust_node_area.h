@@ -17,6 +17,9 @@ class AdjustNodeArea {
  public:
   struct Options {
     torch::Tensor flat_node2pin_map, flat_node2pin_start_map, pin_weights;
+    /// Optional physical LEF movable cell areas (length >= num_movable_nodes);
+    /// cold-to-hot redistribution will never deflate a cell below this floor.
+    torch::Tensor original_node_area;
     double xl = 0, yl = 0, xh = 0, yh = 0;
     int64_t num_movable_nodes = 0, num_filler_nodes = 0;
     int64_t route_num_bins_x = 0, route_num_bins_y = 0, pin_num_bins_x = 0, pin_num_bins_y = 0;
@@ -32,13 +35,15 @@ class AdjustNodeArea {
 
   /// forward(pos, node_size_x, node_size_y, pin_offset_x, pin_offset_y,
   /// target_density, route_utilization_map, pin_utilization_map,
-  /// fixed_target_area): updates the tensors in place and returns
+  /// fixed_target_area, node_inflation_scale, original_node_area):
+  /// updates the tensors in place and returns
   /// (adjust_area_flag, adjust_route_area_flag, adjust_pin_area_flag).
   std::tuple<bool, bool, bool> forward(torch::Tensor pos, torch::Tensor node_size_x, torch::Tensor node_size_y,
                                        torch::Tensor pin_offset_x, torch::Tensor pin_offset_y, torch::Tensor target_density,
                                        const torch::Tensor& route_utilization_map, const torch::Tensor& pin_utilization_map,
                                        std::optional<double> fixed_target_area = std::nullopt,
-                                       const torch::Tensor& node_inflation_scale = torch::Tensor()) const;
+                                       const torch::Tensor& node_inflation_scale = torch::Tensor(),
+                                       const torch::Tensor& original_node_area = torch::Tensor()) const;
 
   Options options;
 };

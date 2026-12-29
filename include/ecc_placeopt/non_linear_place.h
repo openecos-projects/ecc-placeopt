@@ -218,4 +218,9 @@ bool record_early_rescue_lgamma_discontinuity(
     int64_t& rescue_refresh_count,
     int64_t max_refreshes = kMaxEarlyRescueDiscontinuityRefreshes);
 
+/// Restore `pos` from `best_pos` on GP divergence rollback when `best_pos` is
+/// defined, matches `pos.numel()`, and contains only finite values.
+/// Returns true if `pos` was restored; returns false without mutating `pos` otherwise.
+bool rollback_pos_to_best_snapshot(torch::Tensor& pos, const torch::Tensor& best_pos);
+
 }  // namespace ecc_placeopt

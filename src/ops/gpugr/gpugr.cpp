@@ -114,23 +114,39 @@ std::pair<std::string, std::string> flute_lut_paths() {
   return {(root / "POWV9.dat").string(), (root / "POST9.dat").string()};
 }
 
-/// buffer_insertion/net_eligibility.clock_net_ids(placedb): nets named in
-/// clock_net_names plus the nets of the STA clock pins, sorted.
-std::set<int64_t> clock_net_ids(const MacroPlaceDB& placedb) {
-  std::set<int64_t> excluded;
-  if (!placedb.clock_net_names.empty()) {
-    const std::set<std::string> names(placedb.clock_net_names.begin(), placedb.clock_net_names.end());
-    for (std::size_t i = 0; i < placedb.net_names.size(); ++i) {
-      if (names.count(placedb.net_names[i])) excluded.insert(static_cast<int64_t>(i));
+}  // namespace
+
+std::vector<std::string> collect_gpugr_clock_net_names(const MacroPlaceDB& placedb) {
+  std::set<int64_t> ids;
+  if (placedb.num_nets() > 0) {
+    for (int32_t net : placedb.clock_net_ids()) {
+      if (net >= 0 && static_cast<std::size_t>(net) < placedb.net_names.size()) {
+        ids.insert(static_cast<int64_t>(net));
+      }
+    }
+  } else {
+    if (!placedb.clock_net_names.empty()) {
+      const std::set<std::string> names(placedb.clock_net_names.begin(), placedb.clock_net_names.end());
+      for (std::size_t i = 0; i < placedb.net_names.size(); ++i) {
+        if (names.count(placedb.net_names[i])) ids.insert(static_cast<int64_t>(i));
+      }
+    }
+    if (placedb.timing) {
+      for (int32_t pin : placedb.timing->clock_pins.data) {
+        if (pin >= 0 && static_cast<std::size_t>(pin) < placedb.pin2net_map.size()) {
+          const int32_t net = placedb.pin2net_map[static_cast<std::size_t>(pin)];
+          if (net >= 0 && static_cast<std::size_t>(net) < placedb.net_names.size()) {
+            ids.insert(static_cast<int64_t>(net));
+          }
+        }
+      }
     }
   }
-  if (placedb.timing) {
-    for (int32_t pin : placedb.timing->clock_pins.data) excluded.insert(placedb.pin2net_map.at(pin));
-  }
-  return excluded;
+  std::vector<std::string> out;
+  out.reserve(ids.size());
+  for (int64_t id : ids) out.push_back(placedb.net_names[static_cast<std::size_t>(id)]);
+  return out;
 }
-
-}  // namespace
 
 std::pair<int32_t, int32_t> compute_route_grid_like_xplace(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb) {
   const int64_t configured_x = cfg.routability.route_num_bins_x;
@@ -283,7 +299,7 @@ torch::Tensor GPUGR::forward(const torch::Tensor& pos) {
   request.backend = resolve_backend(cfg_);
   request.bottom_routing_layer = cfg_.routability.gpugr_bottom_routing_layer;
   request.top_routing_layer = cfg_.routability.gpugr_top_routing_layer;
-  for (int64_t net : clock_net_ids(placedb_)) request.clock_net_names.push_back(placedb_.net_names[net]);
+  request.clock_net_names = collect_gpugr_clock_net_names(placedb_);
   request.log_level = cfg_.routability.gpugr_area_adjust_cpp_log_level;
   request.verbose_parser_log = cfg_.routability.gpugr_area_adjust_verbose_parser_log;
 

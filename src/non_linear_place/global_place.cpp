@@ -228,6 +228,18 @@ bool record_early_rescue_lgamma_discontinuity(
   return true;
 }
 
+bool rollback_pos_to_best_snapshot(torch::Tensor& pos, const torch::Tensor& best_pos) {
+  if (!pos.defined() || !best_pos.defined() || best_pos.numel() != pos.numel()) {
+    return false;
+  }
+  if (!torch::isfinite(best_pos).all().item<bool>()) {
+    return false;
+  }
+  torch::NoGradGuard no_grad;
+  pos.detach().copy_(best_pos.to(pos.device(), pos.scalar_type()));
+  return true;
+}
+
 NonLinearPlace::NonLinearPlace(const PlaceOptConfig& cfg, MacroPlaceDB& placedb) : BasicPlace(cfg, placedb) {
   build_legality_check(placedb);
 }
@@ -892,14 +904,19 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
                  resume_cursor ? resume_cursor->start(static_cast<int64_t>(cur_stage), Lgamma_step, Llambda_step) : 0;
              Lsub_step < model->Lsub_iteration; ++Lsub_step) {
           // divergence threshold should decrease as overflow decreases
-          bool div_flag = check_divergence(divergence_list, 50, overflow_list.back());
+          const bool can_check_div = !overflow_list.empty();
+          bool div_flag = can_check_div && check_divergence(divergence_list, 50, overflow_list.back());
           // currently do not check divergence in timing-driven placement
           if (cfg.timing.with_sta) div_flag = false;
-          if (stop_overflow * 1.1 < overflow_list.back() && overflow_list.back() < stop_overflow * 4 && div_flag) {
-            torch::NoGradGuard no_grad;
-            pos.detach().copy_(best_pos);
+          if (can_check_div && stop_overflow * 1.1 < overflow_list.back() && overflow_list.back() < stop_overflow * 4 && div_flag) {
+            if (rollback_pos_to_best_snapshot(pos, best_pos)) {
+              if (best_metric) Lsub_metrics.push_back(best_metric);
+              std::clog << "ERROR: possible DIVERGENCE detected, roll back to the best position recorded\n";
+            } else {
+              std::clog << "ERROR: possible DIVERGENCE detected, stopping placement without valid best snapshot\n";
+            }
             stop_placement = 1;
-            std::clog << "ERROR: possible DIVERGENCE detected, roll back to the best position recorded\n";
+            break;
           }
 
           MetricPtr cur_metric;

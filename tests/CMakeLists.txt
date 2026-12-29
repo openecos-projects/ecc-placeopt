@@ -549,3 +549,11 @@ add_test(NAME physyn_hfn_scale COMMAND test_physyn_hfn_scale)
 add_test(NAME no_python_runtime_physyn_hfn_scale
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_physyn_hfn_scale>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_gp_p0_fixes flows/test_gp_p0_fixes.cpp)
+target_link_libraries(test_gp_p0_fixes PRIVATE ecc_placeopt_core)
+set_target_properties(test_gp_p0_fixes PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME gp_p0_fixes COMMAND test_gp_p0_fixes)
+add_test(NAME no_python_runtime_gp_p0_fixes
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_gp_p0_fixes>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

@@ -20,10 +20,16 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ecc_placeopt::ops {
 
 class PinPos;
+
+/// Collect deduplicated clock net names for GPUGR / L-shape routing requests,
+/// safely skipping floating clock pins (pin2net_map[pin] < 0) and any
+/// out-of-range pin or net indices.
+std::vector<std::string> collect_gpugr_clock_net_names(const MacroPlaceDB& placedb);
 
 /// gpugr_context.compute_route_grid_like_xplace
 std::pair<int32_t, int32_t> compute_route_grid_like_xplace(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb);

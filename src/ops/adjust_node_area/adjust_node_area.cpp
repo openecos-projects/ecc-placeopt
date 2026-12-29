@@ -77,7 +77,8 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
                                                      torch::Tensor pin_offset_x, torch::Tensor pin_offset_y,
                                                      torch::Tensor target_density, const torch::Tensor& route_map,
                                                      const torch::Tensor& pin_map, std::optional<double> fixed_target_area,
-                                                     const torch::Tensor& node_inflation_scale) const {
+                                                     const torch::Tensor& node_inflation_scale,
+                                                     const torch::Tensor& original_node_area) const {
   ECC_PLACEOPT_PROFILE_SCOPE("routability.inflation");
   torch::NoGradGuard no_grad;
   const auto& o = options;
@@ -144,15 +145,29 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
 
   // Constant-area cold-to-hot virtual redistribution when whitespace is nearly
   // exhausted (e.g. util >= 95% or late inflation rounds with residual demand):
-  // gently deflate cold cells (down to >= 0.85 * old_area) and transfer that exact
-  // virtual area to hot cells without exceeding the 0.988 * placeable_area cap.
+  // gently deflate previously inflated cold cells down toward their physical
+  // LEF footprint (never below original_node_area or 0.85 * old_area) and
+  // transfer that exact surplus virtual area to hot cells without exceeding
+  // the 0.988 * placeable_area cap.
+  torch::Tensor orig_area;
+  if (original_node_area.defined() && original_node_area.numel() >= nm) {
+    orig_area = original_node_area.slice(0, 0, nm).to(old_area.options());
+  } else if (o.original_node_area.defined() && o.original_node_area.numel() >= nm) {
+    orig_area = o.original_node_area.slice(0, 0, nm).to(old_area.options());
+  } else {
+    orig_area = old_area;
+  }
   double redist_val = 0.0;
   const double raw_inc_ratio = inc_sum_val / old_comb_val;
   const double remaining_inc_val = std::max(0.0, inc_sum_val - applied_inc_val);
   if (adjust_route && route_opt.defined() && remaining_inc_val > 1e-6 &&
       raw_inc_ratio > o.route_area_adjust_stop_ratio &&
       (budget_val / old_comb_val) < 0.015) {
-    auto deflate_cap = torch::relu(old_area - torch::maximum(route_opt, old_area * 0.85));
+    auto area_floor = torch::maximum(orig_area, old_area * 0.85);
+    auto deflate_cap = torch::relu(old_area - torch::maximum(route_opt, area_floor));
+    if (adjust_pin) {
+      deflate_cap = deflate_cap * (increment <= 0).to(deflate_cap.options());
+    }
     const double deflate_cap_sum = deflate_cap.sum().item<double>();
     const double max_redist = 0.025 * old_comb_val;
     redist_val = std::min({remaining_inc_val, deflate_cap_sum, max_redist});
@@ -160,6 +175,7 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
       const double hot_add_scale = redist_val / inc_sum_val;
       const double cold_sub_scale = redist_val / deflate_cap_sum;
       new_area = new_area + increment * hot_add_scale - deflate_cap * cold_sub_scale;
+      new_area = torch::maximum(new_area, torch::minimum(old_area, orig_area));
       std::clog << "[INFLATION-REDIST] cold_to_hot=" << redist_val
                 << " (" << (100.0 * redist_val / old_comb_val) << "% movable)"
                 << " raw_inc_ratio=" << raw_inc_ratio
@@ -169,7 +185,7 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
     }
   }
 
-  auto new_area_sum = old_area_sum + increment_sum;
+  auto new_area_sum = new_area.sum();
   const double effective_inc_val = applied_inc_val + redist_val;
   const double effective_inc_ratio = effective_inc_val / old_comb_val;
   const double max_possible_ratio = budget_val / old_comb_val;
@@ -199,7 +215,7 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
   auto remaining_budget = torch::scalar_tensor(o.total_place_area, opts) - old_combined;
 
   const int64_t num_nodes = pos.numel() / 2;
-  auto ratio = new_area / old_area;
+  auto ratio = torch::where(old_area > 0.0, new_area / old_area.clamp_min(1e-12), torch::ones_like(old_area));
   ratio.sqrt_();
   auto p = pos.detach();
   p.slice(0, 0, nm).add_(sx * 0.5);

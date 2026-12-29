@@ -693,6 +693,11 @@ void PlaceObj::build_adjust_node_area() {
   o.flat_node2pin_map = d.conn.flat_node2pin_map;
   o.flat_node2pin_start_map = d.conn.flat_node2pin_start_map;
   o.pin_weights = d.geom.pin_weights;
+  if (d.geom.original_node_size_x.defined() && d.geom.original_node_size_y.defined()
+      && d.geom.original_node_size_x.numel() >= nm && d.geom.original_node_size_y.numel() >= nm) {
+    o.original_node_area =
+        (d.geom.original_node_size_x.slice(0, 0, nm) * d.geom.original_node_size_y.slice(0, 0, nm)).detach().clone();
+  }
   o.xl = db.routing_grid_xl;
   o.yl = db.routing_grid_yl;
   o.xh = db.routing_grid_xh;
@@ -768,9 +773,15 @@ std::tuple<bool, bool, bool> PlaceObj::adjust_node_area(const torch::Tensor& pos
       }
     }
   }
+  torch::Tensor orig_area;
+  const int64_t nm_orig = placedb_.num_movable_nodes();
+  if (d.geom.original_node_size_x.defined() && d.geom.original_node_size_y.defined()
+      && d.geom.original_node_size_x.numel() >= nm_orig && d.geom.original_node_size_y.numel() >= nm_orig) {
+    orig_area = d.geom.original_node_size_x.slice(0, 0, nm_orig) * d.geom.original_node_size_y.slice(0, 0, nm_orig);
+  }
   auto result = adjust_node_area_op->forward(pos, d.geom.node_size_x, d.geom.node_size_y, d.geom.pin_offset_x, d.geom.pin_offset_y,
                                              d.geom.target_density, route_utilization_map, pin_utilization_map, fixed_target_area,
-                                             crit_scale);
+                                             crit_scale, orig_area);
   if (std::get<0>(result)) ops::routability::sync_node_areas(d, cfg_.routability.inflation_sync_node_areas_flag);
   return result;
 }

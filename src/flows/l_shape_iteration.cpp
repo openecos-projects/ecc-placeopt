@@ -219,17 +219,7 @@ LShapeInputs prepare_l_shape_inputs_from_gpugr(LShapeIterationContext& context, 
   request.backend = backend;
   request.bottom_routing_layer = cfg.routability.gpugr_bottom_routing_layer;
   request.top_routing_layer = cfg.routability.gpugr_top_routing_layer;
-  {
-    std::set<std::string> clock(placedb.clock_net_names.begin(), placedb.clock_net_names.end());
-    std::set<int64_t> ids;
-    for (std::size_t i = 0; i < placedb.net_names.size(); ++i) {
-      if (clock.count(placedb.net_names[i])) ids.insert(static_cast<int64_t>(i));
-    }
-    if (placedb.timing) {
-      for (int32_t pin : placedb.timing->clock_pins.data) ids.insert(placedb.pin2net_map.at(pin));
-    }
-    for (int64_t id : ids) request.clock_net_names.push_back(placedb.net_names[id]);
-  }
+  request.clock_net_names = ops::collect_gpugr_clock_net_names(placedb);
   request.include_route_entries = !cfg.l_shape.soft_l_assignment && cfg.l_shape.l_direction_use_gpugr;
   ops::XplaceRouteResult result;
   if (hit) {

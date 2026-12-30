@@ -139,13 +139,50 @@ void check_latch_slew(torch::ScalarType dtype, bool native) {
   check_close(torch::stack({result.slews[0][4], result.slews[1][4]}), torch::tensor({8.5, 10.}, dtype));
 }
 
+void check_clock_gating_hold(torch::ScalarType dtype, bool native) {
+  TimingPropagation t;
+  auto data = fixture(t, dtype);
+  // Remove all Liberty check rows to verify check_type == 8 never queries Liberty check LUTs.
+  t.endpoints_timing_check_arcs = torch::empty({0, 8}, torch::kLong);
+  data->check_valid = torch::empty({0, 2}, torch::kBool);
+  // Replace contexts with inferred clock-gating hold windows (check_type == 8):
+  // required_ps must be used directly (not required_ps - check_time_ps), and live_check = 0.
+  data->contexts.resize(1);
+  auto& cg = data->contexts[0];
+  cg.check_type = kTimingCheckClassClockGatingHold;
+  cg.capture_pin = 0;
+  cg.check_time_ps = 7.5;          // non-zero nominal margin: must NOT be subtracted from required_ps
+  cg.normal_required_ps = 45.0;
+  cg.required_ps = 35.0;           // path-delay/multicycle override honored directly
+  EarlyPropagation early(data, graph(), native);
+  auto caps = torch::zeros({5}, dtype).requires_grad_(true);
+  auto delays = torch::zeros({5}, dtype).requires_grad_(true);
+  auto impulses = torch::zeros({5}, dtype).requires_grad_(true);
+  auto result = early.forward(t, {delays, delays}, {impulses, impulses}, {caps, caps});
+  // Arrival on pin 4 (rise) = 10 (CK->Q) + 20 (BUF) = 30.0 ps; required = 35.0 ps -> slack = -5.0 ps.
+  check_close(result.context_slack, torch::tensor({-5.0}, dtype));
+  check_close(torch::stack({result.hold_wns, result.hold_tns, result.hold_worst}),
+              torch::full({3}, -5.0, dtype));
+  TORCH_CHECK(result.hold_violations.item<int64_t>() == 1);
+  TORCH_CHECK(result.removal_violations.item<int64_t>() == 0);
+  // Gradients still flow to data-path caps/delays while capture check LUT has zero sensitivity.
+  auto gradients = torch::autograd::grad({result.hold_tns}, {caps, delays}, {}, true);
+  check_close(gradients[0], torch::tensor({0., 2., 0., 2., 0.}, dtype));
+  check_close(gradients[1], torch::tensor({0., 0., 1., 0., 1.}, dtype));
+}
+
 }  // namespace
 
 int main() {
   try {
     torch::set_num_threads(2);
     for (auto dtype : {torch::kFloat32, torch::kFloat64}) {
-      for (bool native : {false, true}) { check_chain(dtype, native); check_domains(dtype, native); check_latch_slew(dtype, native); }
+      for (bool native : {false, true}) {
+        check_chain(dtype, native);
+        check_domains(dtype, native);
+        check_latch_slew(dtype, native);
+        check_clock_gating_hold(dtype, native);
+      }
       check_removal(dtype);
     }
   } catch (const std::exception& e) {

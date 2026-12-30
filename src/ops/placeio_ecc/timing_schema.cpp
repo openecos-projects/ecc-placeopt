@@ -396,10 +396,12 @@ std::shared_ptr<const HoldTimingData> read_hold_timing_schema(const python_inter
   std::set<ContextCheck> context_checks;
   data->contexts = t.hold_contexts;
   for (const auto& c : data->contexts) {
+    const bool has_lib_check = hold_context_has_liberty_check(c.check_type);
     pin(c.start_pin, n, "context start_pin"); pin(c.native_start_pin, n, "context native_start_pin");
     pin(c.launch_pin, n, "context launch_pin", c.source_type == 1);
     pin(c.endpoint_pin, n, "context endpoint_pin"); pin(c.capture_pin, n, "context capture_pin", c.check_type == 0);
-    TORCH_CHECK((c.source_type == 1 || c.source_type == 2) && (c.check_type == 0 || c.check_type == 2 || c.check_type == 4),
+    TORCH_CHECK((c.source_type == 1 || c.source_type == 2) &&
+                (c.check_type == 0 || has_lib_check || c.check_type == kTimingCheckClassClockGatingHold),
                 "ECC hold context has an invalid source/check class");
     for (int edge : {c.data_transition, c.launch_transition, c.capture_transition}) {
       TORCH_CHECK(edge == -1 || edge == 1, "ECC hold context has an invalid transition");
@@ -409,14 +411,18 @@ std::shared_ptr<const HoldTimingData> read_hold_timing_schema(const python_inter
                      c.launch_clock_arrival_ps, c.launch_clock_slew_ps, c.capture_edge_ps, c.capture_arrival_ps,
                      c.capture_slew_ps, c.check_time_ps, c.uncertainty_ps, c.cppr_ps}) finite(v, "context time");
     const auto required = c.capture_edge_ps + c.capture_arrival_ps + c.uncertainty_ps - c.cppr_ps + c.check_time_ps;
-    TORCH_CHECK(!c.check_type || std::abs(c.required_ps - required) <= std::max(.01, 1e-9 * std::max(std::abs(c.required_ps), std::abs(required))),
+    // Inferred clock-gating hold windows can carry path-delay/multicycle overrides on
+    // required_ps while normal_required_ps preserves the capture/check/uncertainty/CPPR sum.
+    const double expected_required =
+        (c.check_type == kTimingCheckClassClockGatingHold) ? c.normal_required_ps : c.required_ps;
+    TORCH_CHECK(!c.check_type || std::abs(expected_required - required) <= std::max(.01, 1e-9 * std::max(std::abs(expected_required), std::abs(required))),
                 "ECC hold required time disagrees with capture/check/uncertainty/CPPR components");
     const int edge = c.data_transition == 1 ? 0 : 1;
     TORCH_CHECK(valid_by_pin[c.endpoint_pin][edge].item<bool>(), "ECC hold context refers to an unqualified endpoint/edge");
-    TORCH_CHECK(!c.check_type || qualified_checks.count({c.capture_pin, c.endpoint_pin, c.check_type, edge}),
+    TORCH_CHECK(!has_lib_check || qualified_checks.count({c.capture_pin, c.endpoint_pin, c.check_type, edge}),
                 "ECC hold context has no matching qualified min check");
     covered[c.endpoint_pin][edge] = true;
-    if (c.check_type) context_checks.emplace(c.capture_pin, c.endpoint_pin, c.check_type, c.data_transition, c.capture_transition);
+    if (has_lib_check) context_checks.emplace(c.capture_pin, c.endpoint_pin, c.check_type, c.data_transition, c.capture_transition);
   }
   for (size_t i = 0; i < t.end_points.size(); ++i) {
     TORCH_CHECK(torch::equal(covered[t.end_points[i]], data->endpoint_valid[i]),

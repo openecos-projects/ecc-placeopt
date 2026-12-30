@@ -84,6 +84,17 @@ namespace ecc_placeopt::ops {
 using HoldContext = python_interface::TimingHoldContext;
 using HoldLaunch = python_interface::TimingHoldLaunch;
 
+inline constexpr int32_t kTimingCheckClassHold = 2;
+inline constexpr int32_t kTimingCheckClassRemoval = 4;
+inline constexpr int32_t kTimingCheckClassClockGatingHold = 8;
+
+/// Return true for hold/removal check classes backed by a live Liberty check LUT row.
+/// Output-delay contexts (0) and inferred clock-gating hold windows (8) carry a
+/// complete constant required time without a Liberty check table lookup.
+inline bool hold_context_has_liberty_check(int32_t check_type) {
+  return check_type == kTimingCheckClassHold || check_type == kTimingCheckClassRemoval;
+}
+
 struct HoldTimingData {
   torch::Tensor endpoint_valid, endpoint_reason, check_valid, check_reason, startpoint_valid;
   torch::Tensor input_arrival, input_slew, lib_arc_check_types, lib_arc_is_latch_data;

@@ -272,26 +272,36 @@ EarlyTimingResult EarlyPropagation::forward_scalar(TimingPropagation& t, const T
 
 void EarlyPropagation::prepare_checks(TimingPropagation& t, const torch::Tensor& reference, bool sparse) {
   const auto& checks = t.endpoints_timing_check_arcs;
-  if (check_pointer_ == checks.const_data_ptr() && check_shape_ == checks.sizes().vec()) return;
+  const void* cur_ptr = checks.defined() ? checks.const_data_ptr() : nullptr;
+  const std::vector<int64_t> cur_shape = checks.defined() ? checks.sizes().vec() : std::vector<int64_t>{};
+  if (check_pointer_ == cur_ptr && check_shape_ == cur_shape && endpoint_pins_.defined()) return;
   std::vector<int64_t> endpoints, edges, domains, removal, has_check, context_rows, check_rows;
   std::vector<double> required, capture_slew;
   std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<std::pair<int64_t, int64_t>>> rows_by_check;
-  auto cpu_checks = checks.to(torch::kCPU, torch::kLong).contiguous();
-  const auto table = cpu_checks.accessor<int64_t, 2>();
-  for (int64_t row = 0; row < checks.size(0); ++row) {
-    rows_by_check[{table[row][0], table[row][1], table[row][6]}].push_back({row, table[row][5]});
+  if (checks.defined() && checks.dim() == 2 && checks.size(0) > 0) {
+    auto cpu_checks = checks.to(torch::kCPU, torch::kLong).contiguous();
+    const auto table = cpu_checks.accessor<int64_t, 2>();
+    for (int64_t row = 0; row < checks.size(0); ++row) {
+      rows_by_check[{table[row][0], table[row][1], table[row][6]}].push_back({row, table[row][5]});
+    }
   }
   for (size_t i = 0; i < data_->contexts.size(); ++i) {
     const auto& c = data_->contexts[i];
     const auto edge = c.data_transition == 1 ? 0 : 1;
-    endpoints.push_back(c.endpoint_pin); edges.push_back(edge); removal.push_back(c.check_type == 4); has_check.push_back(c.check_type != 0);
-    required.push_back(c.required_ps - c.check_time_ps); capture_slew.push_back(c.capture_slew_ps);
+    const bool has_lib_check = hold_context_has_liberty_check(c.check_type);
+    endpoints.push_back(c.endpoint_pin); edges.push_back(edge);
+    removal.push_back(c.check_type == kTimingCheckClassRemoval);
+    has_check.push_back(has_lib_check);
+    // IO and inferred clock-gating hold rows keep a complete constant required time.
+    // Only Liberty hold/removal checks subtract the nominal check_time_ps and add a live LUT value.
+    required.push_back(has_lib_check ? (c.required_ps - c.check_time_ps) : c.required_ps);
+    capture_slew.push_back(c.capture_slew_ps);
     if (!sparse) {
       auto group = std::find_if(launch_groups_.begin(), launch_groups_.end(), [&](const auto& item) { return item.first == key(c); });
       TORCH_CHECK(group != launch_groups_.end(), "ECC hold context has no matching min launch domain");
       domains.push_back(group - launch_groups_.begin());
     }
-    if (!c.check_type) continue;
+    if (!has_lib_check) continue;
     const auto before = check_rows.size();
     for (const auto& [row, trigger] : rows_by_check[{c.capture_pin, c.endpoint_pin, c.check_type}]) {
       if ((trigger == 0 || trigger == c.capture_transition) && data_->check_valid[row][edge].item<bool>()) {
@@ -304,7 +314,7 @@ void EarlyPropagation::prepare_checks(TimingPropagation& t, const torch::Tensor&
   removal_ = ids(removal, t.device).to(torch::kBool); has_check_ = ids(has_check, t.device).to(torch::kBool);
   required_base_ = torch::tensor(required, reference.options()); capture_slew_ = torch::tensor(capture_slew, reference.options());
   check_contexts_ = ids(context_rows, t.device); check_rows_ = ids(check_rows, t.device);
-  check_pointer_ = checks.const_data_ptr(); check_shape_ = checks.sizes().vec();
+  check_pointer_ = cur_ptr; check_shape_ = cur_shape;
 }
 
 EarlyTimingResult EarlyPropagation::evaluate(TimingPropagation& t, std::vector<std::pair<HoldLaunchKey, TimingPair>> domains,
@@ -322,15 +332,18 @@ EarlyTimingResult EarlyPropagation::evaluate(TimingPropagation& t, std::vector<s
     TORCH_CHECK(torch::isfinite(arrival).all().item<bool>(), "qualified hold endpoint is unreachable in its launch domain");
   }
   auto live_check = torch::full({count}, inf, reference.options());
-  for (int edge = 0; edge < 2; ++edge) {
-    auto selected = edges_.index({check_contexts_}) == edge;
-    auto contexts = check_contexts_.index({selected}), rows = t.endpoints_timing_check_arcs.index({check_rows_.index({selected})});
-    const auto& lut = edge == 0 ? t.arcs_info.r_check_luts : t.arcs_info.f_check_luts;
-    auto libarcs = rows.select(1, 3).to(torch::kLong);
-    TORCH_CHECK(lut.valid_arc_mask.index({libarcs}).all().item<bool>(), "live min check has no valid LUT for the active master/edge");
-    auto check = t.lut_entry_vectorized(rows.select(1, 2).to(torch::kLong), capture_slew_.index({contexts}),
-      slews[edge].index({endpoint_pins_.index({contexts})}), libarcs, lut);
-    live_check = torch::scatter_reduce(live_check, 0, contexts, check, "amin", true);
+  if (check_contexts_.numel() > 0) {
+    for (int edge = 0; edge < 2; ++edge) {
+      auto selected = edges_.index({check_contexts_}) == edge;
+      if (!selected.any().item<bool>()) continue;
+      auto contexts = check_contexts_.index({selected}), rows = t.endpoints_timing_check_arcs.index({check_rows_.index({selected})});
+      const auto& lut = edge == 0 ? t.arcs_info.r_check_luts : t.arcs_info.f_check_luts;
+      auto libarcs = rows.select(1, 3).to(torch::kLong);
+      TORCH_CHECK(lut.valid_arc_mask.index({libarcs}).all().item<bool>(), "live min check has no valid LUT for the active master/edge");
+      auto check = t.lut_entry_vectorized(rows.select(1, 2).to(torch::kLong), capture_slew_.index({contexts}),
+        slews[edge].index({endpoint_pins_.index({contexts})}), libarcs, lut);
+      live_check = torch::scatter_reduce(live_check, 0, contexts, check, "amin", true);
+    }
   }
   TORCH_CHECK(torch::isfinite(live_check.index({has_check_})).all().item<bool>(), "live hold check produced unavailable timing values");
   live_check = torch::where(has_check_, live_check, torch::zeros_like(live_check));

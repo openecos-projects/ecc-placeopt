@@ -94,12 +94,54 @@ void check_invalid_payloads() {
   }
 }
 
+void check_inferred_clock_gating_hold() {
+  auto f = fixture();
+  // Inferred clock-gating hold (check_type == 8) has no Liberty check LUT row,
+  // carries its decomposition on normal_required_ps, and permits multicycle/
+  // path-delay overrides on required_ps.
+  f.timing.endpoints_timing_check_arcs.clear();
+  f.timing.endpoints_timing_check_min.clear();
+  f.timing.endpoints_timing_check_max.clear();
+  auto& c = f.timing.hold_contexts[0];
+  c.check_type = kTimingCheckClassClockGatingHold;
+  c.capture_pin = 0;
+  c.capture_edge_ps = 0.0;
+  c.capture_arrival_ps = 20.0;
+  c.uncertainty_ps = 4.0;
+  c.cppr_ps = 3.0;
+  c.check_time_ps = 5.0;
+  c.normal_required_ps = 26.0;  // 0 + 20 + 4 - 3 + 5
+  c.required_ps = 16.0;         // overridden by path-delay/multicycle exception
+  auto data = read_hold_timing_schema(f.geometry, f.timing, nullptr);
+  TORCH_CHECK(data->contexts.size() == 1);
+  TORCH_CHECK(data->contexts[0].check_type == kTimingCheckClassClockGatingHold);
+  TORCH_CHECK(!hold_context_has_liberty_check(data->contexts[0].check_type));
+  TORCH_CHECK(data->contexts[0].required_ps == 16.0);
+  TORCH_CHECK(data->contexts[0].normal_required_ps == 26.0);
+
+  // Corrupted normal_required_ps must still fail closed.
+  auto bad_normal = f;
+  bad_normal.timing.hold_contexts[0].normal_required_ps = 30.0;
+  bool failed_normal = false;
+  try { read_hold_timing_schema(bad_normal.geometry, bad_normal.timing, nullptr); }
+  catch (const c10::Error&) { failed_normal = true; }
+  TORCH_CHECK(failed_normal, "clock-gating hold with bad normal_required_ps was accepted");
+
+  // Missing capture_pin on check_type == 8 must fail closed.
+  auto bad_cap = f;
+  bad_cap.timing.hold_contexts[0].capture_pin = -1;
+  bool failed_cap = false;
+  try { read_hold_timing_schema(bad_cap.geometry, bad_cap.timing, nullptr); }
+  catch (const c10::Error&) { failed_cap = true; }
+  TORCH_CHECK(failed_cap, "clock-gating hold with missing capture_pin was accepted");
+}
+
 }  // namespace
 
 int main() {
   try {
     torch::set_num_threads(2);
-    check_independent_min(); check_invalid_payloads();
+    check_independent_min(); check_invalid_payloads(); check_inferred_clock_gating_hold();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

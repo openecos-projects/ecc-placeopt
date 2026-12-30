@@ -539,7 +539,7 @@ torch::Tensor PlaceObj::estimate_initial_learning_rate(const torch::Tensor& x_k,
 }
 
 torch::Tensor PlaceObj::initialize_density_weight() {
-  return initialize_density_weight_with_scale(cfg_.gp.density_weight);
+  return initialize_density_weight_with_scale(cfg_.gp.density_weight, /*preserve_quad_reference=*/false);
 }
 
 torch::Tensor PlaceObj::initialize_restart_density_weight() {
@@ -550,10 +550,11 @@ torch::Tensor PlaceObj::initialize_restart_density_weight() {
   inflation_density_weight_restart_scale = value;
   if (star_tdp) star_tdp->restart();
   if (macro_exclusion_field) macro_exclusion_field->reset_history();
-  return initialize_density_weight_with_scale(value);
+  return initialize_density_weight_with_scale(value, /*preserve_quad_reference=*/true);
 }
 
-torch::Tensor PlaceObj::initialize_density_weight_with_scale(double density_weight_scale) {
+torch::Tensor PlaceObj::initialize_density_weight_with_scale(double density_weight_scale,
+                                                             bool preserve_quad_reference) {
   clear_timing_geometry_cache();
   struct ClearGeometry {
     PlaceObj& model;
@@ -567,11 +568,19 @@ torch::Tensor PlaceObj::initialize_density_weight_with_scale(double density_weig
   pos.mutable_grad().zero_();
 
   auto d = placement_density(pos);
-  // record initial density
-  init_density = d.detach().clone();
-  auto positive = init_density > 0;
-  density_weight_grad_precond = init_density.masked_scatter(positive, 1 / init_density.index({positive}));
-  quad_penalty_coeff = density_quad_coeff / 2.0 * density_weight_grad_precond;
+  // Keep the active quadratic objective reference across placement-only
+  // restarts while recomputing the raw-gradient density weight.
+  const bool keep_quad_ref =
+      preserve_quad_reference && quad_penalty
+      && cfg_.discrete.placement_sizing_mode == PlacementSizingMode::PlaceOnly
+      && init_density.defined() && density_weight_grad_precond.defined()
+      && quad_penalty_coeff.defined();
+  if (!keep_quad_ref) {
+    init_density = d.detach().clone();
+    auto positive = init_density > 0;
+    density_weight_grad_precond = init_density.masked_scatter(positive, 1 / init_density.index({positive}));
+    quad_penalty_coeff = density_quad_coeff / 2.0 * density_weight_grad_precond;
+  }
   d.backward();
   auto density_grad_norm = norm(pos.grad(), 1);
   auto grad_norm_ratio = wirelength_grad_norm / density_grad_norm;
@@ -695,9 +704,11 @@ void PlaceObj::build_adjust_node_area() {
   o.pin_weights = d.geom.pin_weights;
   if (d.geom.original_node_size_x.defined() && d.geom.original_node_size_y.defined()
       && d.geom.original_node_size_x.numel() >= nm && d.geom.original_node_size_y.numel() >= nm) {
-    o.original_node_area =
-        (d.geom.original_node_size_x.slice(0, 0, nm) * d.geom.original_node_size_y.slice(0, 0, nm)).detach().clone();
+    o.original_node_size_x = d.geom.original_node_size_x.slice(0, 0, nm).detach().clone();
+    o.original_node_size_y = d.geom.original_node_size_y.slice(0, 0, nm).detach().clone();
+    o.original_node_area = (o.original_node_size_x * o.original_node_size_y).detach().clone();
   }
+  o.use_overlap_average_reference = cfg_.routability.fast_egr_area_adjust_flag;
   o.xl = db.routing_grid_xl;
   o.yl = db.routing_grid_yl;
   o.xh = db.routing_grid_xh;
@@ -781,7 +792,7 @@ std::tuple<bool, bool, bool> PlaceObj::adjust_node_area(const torch::Tensor& pos
   }
   auto result = adjust_node_area_op->forward(pos, d.geom.node_size_x, d.geom.node_size_y, d.geom.pin_offset_x, d.geom.pin_offset_y,
                                              d.geom.target_density, route_utilization_map, pin_utilization_map, fixed_target_area,
-                                             crit_scale, orig_area);
+                                             crit_scale, orig_area, d.geom.original_node_size_x, d.geom.original_node_size_y);
   if (std::get<0>(result)) ops::routability::sync_node_areas(d, cfg_.routability.inflation_sync_node_areas_flag);
   return result;
 }

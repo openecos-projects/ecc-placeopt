@@ -423,7 +423,8 @@ class PlaceObj {
   void build_update_density_weight();
   void build_noise();
   void build_adjust_node_area();
-  torch::Tensor initialize_density_weight_with_scale(double density_weight_scale);
+  torch::Tensor initialize_density_weight_with_scale(double density_weight_scale,
+                                                     bool preserve_quad_reference = false);
 
   const PlaceOptConfig& cfg_;
   const MacroPlaceDB& placedb_;

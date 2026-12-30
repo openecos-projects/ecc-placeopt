@@ -17,6 +17,10 @@ DREAMPLACE_BEGIN_NAMESPACE
 at::Tensor adjust_node_area_forward(at::Tensor pos, at::Tensor node_size_x, at::Tensor node_size_y,
                                     at::Tensor routing_utilization_map, double bin_size_x, double bin_size_y, double xl,
                                     double yl, double xh, double yh, int num_movable_nodes, int num_bins_x, int num_bins_y);
+at::Tensor adjust_node_area_forward_average_multiplier(
+    at::Tensor pos, at::Tensor node_size_x, at::Tensor node_size_y, at::Tensor routing_utilization_map,
+    double bin_size_x, double bin_size_y, double xl, double yl, double xh, double yh,
+    int num_movable_nodes, int num_bins_x, int num_bins_y);
 void update_pin_offset_forward(at::Tensor node_size_x, at::Tensor node_size_y, at::Tensor flat_node2pin_start_map,
                                at::Tensor flat_node2pin_map, at::Tensor node_ratios, int num_movable_nodes,
                                at::Tensor pin_offset_x, at::Tensor pin_offset_y);
@@ -26,6 +30,10 @@ namespace DreamPlaceCuda {
 at::Tensor adjust_node_area_forward(at::Tensor pos, at::Tensor node_size_x, at::Tensor node_size_y,
                                     at::Tensor routing_utilization_map, double bin_size_x, double bin_size_y, double xl,
                                     double yl, double xh, double yh, int num_movable_nodes, int num_bins_x, int num_bins_y);
+at::Tensor adjust_node_area_forward_average_multiplier(
+    at::Tensor pos, at::Tensor node_size_x, at::Tensor node_size_y, at::Tensor routing_utilization_map,
+    double bin_size_x, double bin_size_y, double xl, double yl, double xh, double yh,
+    int num_movable_nodes, int num_bins_x, int num_bins_y);
 void update_pin_offset_forward(at::Tensor node_size_x, at::Tensor node_size_y, at::Tensor flat_node2pin_start_map,
                                at::Tensor flat_node2pin_map, at::Tensor node_ratios, int num_movable_nodes,
                                at::Tensor pin_offset_x, at::Tensor pin_offset_y);
@@ -39,10 +47,18 @@ namespace {
 /// ComputeNodeAreaFromRouteMap.forward (the pin variant only differs in bins)
 torch::Tensor compute_node_area(const AdjustNodeArea::Options& o, const torch::Tensor& pos, const torch::Tensor& node_size_x,
                                 const torch::Tensor& node_size_y, const torch::Tensor& map, int64_t bins_x, int64_t bins_y) {
-  return ECC_PLACEOPT_DISPATCH(pos, adjust_node_area_forward,pos, node_size_x, node_size_y, map.to(pos.options()), (o.xh - o.xl) / bins_x,
-                                                        (o.yh - o.yl) / bins_y, o.xl, o.yl, o.xh, o.yh,
-                                                        static_cast<int>(o.num_movable_nodes), static_cast<int>(bins_x),
-                                                        static_cast<int>(bins_y));
+  return ECC_PLACEOPT_DISPATCH(pos, adjust_node_area_forward, pos, node_size_x, node_size_y, map.to(pos.options()).contiguous(),
+                               (o.xh - o.xl) / bins_x, (o.yh - o.yl) / bins_y, o.xl, o.yl, o.xh, o.yh,
+                               static_cast<int>(o.num_movable_nodes), static_cast<int>(bins_x), static_cast<int>(bins_y));
+}
+
+torch::Tensor compute_node_area_average_multiplier(const AdjustNodeArea::Options& o, const torch::Tensor& pos,
+                                                   const torch::Tensor& node_size_x, const torch::Tensor& node_size_y,
+                                                   const torch::Tensor& map, int64_t bins_x, int64_t bins_y) {
+  return ECC_PLACEOPT_DISPATCH(pos, adjust_node_area_forward_average_multiplier, pos.contiguous(),
+                               node_size_x.contiguous(), node_size_y.contiguous(), map.to(pos.options()).contiguous(),
+                               (o.xh - o.xl) / bins_x, (o.yh - o.yl) / bins_y, o.xl, o.yl, o.xh, o.yh,
+                               static_cast<int>(o.num_movable_nodes), static_cast<int>(bins_x), static_cast<int>(bins_y));
 }
 
 /// _scale_filler_nodes
@@ -73,12 +89,21 @@ AdjustNodeArea::AdjustNodeArea(Options o) : options(std::move(o)) {
   }
 }
 
+torch::Tensor AdjustNodeArea::compute_average_multiplier(const torch::Tensor& pos, const torch::Tensor& node_size_x,
+                                                         const torch::Tensor& node_size_y,
+                                                         const torch::Tensor& utilization_map) const {
+  return compute_node_area_average_multiplier(options, pos, node_size_x, node_size_y, utilization_map,
+                                              options.route_num_bins_x, options.route_num_bins_y);
+}
+
 std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::Tensor node_size_x, torch::Tensor node_size_y,
                                                      torch::Tensor pin_offset_x, torch::Tensor pin_offset_y,
                                                      torch::Tensor target_density, const torch::Tensor& route_map,
                                                      const torch::Tensor& pin_map, std::optional<double> fixed_target_area,
                                                      const torch::Tensor& node_inflation_scale,
-                                                     const torch::Tensor& original_node_area) const {
+                                                     const torch::Tensor& original_node_area,
+                                                     const torch::Tensor& ref_node_size_x,
+                                                     const torch::Tensor& ref_node_size_y) const {
   ECC_PLACEOPT_PROFILE_SCOPE("routability.inflation");
   torch::NoGradGuard no_grad;
   const auto& o = options;
@@ -99,7 +124,34 @@ std::tuple<bool, bool, bool> AdjustNodeArea::forward(torch::Tensor pos, torch::T
   torch::Tensor route_opt, pin_opt;
   if (adjust_route) {
     auto effective = route_map.pow(o.route_opt_adjust_exponent).clamp(1.0 / o.max_route_opt_adjust_rate, o.max_route_opt_adjust_rate);
-    route_opt = compute_node_area(o, pos, node_size_x, node_size_y, effective, o.route_num_bins_x, o.route_num_bins_y);
+    if (o.use_overlap_average_reference) {
+      // Sample congestion with physical cell footprints recentered at live
+      // cell centers + overlap averaging so cells do not dilate single-bin
+      // spikes or snowball their sampling footprint across inflation rounds.
+      torch::Tensor ref_w, ref_h;
+      if (ref_node_size_x.defined() && ref_node_size_y.defined()
+          && ref_node_size_x.numel() >= nm && ref_node_size_y.numel() >= nm) {
+        ref_w = ref_node_size_x.slice(0, 0, nm).to(pos.options()).contiguous();
+        ref_h = ref_node_size_y.slice(0, 0, nm).to(pos.options()).contiguous();
+      } else if (o.original_node_size_x.defined() && o.original_node_size_y.defined()
+                 && o.original_node_size_x.numel() >= nm && o.original_node_size_y.numel() >= nm) {
+        ref_w = o.original_node_size_x.slice(0, 0, nm).to(pos.options()).contiguous();
+        ref_h = o.original_node_size_y.slice(0, 0, nm).to(pos.options()).contiguous();
+      } else {
+        ref_w = sx.contiguous();
+        ref_h = sy.contiguous();
+      }
+      const int64_t num_nodes = pos.numel() / 2;
+      auto ref_pos = pos.clone();
+      ref_pos.slice(0, 0, nm).copy_(pos.slice(0, 0, nm) + 0.5 * (sx - ref_w));
+      ref_pos.slice(0, num_nodes, num_nodes + nm).copy_(
+          pos.slice(0, num_nodes, num_nodes + nm) + 0.5 * (sy - ref_h));
+      auto mean_mult = compute_node_area_average_multiplier(
+          o, ref_pos, ref_w, ref_h, effective, o.route_num_bins_x, o.route_num_bins_y);
+      route_opt = old_area * mean_mult;
+    } else {
+      route_opt = compute_node_area(o, pos, node_size_x, node_size_y, effective, o.route_num_bins_x, o.route_num_bins_y);
+    }
   }
   if (adjust_pin) {
     pin_opt = compute_node_area(o, pos, node_size_x, node_size_y,

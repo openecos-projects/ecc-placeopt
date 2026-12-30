@@ -161,6 +161,14 @@ void MacroPlaceDB::init_db_impl(PlaceOptConfig& cfg, const python_interface::Pla
   if (cfg.timing.with_sta) {
     if (timing_export == nullptr) throw std::invalid_argument("with_sta requires the placement timing export");
     timing = MacroPlaceDBTiming::from_rawdb(rawdb, *timing_export);
+    {
+      const int64_t du_masked = timing->apply_liberty_dont_use(
+          cfg.io.design_inputs.lib_paths, cfg.discrete.s5b1_cone_opt_dont_use);
+      if (du_masked > 0) {
+        std::clog << "MacroPlaceDBTiming masked " << du_masked
+                  << " Liberty/config dont_use cell masters from GP sizing\n";
+      }
+    }
     reconstruct_pin_directions_from_timing();
     for (const auto& extra_clk : timing->extra_clock_net_names) {
       if (std::find(clock_net_names.begin(), clock_net_names.end(), extra_clk) == clock_net_names.end()) {
@@ -1499,6 +1507,14 @@ Json MacroPlaceDB::rebuild(PlaceOptConfig& cfg, const python_interface::PlaceDB&
   if (cfg.timing.with_sta) {
     if (timing_export == nullptr) throw std::invalid_argument("with_sta requires the placement timing export");
     timing = MacroPlaceDBTiming::from_rawdb(rawdb, *timing_export);
+    {
+      const int64_t du_masked = timing->apply_liberty_dont_use(
+          cfg.io.design_inputs.lib_paths, cfg.discrete.s5b1_cone_opt_dont_use);
+      if (du_masked > 0) {
+        std::clog << "MacroPlaceDBTiming masked " << du_masked
+                  << " Liberty/config dont_use cell masters from GP sizing\n";
+      }
+    }
     reconstruct_pin_directions_from_timing();
     for (const auto& extra_clk : timing->extra_clock_net_names) {
       if (std::find(clock_net_names.begin(), clock_net_names.end(), extra_clk) == clock_net_names.end()) {

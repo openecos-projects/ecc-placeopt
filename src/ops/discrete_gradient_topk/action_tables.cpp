@@ -43,19 +43,31 @@ static bool isDelayCellLibName(std::string_view name) {
 
 QuadCandidateTable build_quad_candidate_table(const torch::Tensor& flat_libcell_info,
                                               const torch::Tensor& flat_libcell_leakage,
-                                              const std::vector<std::string>& flat_libcell_names) {
+                                              const std::vector<std::string>& flat_libcell_names,
+                                              const torch::Tensor& flat_libcell_dont_use) {
   auto info = flat_libcell_info.detach().cpu().to(torch::kFloat64).contiguous();
   const auto* row = info.data_ptr<double>();
   const int64_t cols = info.size(1);
   std::optional<torch::Tensor> leakage;
   if (flat_libcell_leakage.defined()) leakage = flat_libcell_leakage.detach().cpu().to(torch::kFloat64).contiguous();
   const int64_t num_cells = info.size(0);
+  torch::Tensor dont_use_cpu;
+  const bool* dont_use_ptr = nullptr;
+  if (flat_libcell_dont_use.defined() && flat_libcell_dont_use.numel() > 0) {
+    TORCH_CHECK(flat_libcell_dont_use.numel() == num_cells,
+                "flat_libcell_dont_use length must match flat_libcell_info rows");
+    dont_use_cpu = flat_libcell_dont_use.detach().cpu().to(torch::kBool).contiguous();
+    dont_use_ptr = dont_use_cpu.data_ptr<bool>();
+  }
   auto target = torch::full({num_cells, 4}, -1, torch::kLong);
   auto* out = target.data_ptr<int64_t>();
   // defaultdict(list) keyed by main_id, in first-seen order
   std::vector<int64_t> family_order;
   std::map<int64_t, std::vector<std::tuple<double, int64_t, int64_t>>> families;
   for (int64_t c = 0; c < num_cells; ++c) {
+    if (dont_use_ptr != nullptr && dont_use_ptr[c]) {
+      continue;
+    }
     if (static_cast<std::size_t>(c) < flat_libcell_names.size() &&
         isDelayCellLibName(flat_libcell_names[static_cast<std::size_t>(c)])) {
       continue;

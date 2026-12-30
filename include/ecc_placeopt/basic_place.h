@@ -130,6 +130,7 @@ struct SizingStateTensors {
   torch::Tensor inst_main_id, inst_libcell_offset, inst_cell_id;
   torch::Tensor flat_libarc_info, flat_libcell_info;
   torch::Tensor flat_libcell_width, flat_libcell_height, flat_libcell_leakage;
+  torch::Tensor flat_libcell_dont_use;
   torch::Tensor flat_libcell_main_id2size_vt_limit, main_id_is_sizeable;
   torch::Tensor inst_size_init, inst_leakage_init, inst_vt_init;
   torch::Tensor inst_size_lower, inst_size_upper, inst_vt_mask, inst_is_sizeable;

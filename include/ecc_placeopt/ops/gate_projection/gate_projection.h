@@ -27,6 +27,7 @@ struct GateProjectionData {
   torch::Tensor main_id_2_cell_id_start;
   torch::Tensor flat_libcell_info;
   torch::Tensor flat_libcell_leakage;
+  torch::Tensor flat_libcell_dont_use;
 };
 
 struct GateProjectionCandidates {

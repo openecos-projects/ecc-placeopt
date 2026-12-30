@@ -35,13 +35,17 @@ struct QuadCandidateTable {
   QuadCandidateTable with_action_mask(const std::array<bool, 4>& mask) const;
 };
 
-/// build_quad_candidate_table(flat_libcell_info, flat_libcell_leakage, flat_libcell_names)
+/// build_quad_candidate_table(flat_libcell_info, flat_libcell_leakage, flat_libcell_names,
+/// flat_libcell_dont_use)
 /// When flat_libcell_names is provided, dedicated delay cells (DLY*/DELAY*/DEL*)
 /// are excluded from all resize/VT target slots so BUF upsizing/downsizing never
-/// steps into a hold delay cell.
+/// steps into a hold delay cell. When flat_libcell_dont_use is provided, cells
+/// marked true (Liberty dont_use/dont_touch or config patterns) are excluded
+/// from all candidate target slots.
 QuadCandidateTable build_quad_candidate_table(const torch::Tensor& flat_libcell_info,
                                               const torch::Tensor& flat_libcell_leakage = {},
-                                              const std::vector<std::string>& flat_libcell_names = {});
+                                              const std::vector<std::string>& flat_libcell_names = {},
+                                              const torch::Tensor& flat_libcell_dont_use = {});
 
 /// ActionArcTable. summary keeps the deterministic fields (no timings).
 struct ActionArcTable {

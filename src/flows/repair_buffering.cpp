@@ -10,6 +10,7 @@
 #include <ecc_placeopt/flows/place_opt_unified.hpp>
 #include <ecc_placeopt/flows/unified_flow_types.hpp>
 #include <ecc_placeopt/legalizer.h>
+#include <ecc_placeopt/liberty_dont_use.h>
 #include <ecc_placeopt/macro_place_db_timing.h>
 #include <ecc_placeopt/opt/buffering/gobi.hpp>
 #include <ecc_placeopt/opt/candidates/cell_candidates.hpp>
@@ -186,6 +187,16 @@ RepairBufferingStageResult run_repair_buffering_stage(
         const ieco::NetId ieco_nid = design.findNet(placedb.net_names[bid_nid]);
         if (ieco_nid != ieco::kInvalidId && design.isNetAlive(ieco_nid)) {
           design.setDontTouchNet(ieco_nid, true);
+        }
+      }
+    }
+    if (!used_opensta && !cfg.io.design_inputs.lib_paths.empty()) {
+      const auto lib_flags = scan_liberty_dont_use_cells(cfg.io.design_inputs.lib_paths);
+      for (ieco::MasterId mid = 0; mid < design.numMasters(); ++mid) {
+        const std::string mname(design.masterName(mid));
+        if (lib_flags.dont_use_cells.count(mname) > 0 ||
+            lib_flags.dont_touch_cells.count(mname) > 0) {
+          design.setDontUseMaster(mid, true);
         }
       }
     }

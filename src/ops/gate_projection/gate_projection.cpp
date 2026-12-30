@@ -41,6 +41,11 @@ void validate_data(const GateProjectionData& data) {
                     && data.flat_libcell_leakage.numel() == data.flat_libcell_info.size(0),
                 "gate projection flat_libcell_leakage length mismatch");
   }
+  if (data.flat_libcell_dont_use.defined() && data.flat_libcell_dont_use.numel() > 0) {
+    TORCH_CHECK(data.flat_libcell_dont_use.dim() == 1
+                    && data.flat_libcell_dont_use.numel() == data.flat_libcell_info.size(0),
+                "gate projection flat_libcell_dont_use length mismatch");
+  }
 }
 
 torch::Tensor select_inst_ids(const GateProjectionData& data, const torch::Tensor& inst_ids) {
@@ -200,6 +205,12 @@ GateProjectionCandidates enumerate_gate_projection_candidates(const GateProjecti
     auto safe_vts = candidate_vts.clamp(0, vt_mask.size(1) - 1);
     auto vt_legal = vt_mask.gather(1, safe_vts);
     legal &= ~sizeable_rows_2d | vt_legal;
+  }
+  if (data.flat_libcell_dont_use.defined() && data.flat_libcell_dont_use.numel() > 0) {
+    auto dont_use = data.flat_libcell_dont_use.to(device, torch::kBool);
+    auto cand_dont_use = dont_use.index({safe_cells});
+    auto is_current = (candidate_cells == current_cells.unsqueeze(1));
+    legal &= ~sizeable_rows_2d | (~cand_dont_use) | is_current;
   }
   return {inst_ids, main_ids, current_cells, current_offsets, candidate_cells, candidate_offsets,
           candidate_names, candidate_sizes, candidate_vts, candidate_leakage, candidate_mask, legal};

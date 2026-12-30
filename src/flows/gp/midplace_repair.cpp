@@ -1,4 +1,5 @@
 #include <ecc_placeopt/cell_padding.h>
+#include <ecc_placeopt/liberty_dont_use.h>
 #include <ecc_placeopt/flows/gp/midplace_repair.h>
 #include <ecc_placeopt/flows/place_opt_unified.hpp>
 #include <ecc_placeopt/flows/unified_flow_types.hpp>
@@ -806,6 +807,7 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
         std::clog << "[S5B1-W1-HFN] skipped: GP0/midplace SpatialHFN trees already co-placed in GP1\n";
       } else {
         bool hfn_timing_ok = false;
+        bool hfn_used_opensta = false;
         if (cfg_.discrete.s5b1_cone_opt_use_opensta &&
             ieco::TimingView::isOpenStaAvailable() &&
             !cfg_.io.design_inputs.lib_paths.empty() &&
@@ -821,12 +823,23 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
           ocfg.thread_count = std::max(1, cfg_.discrete.s5b1_cone_opt_sta_threads);
           ocfg.propagate_all_clocks = false;
           hfn_timing_ok = hfn_sess.timing().attachFromOpenSta(ocfg);
+          hfn_used_opensta = hfn_timing_ok;
         }
         if (!hfn_timing_ok) {
           hfn_timing_ok = hfn_sess.timing().attachFromCurrentIsta();
         }
         if (hfn_timing_ok) {
           auto& hdes = hfn_sess.design();
+          if (!hfn_used_opensta && !cfg_.io.design_inputs.lib_paths.empty()) {
+            const auto lib_flags = scan_liberty_dont_use_cells(cfg_.io.design_inputs.lib_paths);
+            for (ieco::MasterId mid = 0; mid < hdes.numMasters(); ++mid) {
+              const std::string mname(hdes.masterName(mid));
+              if (lib_flags.dont_use_cells.count(mname) > 0 ||
+                  lib_flags.dont_touch_cells.count(mname) > 0) {
+                hdes.setDontUseMaster(mid, true);
+              }
+            }
+          }
           if (!cfg_.discrete.s5b1_cone_opt_dont_use.empty()) {
             applyDontUsePatterns(hdes, cfg_.discrete.s5b1_cone_opt_dont_use);
           }

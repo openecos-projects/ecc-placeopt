@@ -9,6 +9,7 @@
 // read_qualification_arrays (placeio_ecc/timing_schema.py:16-24) reshapes the
 // qualification pairs to (-1, 2).
 
+#include <ecc_placeopt/liberty_dont_use.h>
 #include <ecc_placeopt/macro_place_db_timing.h>
 #include <ecc_placeopt/ops/placeio_ecc/timing_schema.h>
 
@@ -293,6 +294,7 @@ MacroPlaceDBTiming MacroPlaceDBTiming::from_rawdb(const python_interface::PlaceD
   m.flat_libcell_width = cell_vector(t.flat_libcell_width, "flat_libcell_width");
   m.flat_libcell_height = cell_vector(t.flat_libcell_height, "flat_libcell_height");
   m.flat_libcell_leakage = cell_vector(t.flat_libcell_leakage, "flat_libcell_leakage");
+  m.flat_libcell_dont_use = NdArray<bool>(std::vector<bool>(static_cast<std::size_t>(num_cells), false));
   {
     // _normalize_flat_libcell_limit_info
     if (t.flat_libcell_main_id2size_vt_limit.empty()) {
@@ -423,6 +425,52 @@ MacroPlaceDBTiming MacroPlaceDBTiming::from_rawdb(const python_interface::PlaceD
   m.r_unit = t.r_unit;
   m.c_unit = t.c_unit;
   return m;
+}
+
+int64_t MacroPlaceDBTiming::apply_liberty_dont_use(
+    const std::vector<std::filesystem::path>& lib_paths,
+    const std::vector<std::string>& extra_dont_use_patterns) {
+  const std::size_t num_cells = flat_libcell_names.size();
+  if (num_cells == 0) return 0;
+  if (flat_libcell_dont_use.size() != static_cast<int64_t>(num_cells)) {
+    flat_libcell_dont_use = NdArray<bool>(std::vector<bool>(num_cells, false));
+  }
+  if (lib_paths.empty() && extra_dont_use_patterns.empty()) return 0;
+
+  const auto flags = scan_liberty_dont_use_cells(lib_paths);
+  if (flags.dont_use_cells.empty() && flags.dont_touch_cells.empty() &&
+      extra_dont_use_patterns.empty()) {
+    return 0;
+  }
+
+  int64_t marked = 0;
+  for (std::size_t c = 0; c < num_cells; ++c) {
+    const std::string& name = flat_libcell_names[c];
+    bool is_du = flags.dont_use_cells.count(name) > 0 || flags.dont_touch_cells.count(name) > 0;
+    if (!is_du) {
+      for (const auto& pat : extra_dont_use_patterns) {
+        if (!pat.empty() && wildcard_match_cell_name(pat, name)) {
+          is_du = true;
+          break;
+        }
+      }
+    }
+    if (is_du && !flat_libcell_dont_use.data[c]) {
+      flat_libcell_dont_use.data[c] = true;
+      ++marked;
+    }
+  }
+
+  if (!flags.dont_touch_cells.empty() && inst_cell_id.size() == inst_is_sizeable.size()) {
+    for (int64_t inst = 0; inst < inst_cell_id.size(); ++inst) {
+      const int32_t c = inst_cell_id.data[inst];
+      if (c >= 0 && static_cast<std::size_t>(c) < num_cells &&
+          flags.dont_touch_cells.count(flat_libcell_names[static_cast<std::size_t>(c)]) > 0) {
+        inst_is_sizeable.data[inst] = false;
+      }
+    }
+  }
+  return marked;
 }
 
 void MacroPlaceDBTiming::scale(float scale_factor) {

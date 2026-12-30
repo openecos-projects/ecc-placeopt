@@ -434,7 +434,9 @@ DiscreteTimingOwner::DiscreteTimingOwner(PlaceOptConfig& cfg, MacroPlaceDB& plac
     : cfg_(cfg), placedb_(placedb), data_(data), ops_(ops) {
   static const std::vector<std::string> kEmptyNames;
   const auto& libcell_names = placedb.timing ? placedb.timing->flat_libcell_names : kEmptyNames;
-  candidates_ = ops::build_quad_candidate_table(data.sizing.flat_libcell_info, data.sizing.flat_libcell_leakage, libcell_names);
+  candidates_ = ops::build_quad_candidate_table(
+      data.sizing.flat_libcell_info, data.sizing.flat_libcell_leakage, libcell_names,
+      data.sizing.flat_libcell_dont_use);
   if (cfg.discrete.timing_action_gradient_mode != ActionGradientMode::LutAction) {
     throw std::runtime_error(std::string("ecc-placeopt: timing_action_gradient_mode ")
                              + to_string(cfg.discrete.timing_action_gradient_mode) + " sizing is not migrated yet");

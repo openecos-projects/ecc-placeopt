@@ -733,14 +733,28 @@ void filter_sizing_candidates_with_policy(
     int64_t inst_id;
     int target_cell_id;
   };
+  torch::Tensor dont_use_cpu;
+  const bool* dont_use_ptr = nullptr;
+  int64_t dont_use_len = 0;
+  if (owner.data().sizing.flat_libcell_dont_use.defined() &&
+      owner.data().sizing.flat_libcell_dont_use.numel() > 0) {
+    dont_use_cpu = owner.data().sizing.flat_libcell_dont_use.detach().cpu().to(torch::kBool).contiguous();
+    dont_use_ptr = dont_use_cpu.data_ptr<bool>();
+    dont_use_len = dont_use_cpu.numel();
+  }
   std::vector<RankedEntry> ranked;
   ranked.reserve(selected_scores.size());
   for (const auto& item : selected_scores) {
+    const int target_cell = item.at("target_cell_id").get<int>();
+    if (dont_use_ptr != nullptr && target_cell >= 0 && target_cell < dont_use_len &&
+        dont_use_ptr[target_cell]) {
+      continue;
+    }
     const auto pred_it = item.find("predicted_delta_obj");
     const double d = (pred_it != item.end() && !pred_it->is_null())
                          ? pred_it->get<double>()
                          : std::numeric_limits<double>::infinity();
-    ranked.push_back({d, item.at("instance_id").get<int64_t>(), item.at("target_cell_id").get<int>()});
+    ranked.push_back({d, item.at("instance_id").get<int64_t>(), target_cell});
   }
   std::sort(ranked.begin(), ranked.end(), [](const RankedEntry& a, const RankedEntry& b) {
     if (a.delta != b.delta) return a.delta < b.delta;

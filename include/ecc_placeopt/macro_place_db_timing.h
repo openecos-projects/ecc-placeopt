@@ -14,6 +14,7 @@
 #include <ecc_placeopt/params.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,6 +92,7 @@ struct MacroPlaceDBTiming {
   std::vector<std::string> flat_libcell_names;
   F32 flat_libcell_info;  ///< (n, 4): cell id, main id, size index, vt index
   F32 flat_libcell_width, flat_libcell_height, flat_libcell_leakage;
+  NdArray<bool> flat_libcell_dont_use;  ///< (n,): true when cell is marked dont_use/dont_touch in Liberty or config patterns
   std::vector<std::string> flat_libcell_main_type_names;
   I32 flat_libcell_main_id2size_vt_limit;  ///< (n, 3)
   NdArray<bool> main_id_is_sizeable;
@@ -110,6 +112,12 @@ struct MacroPlaceDBTiming {
   /// (backend_caps.has_diff_sizing_metadata is true).
   static MacroPlaceDBTiming from_rawdb(const python_interface::PlaceDB& geometry,
                                        const python_interface::PlaceDBTiming& timing);
+
+  /// Mark Liberty `dont_use`/`dont_touch` cells and wildcard dont_use patterns
+  /// in `flat_libcell_dont_use`, and freeze `inst_is_sizeable` for instances
+  /// currently using a `dont_touch` master. Returns the number of masked cells.
+  int64_t apply_liberty_dont_use(const std::vector<std::filesystem::path>& lib_paths,
+                                 const std::vector<std::string>& extra_dont_use_patterns = {});
 
   /// The timing part of MacroPlaceDB.scale.
   void scale(float scale_factor);

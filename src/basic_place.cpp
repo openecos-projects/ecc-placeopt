@@ -491,6 +491,7 @@ PlaceDataCollection::PlaceDataCollection(const torch::Tensor& pos_, const PlaceO
     sizing.flat_libcell_width = nd(m.flat_libcell_width);
     sizing.flat_libcell_height = nd(m.flat_libcell_height);
     sizing.flat_libcell_leakage = nd(m.flat_libcell_leakage);
+    sizing.flat_libcell_dont_use = nd_opt(m.flat_libcell_dont_use);
     sizing.flat_libcell_main_id2size_vt_limit = nd(m.flat_libcell_main_id2size_vt_limit);
     sizing.main_id_is_sizeable = nd(m.main_id_is_sizeable);
     sizing.inst_cell_id = nd(m.inst_cell_id);

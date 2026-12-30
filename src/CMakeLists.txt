@@ -62,6 +62,7 @@ add_library(ecc_placeopt_core STATIC
   numpy_compat.cpp
   numpy_argsort.cpp
   macro_place_db/macro_place_db.cpp
+  liberty_dont_use.cpp
   macro_place_db/macro_place_db_timing.cpp
   ops/placeio_ecc/timing_schema.cpp
   basic_place.cpp

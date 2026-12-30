@@ -461,7 +461,7 @@ Params::Json NonLinearPlace::sync_projected_real_size(const PlaceOptConfig& cfg)
       d.sizing.inst_main_id, d.sizing.inst_cell_id, d.sizing.inst_libcell_offset, d.sizing.inst_is_sizeable,
       d.sizing.inst_size_lower, d.sizing.inst_size_upper, d.sizing.inst_vt_mask,
       d.sizing.main_id_2_cell_id_start, d.sizing.flat_libcell_info,
-      d.sizing.flat_libcell_leakage};
+      d.sizing.flat_libcell_leakage, d.sizing.flat_libcell_dont_use};
   const auto candidates = ops::enumerate_gate_projection_candidates(projection_data, inst_ids);
   auto scoring_context = build_projection_scoring_context(cfg, d, candidates, d.get_size_var(), &op_collections);
   const auto projection = ops::project_gate_projection(

@@ -28,9 +28,12 @@
 #include <ecc_placeopt/flows/discrete/buffer_commit.h>
 #include <ecc_placeopt/flows/gr_sizing.h>
 #include <ecc_placeopt/legalizer/incremental_abacus.hpp>
+#include <ecc_placeopt/liberty_dont_use.h>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/ops/buffer_insertion/candidate_set.h>
 #include <ecc_placeopt/ops/buffer_insertion/segment_count_topology.h>
+#include <ecc_placeopt/ops/discrete_gradient_topk/action_tables.h>
+#include <ecc_placeopt/ops/gate_projection/gate_projection.h>
 #include <ecc_placeopt/ops/placeio_ecc/timing_schema.h>
 #include <ecc_placeopt/ops/timing_propagation/early_propagation.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
@@ -950,6 +953,257 @@ void testOracle3StrictBufferCommitCompleteness() {
   std::cout << "[PASS] Test 3 (Strict Buffer Commit Completeness): all 7 contract cases passed\n";
 }
 
+// =============================================================================
+// Test 4: Liberty `dont_use` / `dont_touch` Filtering across Liberty Scanner,
+//         MacroPlaceDBTiming, Quad Candidate Lattice, Gate Projection & OpenSTA
+// =============================================================================
+void testTest4LibertyDontUseFiltering() {
+  using namespace ecc_placeopt;
+  using namespace ecc_placeopt::ops;
+  using namespace ecc_placeopt::opt;
+
+  const fs::path tmp =
+      fs::temp_directory_path() / ("ecc_liberty_dont_use_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  // Synthetic Liberty with:
+  //   - BUFX1, BUFX2 (legal)
+  //   - GBUFX4 (faster, wider drive, marked `dont_use : true; dont_touch : true;`)
+  //   - DFFX1, DFFX2 (legal; DFFX1 also contains a commented-out dont_use and a pin-level
+  //     nested attribute to verify brace-depth and comment-aware parsing)
+  //   - GDFFX2 (faster FF, marked `dont_use : true;`)
+  std::string lib = makeOracleLiberty("du_test_lib", 1.0);
+  // Splice additional cells right before the final closing brace of the library.
+  const auto close_pos = lib.rfind('}');
+  check(close_pos != std::string::npos, "malformed oracle liberty");
+  const std::string extra_cells =
+      "  cell (BUFX2) {\n"
+      "    /* dont_use : true; */\n"
+      "    area : 0.8;\n"
+      "    pin (A) { direction : input; capacitance : 0.006; max_transition : 200.0; }\n"
+      "    pin (Y) { direction : output; function : \"A\"; max_capacitance : 0.40; max_transition : 200.0;\n"
+      "      timing () { related_pin : \"A\"; timing_sense : positive_unate; timing_type : combinational;\n"
+      "        cell_rise (lut_2x2) { values (\"18.0, 42.0\", \"28.0, 52.0\"); }\n"
+      "        cell_fall (lut_2x2) { values (\"16.0, 38.0\", \"26.0, 48.0\"); }\n"
+      "        rise_transition (lut_2x2) { values (\"14.0, 44.0\", \"22.0, 52.0\"); }\n"
+      "        fall_transition (lut_2x2) { values (\"13.0, 40.0\", \"21.0, 48.0\"); }\n"
+      "      }\n    }\n  }\n"
+      "  cell (GBUFX4) {\n"
+      "    area : 0.9;\n"
+      "    dont_use : true;\n"
+      "    dont_touch : true;\n"
+      "    pin (A) { direction : input; capacitance : 0.005; max_transition : 200.0; }\n"
+      "    pin (Y) { direction : output; function : \"A\"; max_capacitance : 0.80; max_transition : 200.0;\n"
+      "      timing () { related_pin : \"A\"; timing_sense : positive_unate; timing_type : combinational;\n"
+      "        cell_rise (lut_2x2) { values (\"12.0, 22.0\", \"20.0, 30.0\"); }\n"
+      "        cell_fall (lut_2x2) { values (\"11.0, 20.0\", \"19.0, 28.0\"); }\n"
+      "        rise_transition (lut_2x2) { values (\"10.0, 24.0\", \"18.0, 32.0\"); }\n"
+      "        fall_transition (lut_2x2) { values (\"10.0, 22.0\", \"18.0, 30.0\"); }\n"
+      "      }\n    }\n  }\n"
+      "  cell (DFFX2) {\n"
+      "    area : 2.0;\n"
+      "    ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
+      "    pin (CK) { direction : input; clock : true; capacitance : 0.006; max_transition : 200.0; }\n"
+      "    pin (D) { direction : input; capacitance : 0.004; max_transition : 200.0; }\n"
+      "    pin (Q) { direction : output; function : \"IQ\"; max_capacitance : 0.40; max_transition : 200.0;\n"
+      "      timing () { related_pin : \"CK\"; timing_type : rising_edge;\n"
+      "        cell_rise (lut_2x2) { values (\"32.0, 62.0\", \"42.0, 72.0\"); }\n"
+      "        cell_fall (lut_2x2) { values (\"30.0, 58.0\", \"40.0, 68.0\"); }\n"
+      "        rise_transition (lut_2x2) { values (\"16.0, 46.0\", \"24.0, 54.0\"); }\n"
+      "        fall_transition (lut_2x2) { values (\"15.0, 44.0\", \"23.0, 52.0\"); }\n"
+      "      }\n    }\n  }\n"
+      "  cell (GDFFX2) {\n"
+      "    area : 1.9;\n"
+      "    dont_use : true;\n"
+      "    ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
+      "    pin (CK) { direction : input; clock : true; capacitance : 0.005; max_transition : 200.0; }\n"
+      "    pin (D) { direction : input; capacitance : 0.004; max_transition : 200.0; }\n"
+      "    pin (Q) { direction : output; function : \"IQ\"; max_capacitance : 0.60; max_transition : 200.0;\n"
+      "      timing () { related_pin : \"CK\"; timing_type : rising_edge;\n"
+      "        cell_rise (lut_2x2) { values (\"22.0, 42.0\", \"30.0, 50.0\"); }\n"
+      "        cell_fall (lut_2x2) { values (\"20.0, 40.0\", \"28.0, 48.0\"); }\n"
+      "        rise_transition (lut_2x2) { values (\"12.0, 32.0\", \"20.0, 40.0\"); }\n"
+      "        fall_transition (lut_2x2) { values (\"12.0, 30.0\", \"20.0, 38.0\"); }\n"
+      "      }\n    }\n  }\n";
+  lib.insert(close_pos, extra_cells);
+  const fs::path lib_path = tmp / "du.lib";
+  writeText(lib_path, lib);
+
+  // 4a) Verify brace-depth & comment-aware Liberty scanner.
+  const auto scanned = scan_liberty_dont_use_cells(std::vector<fs::path>{lib_path});
+  check(scanned.dont_use_cells.count("GBUFX4") == 1 &&
+            scanned.dont_use_cells.count("GDFFX2") == 1 &&
+            scanned.dont_use_cells.size() == 2u,
+        "scan_liberty_dont_use_cells mismatch on dont_use_cells");
+  check(scanned.dont_touch_cells.count("GBUFX4") == 1 &&
+            scanned.dont_touch_cells.size() == 1u,
+        "scan_liberty_dont_use_cells mismatch on dont_touch_cells");
+  check(scanned.dont_use_cells.count("BUFX2") == 0,
+        "commented-out dont_use inside BUFX2 must not be flagged");
+
+  // 4b) Verify MacroPlaceDBTiming::apply_liberty_dont_use + build_quad_candidate_table +
+  //     project_gate_projection NEVER target GBUFX4 or GDFFX2!
+  MacroPlaceDBTiming mt;
+  // Cells: 0=BUFX1 (main 0, size 1, vt 0), 1=BUFX2 (main 0, size 2, vt 0),
+  //        2=GBUFX4 (main 0, size 4, vt 0, dont_use+dont_touch),
+  //        3=DFFX1 (main 1, size 1, vt 0), 4=DFFX2 (main 1, size 2, vt 0),
+  //        5=GDFFX2 (main 1, size 2, vt 1, dont_use)
+  mt.flat_libcell_names = {"BUFX1", "BUFX2", "GBUFX4", "DFFX1", "DFFX2", "GDFFX2"};
+  mt.inst_cell_id.data = {0, 2, 3};  // inst 0=BUFX1, inst 1=GBUFX4 (dont_touch!), inst 2=DFFX1
+  mt.inst_cell_id.shape = {3};
+  mt.inst_is_sizeable.data = {true, true, true};
+  mt.inst_is_sizeable.shape = {3};
+  const int64_t masked = mt.apply_liberty_dont_use({lib_path});
+  check(masked == 2, "expected exactly 2 Liberty dont_use cells masked");
+  check(mt.flat_libcell_dont_use.data == std::vector<bool>({false, false, true, false, false, true}),
+        "flat_libcell_dont_use mask mismatch");
+  check(mt.inst_is_sizeable.data[0] && !mt.inst_is_sizeable.data[1] && mt.inst_is_sizeable.data[2],
+        "instance with dont_touch master GBUFX4 must have inst_is_sizeable cleared");
+
+  auto info = torch::tensor(
+      {{0.0f, 0.0f, 1.0f, 0.0f},
+       {1.0f, 0.0f, 2.0f, 0.0f},
+       {2.0f, 0.0f, 4.0f, 0.0f},
+       {3.0f, 1.0f, 1.0f, 0.0f},
+       {4.0f, 1.0f, 2.0f, 0.0f},
+       {5.0f, 1.0f, 2.0f, 1.0f}},
+      torch::kFloat32);
+  auto leakage = torch::tensor({10.0f, 20.0f, 40.0f, 15.0f, 30.0f, 50.0f}, torch::kFloat32);
+  auto du_tensor = torch::tensor({false, false, true, false, false, true}, torch::kBool);
+
+  // Without flat_libcell_dont_use, BUFX2 steps up into GBUFX4 (cell 2) and DFFX2 VT-speeds up
+  // into GDFFX2 (cell 5) — proving the fail-before leak!
+  const auto unguarded = build_quad_candidate_table(info, leakage, mt.flat_libcell_names);
+  check(unguarded.target_cell_ids[1][kSizeUp].item<int64_t>() == 2,
+        "sanity check: unguarded table should reproduce BUFX2->GBUFX4 leak");
+  check(unguarded.target_cell_ids[4][kVtSpeedup].item<int64_t>() == 5,
+        "sanity check: unguarded table should reproduce DFFX2->GDFFX2 leak");
+
+  // With flat_libcell_dont_use, neither GBUFX4 nor GDFFX2 can ever appear as any target!
+  const auto guarded = build_quad_candidate_table(info, leakage, mt.flat_libcell_names, du_tensor);
+  check(guarded.target_cell_ids[0][kSizeUp].item<int64_t>() == 1,
+        "guarded BUFX1 kSizeUp should step to legal BUFX2");
+  check(guarded.target_cell_ids[1][kSizeUp].item<int64_t>() == -1,
+        "guarded BUFX2 kSizeUp must NOT step into dont_use GBUFX4");
+  check(guarded.target_cell_ids[3][kSizeUp].item<int64_t>() == 4,
+        "guarded DFFX1 kSizeUp should step to legal DFFX2");
+  check(guarded.target_cell_ids[4][kVtSpeedup].item<int64_t>() == -1,
+        "guarded DFFX2 kVtSpeedup must NOT step into dont_use GDFFX2");
+  for (int64_t r = 0; r < 6; ++r) {
+    for (int64_t a = 0; a < 4; ++a) {
+      const int64_t tgt = guarded.target_cell_ids[r][a].item<int64_t>();
+      check(tgt != 2 && tgt != 5, "dont_use cell leaked into quad candidate table!");
+    }
+  }
+
+  // Gate projection targeting size=4.0 on BUFX1 must project to BUFX2 (1), NOT GBUFX4 (2)!
+  GateProjectionData gp_data;
+  gp_data.inst_main_id = torch::tensor({0, 1}, torch::kLong);
+  gp_data.inst_cell_id = torch::tensor({0, 3}, torch::kLong);
+  gp_data.inst_libcell_offset = torch::tensor({0, 0}, torch::kLong);
+  gp_data.inst_is_sizeable = torch::tensor({true, true}, torch::kBool);
+  gp_data.inst_size_lower = torch::tensor({1.0f, 1.0f}, torch::kFloat32);
+  gp_data.inst_size_upper = torch::tensor({4.0f, 2.0f}, torch::kFloat32);
+  gp_data.inst_vt_mask = torch::tensor({{true, true}, {true, true}}, torch::kBool);
+  gp_data.main_id_2_cell_id_start = torch::tensor({0, 3, 6}, torch::kLong);
+  gp_data.flat_libcell_info = info;
+  gp_data.flat_libcell_leakage = leakage;
+  gp_data.flat_libcell_dont_use = du_tensor;
+  auto size_var = torch::tensor({4.0f, 2.0f}, torch::kFloat32);
+  auto vt_var = torch::tensor({{1.0f, 0.0f}, {0.0f, 1.0f}}, torch::kFloat32);
+  const auto proj = project_gate_projection(gp_data, size_var, vt_var);
+  check(proj.projected_cell_ids[0].item<int64_t>() == 1,
+        "gate projection must pick legal BUFX2 (1), never dont_use GBUFX4 (2)");
+  check(proj.projected_cell_ids[1].item<int64_t>() == 4,
+        "gate projection must pick legal DFFX2 (4), never dont_use GDFFX2 (5)");
+
+  // 4c) Live OpenSTA + RepairDesign: overloaded BUFX0P5 driver has BUFX1, BUFX2, and faster
+  //     dont_use GBUFX4 available; verify RepairDesign upsizes only to legal masters (0 GBUFX4).
+  std::string cell_lef = kOracleCellLef;
+  const auto end_lib_pos = cell_lef.rfind("END LIBRARY");
+  check(end_lib_pos != std::string::npos, "malformed oracle cell lef");
+  const std::string extra_lef =
+      "\nMACRO BUFX2\n"
+      "  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.800 BY 1.000 ; SYMMETRY X Y ; SITE core ;\n"
+      "  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.2 0.15 0.4 ; END END A\n"
+      "  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.2 0.75 0.4 ; END END Y\n"
+      "END BUFX2\n"
+      "MACRO GBUFX4\n"
+      "  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.900 BY 1.000 ; SYMMETRY X Y ; SITE core ;\n"
+      "  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.2 0.15 0.4 ; END END A\n"
+      "  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.75 0.2 0.85 0.4 ; END END Y\n"
+      "END GBUFX4\n";
+  cell_lef.insert(end_lib_pos, extra_lef);
+  writeText(tmp / "tech.lef", kOracleTechLef);
+  writeText(tmp / "cell.lef", cell_lef);
+  std::string def =
+      "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\n"
+      "DESIGN du_live_oracle ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+      "DIEAREA ( 0 0 ) ( 40000 20000 ) ;\n";
+  for (int r = 0; r < 16; ++r) {
+    def += "ROW ROW_" + std::to_string(r) + " core 1000 " + std::to_string(1000 + r * 1000) +
+           " N DO 180 BY 1 STEP 200 0 ;\n";
+  }
+  def += "COMPONENTS 8 ;\n"
+         "  - ff_src DFFX1 + PLACED ( 2000 2000 ) N ;\n"
+         "  - u_drv BUFX0P5 + PLACED ( 6000 2000 ) N ;\n";
+  for (int i = 0; i < 6; ++i) {
+    def += "  - u_ld_" + std::to_string(i) + " BIGLOAD + PLACED ( " +
+           std::to_string(12000 + i * 3000) + " 4000 ) N ;\n";
+  }
+  def += "END COMPONENTS\nPINS 2 ;\n"
+         "  - clk + NET clk + DIRECTION INPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;\n"
+         "  - d_in + NET d_in + DIRECTION INPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 4000 ) N ;\n"
+         "END PINS\nNETS 4 ;\n"
+         "  - clk ( PIN clk ) ( ff_src CK ) + USE CLOCK ;\n"
+         "  - d_in ( PIN d_in ) ( ff_src D ) ;\n"
+         "  - q_src ( ff_src Q ) ( u_drv A ) ;\n"
+         "  - n_load ( u_drv Y )";
+  for (int i = 0; i < 6; ++i) def += " ( u_ld_" + std::to_string(i) + " A )";
+  def += " ;\nEND NETS\nEND DESIGN\n";
+  writeText(tmp / "du.def", def);
+  writeText(tmp / "du.sdc", "create_clock -name clk -period 1000 [get_ports clk]\n");
+
+  check(ecc_placeopt_native::initConfig({{}, tmp / "out", tmp / "feat"}), "initConfig failed");
+  check(ecc_placeopt_native::initTechLef(tmp / "tech.lef"), "initTechLef failed");
+  check(ecc_placeopt_native::initLef({tmp / "cell.lef"}), "initLef failed");
+  check(ecc_placeopt_native::readDef(tmp / "du.def"), "readDef failed");
+
+  ieco::EcoSession sess;
+  check(sess.design().attachFromCurrentIdm(), "DesignView attach failed");
+  ieco::OpenStaAttachConfig ocfg;
+  ocfg.max_lib_paths = {lib_path.string()};
+  ocfg.min_lib_paths = {lib_path.string()};
+  ocfg.sdc_path = (tmp / "du.sdc").string();
+  ocfg.thread_count = 1;
+  check(sess.timing().attachFromOpenSta(ocfg), "OpenSTA attach failed");
+  auto& dv = sess.design();
+  auto& tv = sess.timing();
+  ecc_placeopt::analysis::ParasiticEstimator parasitics(dv, tv, nullptr);
+  parasitics.estimateAllPlacementRc();
+  tv.updateIncremental();
+  ecc_placeopt::legalizer::IncrementalAbacus abacus;
+  check(abacus.init(dv), "abacus.init failed");
+  const auto scale = ecc_placeopt::analysis::TechDesignScale::calibrate(dv, tv);
+  RepairDesignOptions rd_opts;
+  rd_opts.allow_buffering = false;
+  rd_opts.respect_dont_use = true;
+  rd_opts.max_passes = 2;
+  const auto rd_res = runRepairDesign(sess, parasitics, scale, &abacus, rd_opts);
+  check(rd_res.resized_drivers > 0u, "expected RepairDesign to upsize overloaded BUFX0P5 driver");
+  for (ieco::InstId id = 0; id < dv.numInstSlots(); ++id) {
+    if (!dv.isInstAlive(id)) continue;
+    const auto mname = dv.masterName(dv.instMaster(id));
+    check(mname != "GBUFX4" && mname != "GDFFX2",
+          "live RepairDesign selected dont_use master: " + std::string(mname));
+  }
+
+  std::cout << "[PASS] Test 4 (Liberty dont_use filtering: scanner + MacroPlaceDBTiming + "
+               "QuadCandidateTable + GateProjection + OpenSTA RepairDesign): 0 dont_use masters emitted\n";
+  fs::remove_all(tmp);
+}
+
 }  // namespace
 
 int main() {
@@ -959,6 +1213,7 @@ int main() {
     testOracle2aBidirectionalPortProtectionOffline();
     testOracle2bLiveInoutAndTristateBufferProtection();
     testOracle3StrictBufferCommitCompleteness();
+    testTest4LibertyDontUseFiltering();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

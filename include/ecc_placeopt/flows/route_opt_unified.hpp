@@ -150,6 +150,131 @@ struct PostGrIcgSlewGuardDecision {
 /// on setup WNS, guarded `reg2reg` WNS, hold WNS, and data DRVs.
 PostGrIcgSlewGuardDecision evaluatePostGrIcgSlewGuard(const PostGrIcgSlewGuardMetrics& m);
 
+struct PostGrDrvOverflowGuardConfig {
+  double soft_abs_increase = 250.0;
+  double low_ovf_ratio = 1.60;
+  double mid_ovf_ratio = 1.25;
+  double high_ovf_ratio = 1.10;
+  double mid_ovf_threshold = 200.0;
+  double high_ovf_threshold = 2000.0;
+  // Unconditional ceiling that always trips an overflow cliff even when DRV
+  // violations drop by >= 50% from a low-overflow baseline (< mid_ovf_threshold).
+  double hard_low_ovf_cap = 450.0;
+};
+
+struct PostGrDrvOverflowCliffDecision {
+  bool ovf_cliff = false;
+  bool hard_cliff = false;
+  bool soft_cliff = false;
+  bool invalid_ovf = false;
+  double soft_ovf_cap = 0.0;
+  double hard_ovf_cap = 0.0;
+};
+
+inline PostGrDrvOverflowGuardConfig defaultRd72OverflowGuardConfig() {
+  return PostGrDrvOverflowGuardConfig{};
+}
+
+inline PostGrDrvOverflowGuardConfig defaultRd77bOverflowGuardConfig() {
+  PostGrDrvOverflowGuardConfig cfg;
+  cfg.soft_abs_increase = 150.0;
+  cfg.low_ovf_ratio = 2.00;
+  cfg.mid_ovf_ratio = 1.20;
+  cfg.high_ovf_ratio = 1.08;
+  cfg.mid_ovf_threshold = 200.0;
+  cfg.high_ovf_threshold = 2000.0;
+  cfg.hard_low_ovf_cap = 350.0;
+  return cfg;
+}
+
+/// Evaluate whether a Post-GR DRV repair wave tripped a GR overflow cliff.
+/// - `soft_ovf_cap = max(base_ovf + soft_abs_increase, base_ovf * tiered_ratio)` applies
+///   unconditionally when already congested (`base_ovf >= mid_ovf_threshold`) or whenever
+///   DRV count does not drop by at least 50% (`post_drv * 2 > base_drv` or `base_drv == 0`).
+/// - `hard_ovf_cap = max(hard_low_ovf_cap, soft_ovf_cap)` applies unconditionally even on
+///   >= 50% DRV reductions from a clean/low-overflow baseline, blocking catastrophic routing
+///   congestion explosions while still allowing modest overflow growth during genuine repair.
+inline PostGrDrvOverflowCliffDecision evaluatePostGrDrvOverflowCliff(
+    bool routing_attached, double base_ovf, double post_ovf, uint32_t base_drv,
+    uint32_t post_drv, const PostGrDrvOverflowGuardConfig& cfg = {}) {
+  PostGrDrvOverflowCliffDecision d;
+  if (!routing_attached) return d;
+  if (!std::isfinite(base_ovf) || !std::isfinite(post_ovf)) {
+    d.ovf_cliff = true;
+    d.hard_cliff = true;
+    d.invalid_ovf = true;
+    return d;
+  }
+  const double clamped_base = std::max(0.0, base_ovf);
+  const double ratio = (clamped_base >= cfg.high_ovf_threshold)
+                           ? cfg.high_ovf_ratio
+                           : ((clamped_base >= cfg.mid_ovf_threshold) ? cfg.mid_ovf_ratio
+                                                                      : cfg.low_ovf_ratio);
+  d.soft_ovf_cap = std::max(clamped_base + cfg.soft_abs_increase, clamped_base * ratio);
+  d.hard_ovf_cap = std::max(cfg.hard_low_ovf_cap, d.soft_ovf_cap);
+
+  const bool already_congested = (clamped_base >= cfg.mid_ovf_threshold);
+  const bool strong_drv_win =
+      (base_drv > 0u) &&
+      (static_cast<uint64_t>(post_drv) * 2ull <= static_cast<uint64_t>(base_drv));
+
+  d.hard_cliff = (post_ovf > d.hard_ovf_cap);
+  d.soft_cliff = (post_ovf > d.soft_ovf_cap) && (already_congested || !strong_drv_win);
+  d.ovf_cliff = d.hard_cliff || d.soft_cliff;
+  return d;
+}
+
+struct PostGrRisk77cGuardMetrics {
+  bool legal = true;
+  double util_before = 0.0;
+  double util_after = 0.0;
+  double util_cap = 0.945;
+  double ovf_before = 0.0;
+  double ovf_after = 0.0;
+  double setup_wns_before_s = 0.0;
+  double setup_wns_after_s = 0.0;
+  double hold_wns_before_s = 0.0;
+  double hold_wns_after_s = 0.0;
+  double raw_hold_before_s = 0.0;
+  double raw_hold_after_s = 0.0;
+  double hold_margin_s = 0.0;
+  uint32_t drv_before = 0;
+  uint32_t drv_after = 0;
+  bool guard_r2r = false;
+  double raw_r2r_before_s = std::numeric_limits<double>::infinity();
+  double raw_r2r_after_s = std::numeric_limits<double>::infinity();
+};
+
+struct PostGrRisk77cGuardDecision {
+  bool accept = true;
+  bool illegal = false;
+  bool util_exceeded = false;
+  bool ovf_exploded = false;
+  bool setup_regressed = false;
+  bool hold_regressed = false;
+  bool drv_regressed = false;
+  bool r2r_regressed = false;
+};
+
+/// Route-verified acceptance guard for Stage 7.7c proactive wire-fraction risk buffering.
+/// Evaluates hold/setup/DRV/overflow regressions strictly against the Stage 7.7c entry
+/// baseline so earlier Stage 7.7a/7.7b hold drift cannot trigger impossible rollback loops.
+PostGrRisk77cGuardDecision evaluatePostGrRisk77cGuard(const PostGrRisk77cGuardMetrics& m);
+
+struct PostGrRisk77cBisectBudget {
+  uint32_t max_trials = 24u;
+  size_t max_initial_chunk = 16u;
+  size_t min_chunk = 1u;
+};
+
+/// Scale speculative Stage 7.7c culprit-bisection rollback budget with netlist size so
+/// large designs avoid spending excessive wall time on full-chip GR+STA snapshot restores.
+inline PostGrRisk77cBisectBudget computePostGrRisk77cBisectBudget(size_t alive_nets) {
+  if (alive_nets >= 100000u) return {10u, 16u, 4u};
+  if (alive_nets >= 30000u) return {12u, 16u, 2u};
+  return {24u, 16u, 1u};
+}
+
 /// Bounded recursive wave culprit bisection for transactional RepairDesign waves:
 /// given a failed monolithic wave that edited `edited_nets`, partition into initial chunks
 /// of size `min(max_initial_chunk, ceil(N / 4))` and recursively bisect failing chunks down

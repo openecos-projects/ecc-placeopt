@@ -717,6 +717,42 @@ PostGrIcgSlewGuardDecision evaluatePostGrIcgSlewGuard(const PostGrIcgSlewGuardMe
   return d;
 }
 
+PostGrRisk77cGuardDecision evaluatePostGrRisk77cGuard(const PostGrRisk77cGuardMetrics& m) {
+  PostGrRisk77cGuardDecision d;
+  d.illegal = !m.legal;
+  d.util_exceeded = !analysis::withinUtilizationBudget(m.util_before, m.util_after, m.util_cap);
+  const double clamped_ovf = std::isfinite(m.ovf_before) ? std::max(0.0, m.ovf_before) : 0.0;
+  const double risk_ovf_cap = std::max(clamped_ovf + 40.0, clamped_ovf * 1.15);
+  d.ovf_exploded =
+      !std::isfinite(m.ovf_after) || !std::isfinite(m.ovf_before) || (m.ovf_after > risk_ovf_cap);
+  d.setup_regressed = !std::isfinite(m.setup_wns_after_s) ||
+                      (std::isfinite(m.setup_wns_before_s) &&
+                       m.setup_wns_after_s < m.setup_wns_before_s - 15e-12);
+  const double hold_floor_s = std::min(m.hold_wns_before_s, 0.0) - 2.0e-12;
+  const double target_raw_hold_floor_s =
+      (std::isfinite(m.hold_margin_s) && m.hold_margin_s > 0.0 && std::isfinite(m.raw_hold_before_s))
+          ? std::min(m.raw_hold_before_s, m.hold_margin_s)
+          : 0.0;
+  d.hold_regressed =
+      !std::isfinite(m.hold_wns_after_s) ||
+      (std::isfinite(m.hold_wns_before_s) &&
+       ((m.hold_wns_after_s < hold_floor_s) ||
+        (m.hold_wns_before_s >= 0.0 && m.hold_wns_after_s < -1.0e-12))) ||
+      (std::isfinite(m.hold_margin_s) && m.hold_margin_s > 0.0 &&
+       (!std::isfinite(m.raw_hold_after_s) ||
+        (m.raw_hold_after_s < target_raw_hold_floor_s - 5.0e-12)));
+  d.drv_regressed = (m.drv_after > m.drv_before);
+  if (m.guard_r2r) {
+    d.r2r_regressed = !std::isfinite(m.raw_r2r_after_s) ||
+                      (std::isfinite(m.raw_r2r_before_s) &&
+                       ((m.raw_r2r_after_s < m.raw_r2r_before_s - 15e-12) ||
+                        (m.raw_r2r_before_s > 0.0 && m.raw_r2r_after_s < -1.5e-12)));
+  }
+  d.accept = !(d.illegal || d.util_exceeded || d.ovf_exploded || d.setup_regressed ||
+               d.hold_regressed || d.drv_regressed || d.r2r_regressed);
+  return d;
+}
+
 RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                                          analysis::ParasiticEstimator& parasitics,
                                          analysis::TechDesignScale& scale,
@@ -1592,20 +1628,20 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           (pre_72_drv > 0)
               ? std::min(0.985, std::max(cfg.max_utilization, util_before_72 + 0.015))
               : std::min(cfg.max_utilization, 0.975);
-      const double rd72_ovf_cap = std::max(
-          ovf_before_72 + 250.0,
-          ovf_before_72 * (ovf_before_72 >= 2000.0 ? 1.10 : (ovf_before_72 >= 200.0 ? 1.25 : 1.60)));
+      const auto rd72_ovf_cfg = defaultRd72OverflowGuardConfig();
 
       auto evalRd72Accept = [&](const ieco::TimingMetrics& base_m, uint32_t base_drv,
                                 const ieco::TimingMetrics& post_m, uint32_t post_drv,
                                 double post_ovf, double post_util) -> bool {
-        const bool ovf_cliff = session.routing().isAttached() && (post_ovf > rd72_ovf_cap) &&
-                               (post_drv * 2u > base_drv);
+        if (!std::isfinite(post_m.setup_wns)) return false;
+        const auto ovf_dec = evaluatePostGrDrvOverflowCliff(
+            session.routing().isAttached(), ovf_before_72, post_ovf, base_drv, post_drv,
+            rd72_ovf_cfg);
         const bool sabotaged =
             (base_drv == 0 && (post_drv > 0 || post_m.setup_wns < base_m.setup_wns - 25e-12f)) ||
             (post_drv >= base_drv && post_m.setup_wns < base_m.setup_wns - 45e-12f) ||
             (post_m.setup_wns < base_m.setup_wns - 150e-12f) ||
-            (post_m.setup_wns < pre_72_m.setup_wns - 150e-12f) || ovf_cliff;
+            (post_m.setup_wns < pre_72_m.setup_wns - 150e-12f) || ovf_dec.ovf_cliff;
         const bool util_ok =
             analysis::withinUtilizationBudget(util_before_72, post_util, drv_util_cap_72);
         return util_ok && !sabotaged;
@@ -2714,7 +2750,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               (pre_77_m.hold_wns >= 0.0f && post_m.hold_wns < -1.0e-12f) ||
               (cfg.hold_margin_s > 0.0f && post_raw_hold < pre_77_target_hold_floor - 5.0e-12f);
           const bool up_broke_setup = (post_m.setup_wns < pre_77_m.setup_wns - 35e-12f);
-          const bool up_broke_ovf = post_ovf > up_ovf_cap;
+          const bool up_broke_ovf = !std::isfinite(post_ovf) || (post_ovf > up_ovf_cap);
           const bool up_util_ok =
               analysis::withinUtilizationBudget(util_before_77a, post_util, drv_util_cap_77a);
           return !up_broke_hold && !up_broke_setup && !up_broke_ovf && up_util_ok;
@@ -2892,10 +2928,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         const uint32_t pre_vios = dm.slew_violations + dm.cap_violations;
         const double drv_util_cap_77b =
             std::min(0.985, std::max(cfg.max_utilization, util_before_77b + 0.015));
-        const double rd77b_ovf_cap = std::max(
-            ovf_before_77b + 150.0,
-            ovf_before_77b * (ovf_before_77b >= 2000.0 ? 1.08
-                              : (ovf_before_77b >= 200.0 ? 1.20 : 2.0)));
+        const auto rd77b_ovf_cfg = defaultRd77bOverflowGuardConfig();
         auto evalRd77bAccept = [&](bool legal, uint32_t base_vios,
                                    const ieco::TimingMetrics& post_m, double post_ovf,
                                    double post_util) -> bool {
@@ -2906,18 +2939,19 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           }
           const uint32_t post_vios = post_m.slew_violations + post_m.cap_violations;
           const bool rd_wns_cliff = (post_m.setup_wns < dm.setup_wns - 150e-12f);
-          // Unconditional catastrophic setup/hold bounds even on >=50% DRV wins.
+          // Unconditional catastrophic setup/hold/overflow bounds even on >=50% DRV wins.
           const bool rd_catastrophic_wns = (post_m.setup_wns < dm.setup_wns - 300e-12f);
           const bool rd_hold_cliff =
               session.timing().hasDualCorner() &&
               (post_m.hold_wns < std::min(pre_77_m.hold_wns, 0.0f) - 10e-12f);
-          const bool rd_ovf_cliff = session.routing().isAttached() && (post_ovf > rd77b_ovf_cap);
+          const auto rd_ovf_dec = evaluatePostGrDrvOverflowCliff(
+              session.routing().isAttached(), ovf_before_77b, post_ovf, base_vios, post_vios,
+              rd77b_ovf_cfg);
           const bool rd_helped_drv = (post_vios < base_vios);
           const bool rd_util_ok =
               analysis::withinUtilizationBudget(util_before_77b, post_util, drv_util_cap_77b);
           const bool reject_cliff =
-              rd_catastrophic_wns || rd_hold_cliff ||
-              (rd_ovf_cliff && (ovf_before_77b >= 200.0 || post_vios * 2u > base_vios)) ||
+              rd_catastrophic_wns || rd_hold_cliff || rd_ovf_dec.ovf_cliff ||
               (rd_wns_cliff && post_vios * 2u > base_vios);
           return rd_helped_drv && rd_util_ok && !reject_cliff;
         };
@@ -3048,41 +3082,51 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         const double util_before_77c = computePostGrUtil();
         const double risk_util_cap = std::min(cfg.max_utilization, 0.945);
         if (ovf_before_77c < 500.0 && util_before_77c < risk_util_cap - 0.005) {
-          const auto pre_77c_m = session.timing().globalMetrics();
+          const auto pre_77c_det = session.timing().globalMetricsDetailed();
+          const auto& pre_77c_m = pre_77c_det.metrics;
+          const float pre_77c_raw_hold = std::isfinite(pre_77c_det.raw_hold_wns)
+                                             ? pre_77c_det.raw_hold_wns
+                                             : pre_77c_m.hold_wns;
+          const float pre_77c_target_hold_floor =
+              opt::detail::computeAreaRecoveryHoldFloor(pre_77c_raw_hold, cfg.hold_margin_s);
           const uint32_t pre_77c_drv = pre_77c_m.slew_violations + pre_77c_m.cap_violations;
           const float pre_77c_r2r =
               opt::detail::computeRawReg2RegSetupWns(session.design(), session.timing());
           const bool guard_77c_r2r =
               opt::detail::hasReg2RegSetupGuard(pre_77c_r2r, pre_77c_m.setup_wns);
-          const double risk_ovf_cap = std::max(ovf_before_77c + 40.0, ovf_before_77c * 1.15);
           const float risk_k_wire = has_captbl_77 ? 1.40f : 1.75f;
-          auto evalRisk77cAccept = [&](bool legal, const ieco::TrialTimingResult& post_det,
-                                       double post_ovf, double post_util) -> bool {
-            if (!legal) return false;
+          const float risk_hold_floor_s =
+              std::max(pre_77c_target_hold_floor, std::min(pre_77c_m.hold_wns, 0.0f)) +
+              std::max(scale.d_fo4, 20e-12f);
+          auto evalRisk77cDecision = [&](bool legal, const ieco::TrialTimingResult& post_det,
+                                         double post_ovf,
+                                         double post_util) -> PostGrRisk77cGuardDecision {
             const auto& post_m = post_det.metrics;
             const float post_raw_hold =
                 std::isfinite(post_det.raw_hold_wns) ? post_det.raw_hold_wns : post_m.hold_wns;
-            if (!analysis::withinUtilizationBudget(util_before_77c, post_util, risk_util_cap)) {
-              return false;
-            }
-            if (post_ovf > risk_ovf_cap) return false;
-            if (post_m.setup_wns < pre_77c_m.setup_wns - 15e-12f) return false;
-            if (post_m.hold_wns < pre_77_hold_floor) return false;
-            if (pre_77_m.hold_wns >= 0.0f && post_m.hold_wns < -1.0e-12f) return false;
-            if (cfg.hold_margin_s > 0.0f && post_raw_hold < pre_77_target_hold_floor - 5.0e-12f) {
-              return false;
-            }
-            const uint32_t post_drv = post_m.slew_violations + post_m.cap_violations;
-            if (post_drv > pre_77c_drv) return false;
-            if (guard_77c_r2r) {
-              const float post_r2r =
+            PostGrRisk77cGuardMetrics gm;
+            gm.legal = legal;
+            gm.util_before = util_before_77c;
+            gm.util_after = post_util;
+            gm.util_cap = risk_util_cap;
+            gm.ovf_before = ovf_before_77c;
+            gm.ovf_after = post_ovf;
+            gm.setup_wns_before_s = pre_77c_m.setup_wns;
+            gm.setup_wns_after_s = post_m.setup_wns;
+            gm.hold_wns_before_s = pre_77c_m.hold_wns;
+            gm.hold_wns_after_s = post_m.hold_wns;
+            gm.raw_hold_before_s = pre_77c_raw_hold;
+            gm.raw_hold_after_s = post_raw_hold;
+            gm.hold_margin_s = cfg.hold_margin_s;
+            gm.drv_before = pre_77c_drv;
+            gm.drv_after = post_m.slew_violations + post_m.cap_violations;
+            gm.guard_r2r = guard_77c_r2r;
+            gm.raw_r2r_before_s = pre_77c_r2r;
+            if (guard_77c_r2r && legal) {
+              gm.raw_r2r_after_s =
                   opt::detail::computeRawReg2RegSetupWns(session.design(), session.timing());
-              if (!std::isfinite(post_r2r) || (post_r2r < pre_77c_r2r - 15e-12f) ||
-                  (pre_77c_r2r > 0.0f && post_r2r < -1.5e-12f)) {
-                return false;
-              }
             }
-            return true;
+            return evaluatePostGrRisk77cGuard(gm);
           };
 
           std::vector<ieco::NetId> risk_edited_nets;
@@ -3098,6 +3142,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             risk_opts.cap_margin = cfg.cap_margin;
             risk_opts.max_fanout_override = 1e6f;
             risk_opts.allow_buffering = true;
+            risk_opts.check_hold = true;
+            risk_opts.hold_floor_s = risk_hold_floor_s;
             risk_opts.enable_wire_fraction_risk = true;
             risk_opts.wire_risk_k = risk_k_wire;
             risk_opts.min_wire_fraction = 0.50f;
@@ -3122,7 +3168,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 session.timing().updateIncremental();
               }
               const auto post_det = session.timing().globalMetricsDetailed();
-              if (evalRisk77cAccept(legal, post_det, liveGrOverflow(), computePostGrUtil())) {
+              const double post_ovf = liveGrOverflow();
+              const auto risk_dec =
+                  evalRisk77cDecision(legal, post_det, post_ovf, computePostGrUtil());
+              if (risk_dec.accept) {
                 abacus.commitTx();
                 risk_tx.commit();
                 res.post_gr_drv_buffers += rd_risk.inserted_buffers;
@@ -3132,6 +3181,19 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                           << " up=" << rd_risk.resized_drivers
                           << " nets=" << risk_edited_nets.size() << '\n';
               } else {
+                const auto& pm = post_det.metrics;
+                std::clog << "[iECO-POSTGR] ROLLBACK rd_risk_77c: ovf " << ovf_before_77c << "->"
+                          << post_ovf << " wns " << (pre_77c_m.setup_wns * 1e12f) << "->"
+                          << (pm.setup_wns * 1e12f) << "ps hold " << (pre_77c_m.hold_wns * 1e12f)
+                          << "->" << (pm.hold_wns * 1e12f) << "ps drv " << pre_77c_drv << "->"
+                          << (pm.slew_violations + pm.cap_violations)
+                          << " flags(leg=" << !risk_dec.illegal
+                          << ",util=" << !risk_dec.util_exceeded
+                          << ",ovf=" << !risk_dec.ovf_exploded
+                          << ",wns=" << !risk_dec.setup_regressed
+                          << ",hold=" << !risk_dec.hold_regressed
+                          << ",drv=" << !risk_dec.drv_regressed
+                          << ",r2r=" << !risk_dec.r2r_regressed << ")\n";
                 routes.rollback("rd_risk_77c", risk_tx, abacus, parasitics);
                 risk_monolithic_failed = true;
               }
@@ -3143,6 +3205,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
           if (risk_monolithic_failed && risk_edited_nets.size() > 1u) {
             uint32_t bis_bufs = 0;
             uint32_t bis_up = 0;
+            const auto bisect_budget =
+                computePostGrRisk77cBisectBudget(session.design().aliveNetCount());
             abacus.init(session.design());
             const auto [bis_ok, bis_skip] = bisectTransactionalNetWave(
                 risk_edited_nets,
@@ -3158,6 +3222,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   ro.cap_margin = cfg.cap_margin;
                   ro.max_fanout_override = 1e6f;
                   ro.allow_buffering = true;
+                  ro.check_hold = true;
+                  ro.hold_floor_s = risk_hold_floor_s;
                   ro.enable_wire_fraction_risk = true;
                   ro.wire_risk_k = risk_k_wire;
                   ro.min_wire_fraction = 0.50f;
@@ -3186,7 +3252,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                     session.timing().updateIncremental();
                   }
                   const auto post_det = session.timing().globalMetricsDetailed();
-                  if (evalRisk77cAccept(legal, post_det, liveGrOverflow(), computePostGrUtil())) {
+                  if (evalRisk77cDecision(legal, post_det, liveGrOverflow(), computePostGrUtil())
+                          .accept) {
                     abacus.commitTx();
                     sub_tx.commit();
                     if (ran_fallback_leg) abacus.init(session.design());
@@ -3199,7 +3266,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   if (ran_fallback_leg) abacus.init(session.design());
                   return false;
                 },
-                /*max_trials=*/24u, /*max_initial_chunk=*/16u, /*min_chunk=*/1u);
+                bisect_budget.max_trials, bisect_budget.max_initial_chunk, bisect_budget.min_chunk);
             res.post_gr_drv_buffers += bis_bufs;
             late_drv_bufs += bis_bufs;
             if (bis_ok > 0) {

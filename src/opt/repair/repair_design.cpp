@@ -1263,9 +1263,10 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               vn.drv_slew_viol || vn.load_slew_viol ||
               (cur_slew_ok && std::isfinite(eff_drv_max_slew) && cur_pred_slew > eff_drv_max_slew);
 
-          // Per-driver early-hold filter in speculative headroom mode
-          // (`!allow_buffering && check_hold`): check ONLY strictly unmargined raw violations so
-          // margined/detour-derated risk triggers NEVER bypass early-hold filtering!
+          // Per-driver early-hold filter in speculative headroom or wire-risk mode
+          // (`(!allow_buffering || enable_wire_fraction_risk) && check_hold`): check ONLY strictly
+          // unmargined raw violations so margined/wire-risk triggers never upsize hold-tight
+          // drivers (while wire-risk mode remains free to insert hold-safe repeater buffers).
           const bool is_hard_raw_cap =
               vn.raw_cap_viol ||
               (std::isfinite(raw_max_cap) && std::isfinite(raw_net_cap) &&
@@ -1275,7 +1276,8 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               (!is_pre_cts_multi_sink_icg && cur_raw_slew_ok && std::isfinite(raw_drv_max_slew) &&
                (cur_pred_raw_slew > raw_drv_max_slew));
           const bool skip_spec_for_hold =
-              !opts.allow_buffering && opts.check_hold && tv.hasDualCorner() &&
+              (!opts.allow_buffering || opts.enable_wire_fraction_risk) && opts.check_hold &&
+              tv.hasDualCorner() &&
               detail::shouldSkipSpeculativeUpsizeForHold(
                   is_hard_raw_cap || is_hard_raw_slew, active_drv_early_slack,
                   opts.hold_floor_s);

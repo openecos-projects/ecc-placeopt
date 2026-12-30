@@ -613,3 +613,11 @@ add_test(NAME dp_mig_05 COMMAND test_dp_mig_05)
 add_test(NAME no_python_runtime_dp_mig_05
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_dp_mig_05>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_route_opt_guards flows/test_route_opt_guards.cpp)
+target_link_libraries(test_route_opt_guards PRIVATE ecc_flows_unified EccTools::placeopt_native)
+set_target_properties(test_route_opt_guards PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME route_opt_guards COMMAND test_route_opt_guards)
+add_test(NAME no_python_runtime_route_opt_guards
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_route_opt_guards>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

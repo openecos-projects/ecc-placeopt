@@ -211,7 +211,7 @@ at::Tensor weighted_average_wirelength_backward(
   CHECK_EVEN(grad_intermediate);
   CHECK_CONTIGUOUS(grad_intermediate);
 
-  at::Tensor grad_out = grad_intermediate.mul_(grad_pos);
+  at::Tensor grad_out = grad_intermediate.mul(grad_pos);
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(
       pos, "computeWeightedAverageWirelengthMergedLauncher", [&] {

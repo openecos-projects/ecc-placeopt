@@ -29,6 +29,7 @@
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
+#include "ecc_placeopt/opt/repair/remove_buffers.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
@@ -4955,6 +4956,330 @@ END DESIGN
   }
 }
 
+void testPreCtsClockCombAndBufferRemovalProtection() {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("ecc_prects_cg_guard_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  auto writeText = [](const fs::path& p, const std::string& content) {
+    std::ofstream out(p);
+    check(static_cast<bool>(out), "failed to write " + p.string());
+    out << content;
+  };
+  try {
+    const fs::path tech_lef = tmp / "tech.lef";
+    const fs::path cell_lef = tmp / "cells.lef";
+    const fs::path lib_path = tmp / "cells.lib";
+    const fs::path def_path = tmp / "design.def";
+    const fs::path sdc_path = tmp / "design.sdc";
+    const fs::path cfg_path = tmp / "db.json";
+
+    writeText(tech_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE core
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.200 BY 1.000 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+END M2
+END LIBRARY
+)LEF");
+    writeText(cell_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFX1
+  CLASS CORE ;
+  SIZE 0.600 BY 1.000 ;
+  SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.200 0.150 0.800 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.450 0.200 0.550 0.800 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ;
+  SIZE 1.000 BY 1.000 ;
+  SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.200 0.150 0.800 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.850 0.200 0.950 0.800 ; END END Y
+END BUFX2
+MACRO AND2X0P5
+  CLASS CORE ;
+  SIZE 0.600 BY 1.000 ;
+  SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.200 0.150 0.500 ; END END A
+  PIN B DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.550 0.150 0.850 ; END END B
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.450 0.200 0.550 0.800 ; END END Y
+END AND2X0P5
+MACRO AND2X1
+  CLASS CORE ;
+  SIZE 1.000 BY 1.000 ;
+  SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.200 0.150 0.500 ; END END A
+  PIN B DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.550 0.150 0.850 ; END END B
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.850 0.200 0.950 0.800 ; END END Y
+END AND2X1
+MACRO DFFX1
+  CLASS CORE ;
+  SIZE 2.000 BY 1.000 ;
+  SITE core ;
+  PIN CK DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.200 0.150 0.500 ; END END CK
+  PIN D  DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.050 0.550 0.150 0.850 ; END END D
+  PIN Q  DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.850 0.200 1.950 0.800 ; END END Q
+END DFFX1
+END LIBRARY
+)LEF");
+    writeText(lib_path, R"LIB(library(prects_cg_guard) {
+  technology(cmos);
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  slew_lower_threshold_pct_rise : 20; slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20; slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50; input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50; output_threshold_pct_fall : 50;
+  lu_table_template(d2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.50");
+    index_2 ("0.001, 0.200");
+  }
+  cell(BUFX1) {
+    area : 0.6;
+    pin(A) { direction : input; capacitance : 0.002; max_transition : 0.50; }
+    pin(Y) {
+      direction : output; function : "A"; max_capacitance : 0.300; max_transition : 0.50;
+      timing() {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.04, 0.12", "0.06, 0.15"); }
+        rise_transition(d2x2) { values("0.03, 0.10", "0.05, 0.12"); }
+        cell_fall(d2x2) { values("0.04, 0.12", "0.06, 0.15"); }
+        fall_transition(d2x2) { values("0.03, 0.10", "0.05, 0.12"); }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 0.004; max_transition : 0.50; }
+    pin(Y) {
+      direction : output; function : "A"; max_capacitance : 0.500; max_transition : 0.50;
+      timing() {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.02, 0.06", "0.03, 0.08"); }
+        rise_transition(d2x2) { values("0.015, 0.05", "0.02, 0.06"); }
+        cell_fall(d2x2) { values("0.02, 0.06", "0.03, 0.08"); }
+        fall_transition(d2x2) { values("0.015, 0.05", "0.02, 0.06"); }
+      }
+    }
+  }
+  cell(AND2X0P5) {
+    area : 0.6;
+    pin(A) { direction : input; capacitance : 0.001; max_transition : 0.50; }
+    pin(B) { direction : input; capacitance : 0.001; max_transition : 0.50; }
+    pin(Y) {
+      direction : output; function : "A & B"; max_capacitance : 0.100; max_transition : 0.50;
+      timing() {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.06, 0.25", "0.08, 0.30"); }
+        rise_transition(d2x2) { values("0.05, 0.22", "0.07, 0.28"); }
+        cell_fall(d2x2) { values("0.06, 0.25", "0.08, 0.30"); }
+        fall_transition(d2x2) { values("0.05, 0.22", "0.07, 0.28"); }
+      }
+      timing() {
+        related_pin : "B"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.06, 0.25", "0.08, 0.30"); }
+        rise_transition(d2x2) { values("0.05, 0.22", "0.07, 0.28"); }
+        cell_fall(d2x2) { values("0.06, 0.25", "0.08, 0.30"); }
+        fall_transition(d2x2) { values("0.05, 0.22", "0.07, 0.28"); }
+      }
+    }
+  }
+  cell(AND2X1) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 0.003; max_transition : 0.50; }
+    pin(B) { direction : input; capacitance : 0.003; max_transition : 0.50; }
+    pin(Y) {
+      direction : output; function : "A & B"; max_capacitance : 0.250; max_transition : 0.50;
+      timing() {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.03, 0.12", "0.04, 0.15"); }
+        rise_transition(d2x2) { values("0.02, 0.10", "0.03, 0.12"); }
+        cell_fall(d2x2) { values("0.03, 0.12", "0.04, 0.15"); }
+        fall_transition(d2x2) { values("0.02, 0.10", "0.03, 0.12"); }
+      }
+      timing() {
+        related_pin : "B"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values("0.03, 0.12", "0.04, 0.15"); }
+        rise_transition(d2x2) { values("0.02, 0.10", "0.03, 0.12"); }
+        cell_fall(d2x2) { values("0.03, 0.12", "0.04, 0.15"); }
+        fall_transition(d2x2) { values("0.02, 0.10", "0.03, 0.12"); }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 2.0;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.005; max_transition : 0.50; }
+    pin(D) { direction : input; capacitance : 0.002; }
+    pin(Q) {
+      direction : output; function : "IQ"; max_capacitance : 0.200;
+      timing() {
+        related_pin : "CK"; timing_type : rising_edge;
+        cell_rise(d2x2) { values("0.05, 0.10", "0.06, 0.12"); }
+        rise_transition(d2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+        cell_fall(d2x2) { values("0.05, 0.10", "0.06, 0.12"); }
+        fall_transition(d2x2) { values("0.02, 0.05", "0.03, 0.06"); }
+      }
+    }
+  }
+}
+)LIB");
+    // Pre-CTS DEF without `+ USE CLOCK` on clock nets so only OpenSTA classifies them as clock!
+    writeText(def_path, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN prects_cg_guard_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 2000 ) ;
+ROW ROW_0 core 0 0 N DO 100 BY 1 STEP 200 0 ;
+ROW ROW_1 core 0 1000 N DO 100 BY 1 STEP 200 0 ;
+PINS 4 ;
+- clk_i + NET clk_i + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 500 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- en_i  + NET en_i  + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 1000 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- d_i   + NET d_i   + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 1500 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- q_o   + NET q_o   + DIRECTION OUTPUT + USE SIGNAL + FIXED ( 19800 500 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+END PINS
+COMPONENTS 7 ;
+- u_clk_buf BUFX2 + PLACED ( 1000 0 ) N ;
+- u_clk_cg  AND2X1 + PLACED ( 3000 0 ) N ;
+- u_en_buf  BUFX2 + PLACED ( 1000 1000 ) N ;
+- u_data_buf BUFX2 + PLACED ( 5000 1000 ) N ;
+- u_data_and AND2X1 + PLACED ( 7000 1000 ) N ;
+- ff0 DFFX1 + PLACED ( 10000 0 ) N ;
+- ff1 DFFX1 + PLACED ( 14000 0 ) N ;
+END COMPONENTS
+NETS 10 ;
+- clk_i ( PIN clk_i ) ( u_clk_buf A ) ( ff0 CK ) ;
+- clk_buf_out ( u_clk_buf Y ) ( u_clk_cg A ) ;
+- en_i ( PIN en_i ) ( u_en_buf A ) ;
+- en_buf_out ( u_en_buf Y ) ( u_clk_cg B ) ;
+- clk_gated ( u_clk_cg Y ) ( ff1 CK ) ;
+- d_i ( PIN d_i ) ( ff0 D ) ;
+- ff0_q ( ff0 Q ) ( u_data_buf A ) ;
+- data_buf_out ( u_data_buf Y ) ( u_data_and A ) ( u_data_and B ) ;
+- data_and_out ( u_data_and Y ) ( ff1 D ) ;
+- q_o ( ff1 Q ) ( PIN q_o ) ;
+END NETS
+END DESIGN
+)DEF");
+    writeText(sdc_path, R"SDC(
+create_clock -name clk -period 2.000 [get_ports clk_i]
+set_input_delay 0.100 -clock clk [get_ports {en_i d_i}]
+set_output_delay 0.100 -clock clk [get_ports q_o]
+)SDC");
+    writeText(cfg_path, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
+                            "\",\"lef_paths\":[\"" + cell_lef.string() + "\"]}}");
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({cfg_path, "", ""}), "prects_cg initConfig");
+    check(ecc_placeopt_native::initTechLef(tech_lef), "prects_cg initTechLef");
+    check(ecc_placeopt_native::initLef({cell_lef}), "prects_cg initLef");
+    check(ecc_placeopt_native::readDef(def_path), "prects_cg readDef");
+
+    ieco::EcoSession sess;
+    check(sess.design().attachFromCurrentIdm(), "prects_cg attach IDM");
+    check(ieco::TimingView::isOpenStaAvailable(), "prects_cg requires OpenSTA");
+    ieco::OpenStaAttachConfig ocfg;
+    ocfg.max_lib_paths = {lib_path.string()};
+    ocfg.sdc_path = sdc_path.string();
+    ocfg.top_module_name = "prects_cg_guard_top";
+    ocfg.thread_count = 1;
+    check(sess.timing().attachFromOpenSta(ocfg), "prects_cg attach OpenSTA");
+
+    auto& dv = sess.design();
+    auto& tv = sess.timing();
+    ecc_placeopt::analysis::ParasiticEstimator pe(dv, tv);
+    pe.estimateAllPlacementRc(/*include_clocks=*/false);
+    tv.updateIncremental();
+
+    const ieco::InstId clk_buf = dv.findInst("u_clk_buf");
+    const ieco::InstId clk_cg = dv.findInst("u_clk_cg");
+    const ieco::InstId data_buf = dv.findInst("u_data_buf");
+    const ieco::InstId data_and = dv.findInst("u_data_and");
+    check(clk_buf != ieco::kInvalidId && clk_cg != ieco::kInvalidId &&
+              data_buf != ieco::kInvalidId && data_and != ieco::kInvalidId,
+          "prects_cg insts missing");
+    const ieco::NetId clk_buf_out = dv.findNet("clk_buf_out");
+    check(clk_buf_out != ieco::kInvalidId && !dv.isClockNet(clk_buf_out) &&
+              tv.isClockNet(clk_buf_out),
+          "clk_buf_out must start unmarked in DEF and classified as clock by OpenSTA");
+
+    // 1. Pre-placement removeRedundantBuffers must preserve clock-network buffers even when
+    //    DEF lacks `+ USE CLOCK`, while still removing redundant data-path buffers.
+    ecc_placeopt::opt::RemoveBuffersOptions rb_opts;
+    rb_opts.skip_clock_nets = true;
+    rb_opts.skip_io_connected = false;
+    const auto rb = ecc_placeopt::opt::removeRedundantBuffers(sess, nullptr, rb_opts);
+    check(dv.isInstAlive(clk_buf), "removeRedundantBuffers must preserve OpenSTA clock buffer u_clk_buf");
+    check(!dv.isInstAlive(data_buf), "removeRedundantBuffers must still remove data buffer u_data_buf");
+    check(rb.skipped_clock >= 1u && rb.removed_count >= 1u, "removeRedundantBuffers counts");
+
+    // 2. Pre-CTS AreaRecovery & setup_ops (probeUpsizePair/probeChainResize/tryLogicRestructure)
+    //    must NEVER downsize or restructure combinational clock gate u_clk_cg, while regular
+    //    positive-slack data gate u_data_and remains eligible for area recovery.
+    const ieco::MasterId orig_cg_master = dv.instMaster(clk_cg);
+    ecc_placeopt::opt::CellCandidates cands;
+    cands.build(dv, tv, true);
+    ecc_placeopt::analysis::LocalConeEvaluator eval(sess, pe, nullptr);
+    ecc_placeopt::opt::AreaRecoveryOptions ar_opts;
+    ar_opts.clk_period_s = 2.0e-9f;
+    ar_opts.d_fo4_s = 40e-12f;
+    ar_opts.hold_margin_s = -1.0f;
+    (void)ecc_placeopt::opt::runAreaRecovery(eval, cands, ar_opts);
+    check(dv.isInstAlive(clk_cg) && dv.instMaster(clk_cg) == orig_cg_master,
+          "AreaRecovery must never downsize combinational clock gate u_clk_cg");
+
+    ecc_placeopt::opt::SetupOpOptions s_opts;
+    s_opts.zero_displacement_only = false;
+    s_opts.search.ops = true;
+    check(!ecc_placeopt::opt::probeUpsizePair(clk_buf, clk_cg, eval, cands, nullptr, s_opts).has_value(),
+          "probeUpsizePair must reject combinational clock-network gates");
+    const std::array<ieco::InstId, 3> cg_chain{clk_buf, clk_cg, data_and};
+    check(!ecc_placeopt::opt::probeChainResize(cg_chain, eval, cands, nullptr, s_opts).has_value(),
+          "probeChainResize must reject chains containing combinational clock-network gates");
+    const auto lr = ecc_placeopt::opt::tryLogicRestructure(clk_buf, clk_cg, eval, cands, s_opts);
+    check(!lr.committed && dv.isInstAlive(clk_cg) && dv.instMaster(clk_cg) == orig_cg_master,
+          "tryLogicRestructure must reject combinational clock-network gates");
+
+    sess.flushAllAndDetach();
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    std::cout << "[PASS] Pre-CTS clock-network comb & clock-buffer removal protection\n";
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4978,6 +5303,7 @@ int main() {
     testHoldClosureFiveBugBundle();
     testAnalyticalPreProbePinCapCacheReuse();
     testCapTable3dRcIntegrityOnRoutingUpdatesAndRollbacks();
+    testPreCtsClockCombAndBufferRemovalProtection();
     std::cout << "test_p0_bugfixes PASSED\n";
     return 0;
   } catch (const std::exception& ex) {

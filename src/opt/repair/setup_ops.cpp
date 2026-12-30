@@ -702,8 +702,10 @@ std::optional<StructuralProposal> probeUpsizePair(ieco::InstId drv_inst, ieco::I
   auto& design = eval.design();
   if (!design.isInstAlive(drv_inst) || design.isInstProtected(drv_inst) ||
       design.isInstSequential(drv_inst) ||
+      isProtectedClockCombInst(design, eval.timing(), drv_inst) ||
       !design.isInstAlive(snk_inst) || design.isInstProtected(snk_inst) ||
-      design.isInstSequential(snk_inst)) {
+      design.isInstSequential(snk_inst) ||
+      isProtectedClockCombInst(design, eval.timing(), snk_inst)) {
     return std::nullopt;
   }
   const ieco::MasterId cur_d = design.instMaster(drv_inst);
@@ -1294,7 +1296,8 @@ std::optional<StructuralProposal> probeCloneInst(ieco::InstId inst,
     }
   }
   if (out_pin_count != 1 || out_net == ieco::kInvalidId || design.isClockNet(out_net) ||
-      design.isDontTouchNet(out_net) || timing.isClockNet(out_net)) {
+      design.isDontTouchNet(out_net) || timing.isClockNet(out_net) ||
+      isProtectedClockCombInst(design, timing, inst)) {
     return std::nullopt;
   }
   // Protect dont_touch and clock input nets before probing CloneGate.
@@ -4493,7 +4496,7 @@ std::optional<StructuralProposal> probeChainResize(std::span<const ieco::InstId>
   for (size_t i = 0; i < K; ++i) {
     const ieco::InstId g = chain_insts[i];
     if (g == ieco::kInvalidId || !design.isInstAlive(g) || design.isInstProtected(g) ||
-        design.isInstSequential(g)) {
+        design.isInstSequential(g) || isProtectedClockCombInst(design, timing, g)) {
       return std::nullopt;
     }
     for (size_t j = 0; j < i; ++j) {
@@ -4944,7 +4947,9 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
       design.isInstFixed(prev_inst) || design.isInstFixed(inst) ||
       design.isInstDontTouch(prev_inst) || design.isInstDontTouch(inst) ||
       design.isInstProtected(prev_inst) || design.isInstProtected(inst) ||
-      design.isInstSequential(prev_inst) || design.isInstSequential(inst)) {
+      design.isInstSequential(prev_inst) || design.isInstSequential(inst) ||
+      isProtectedClockCombInst(design, timing, prev_inst) ||
+      isProtectedClockCombInst(design, timing, inst)) {
     return out;
   }
 

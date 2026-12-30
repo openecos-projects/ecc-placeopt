@@ -125,6 +125,12 @@ class MacroPlaceDB {
   /// macroPlaceDB._exclude_clock_nets_from_timing_arcs().
   void exclude_clock_nets_from_timing_arcs();
 
+  /// Disable pre-CTS sizing on clock-network driver instances (e.g. combinational
+  /// clock gates, clock buffers/inverters, and ICGs whose outputs drive clock nets)
+  /// while preserving sizing eligibility on regular sequential and data-path cells.
+  /// Returns the number of instances whose sizing eligibility was cleared.
+  int64_t protect_clock_network_sizing();
+
   /// When timing metadata is loaded and rawdb.pin_direct contains non-direction
   /// tokens (e.g. legacy orientation strings such as "N_R0"/"FS_MX") or is
   /// empty, reconstruct canonical I/O directions ("INPUT"/"OUTPUT"/"INOUT")

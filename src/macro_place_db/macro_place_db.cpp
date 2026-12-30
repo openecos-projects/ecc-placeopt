@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -166,6 +167,7 @@ void MacroPlaceDB::init_db_impl(PlaceOptConfig& cfg, const python_interface::Pla
         clock_net_names.push_back(extra_clk);
       }
     }
+    (void)protect_clock_network_sizing();
     exclude_clock_nets_from_timing_arcs();
     native_cell_ids_ = timing->inst_cell_id.data;
     if (cfg.timing.timing_hold_enabled) {
@@ -977,6 +979,207 @@ void MacroPlaceDB::reconstruct_pin_directions_from_timing() {
   }
 }
 
+int64_t MacroPlaceDB::protect_clock_network_sizing() {
+  if (!timing) return 0;
+  const int64_t num_insts = timing->inst_is_sizeable.size();
+  const int32_t nn = num_nets();
+  const std::size_t np = pin2node_map.size();
+  if (num_insts <= 0 || nn <= 0 || np == 0 || pin2net_map.size() != np) return 0;
+
+  auto canonical_dir = [](const std::string& raw) -> std::string {
+    std::string tok;
+    tok.reserve(raw.size());
+    for (unsigned char c : raw) {
+      if (!std::isspace(c)) tok.push_back(static_cast<char>(std::toupper(c)));
+    }
+    return tok;
+  };
+  auto is_output_pin = [&](int32_t pin) -> bool {
+    if (pin < 0 || static_cast<std::size_t>(pin) >= np) return false;
+    if (static_cast<std::size_t>(pin) < pin_direct.size()) {
+      const std::string tok = canonical_dir(pin_direct[static_cast<std::size_t>(pin)]);
+      if (tok == "OUTPUT" || tok == "O" || tok == "OUT" || tok == "OUTPUT_TRISTATE" ||
+          tok == "INOUT" || tok == "IO") {
+        return true;
+      }
+      if (tok == "INPUT" || tok == "I" || tok == "IN") return false;
+    }
+    const int32_t net = pin2net_map[static_cast<std::size_t>(pin)];
+    return net >= 0 && net < timing->net2driver_pin_map.size() &&
+           timing->net2driver_pin_map.data[net] == pin;
+  };
+  auto is_input_pin = [&](int32_t pin) -> bool {
+    if (pin < 0 || static_cast<std::size_t>(pin) >= np) return false;
+    if (static_cast<std::size_t>(pin) < pin_direct.size()) {
+      const std::string tok = canonical_dir(pin_direct[static_cast<std::size_t>(pin)]);
+      if (tok == "INPUT" || tok == "I" || tok == "IN" || tok == "INOUT" || tok == "IO") {
+        return true;
+      }
+      if (tok == "OUTPUT" || tok == "O" || tok == "OUT" || tok == "OUTPUT_TRISTATE") return false;
+    }
+    const int32_t net = pin2net_map[static_cast<std::size_t>(pin)];
+    return net >= 0 && net < timing->net2driver_pin_map.size() &&
+           timing->net2driver_pin_map.data[net] >= 0 &&
+           timing->net2driver_pin_map.data[net] != pin;
+  };
+
+  std::unordered_map<std::string, int32_t> net_name_to_id;
+  net_name_to_id.reserve(static_cast<std::size_t>(nn));
+  for (int32_t nid = 0; nid < nn; ++nid) {
+    net_name_to_id.emplace(net_names[static_cast<std::size_t>(nid)], nid);
+  }
+
+  std::vector<uint8_t> is_clk_net(static_cast<std::size_t>(nn), 0);
+  bool any_clk = false;
+  for (int32_t nid : clock_net_ids()) {
+    if (nid >= 0 && nid < nn) {
+      is_clk_net[static_cast<std::size_t>(nid)] = 1;
+      any_clk = true;
+    }
+  }
+  for (const auto& sname : timing->clock_source_net_names) {
+    auto it = net_name_to_id.find(sname);
+    if (it != net_name_to_id.end() && it->second >= 0 && it->second < nn) {
+      is_clk_net[static_cast<std::size_t>(it->second)] = 1;
+      any_clk = true;
+    }
+  }
+  if (!any_clk) return 0;
+
+  // Identify sequential launch/capture instances so transitive clock traversal
+  // never crosses a sequential CK->Q boundary into data-enable cones.
+  std::vector<uint8_t> is_seq_node(static_cast<std::size_t>(num_insts), 0);
+  for (int32_t ck_pin : timing->clock_pins.data) {
+    if (ck_pin >= 0 && static_cast<std::size_t>(ck_pin) < np) {
+      const int32_t node = pin2node_map[static_cast<std::size_t>(ck_pin)];
+      if (node >= 0 && node < num_insts) is_seq_node[static_cast<std::size_t>(node)] = 1;
+    }
+  }
+  for (int32_t ff_pin : timing->FF_ids.data) {
+    if (ff_pin >= 0 && static_cast<std::size_t>(ff_pin) < np && is_output_pin(ff_pin)) {
+      const int32_t node = pin2node_map[static_cast<std::size_t>(ff_pin)];
+      if (node >= 0 && node < num_insts) is_seq_node[static_cast<std::size_t>(node)] = 1;
+    }
+  }
+  if (timing->flat_inst_arcs_by_level_start.size() >= 2 &&
+      timing->flat_inst_arcs_by_level.shape.size() == 2 &&
+      timing->flat_inst_arcs_by_level.shape[1] >= 2) {
+    const int64_t cols = timing->flat_inst_arcs_by_level.shape[1];
+    const int32_t lvl0_end = std::min<int32_t>(
+        timing->flat_inst_arcs_by_level_start.data[1],
+        static_cast<int32_t>(timing->flat_inst_arcs_by_level.shape[0]));
+    for (int32_t row = 0; row < lvl0_end; ++row) {
+      const int32_t out_pin = timing->flat_inst_arcs_by_level.data[static_cast<std::size_t>(row * cols + 1)];
+      if (out_pin >= 0 && static_cast<std::size_t>(out_pin) < np) {
+        const int32_t node = pin2node_map[static_cast<std::size_t>(out_pin)];
+        if (node >= 0 && node < num_insts) is_seq_node[static_cast<std::size_t>(node)] = 1;
+      }
+    }
+  }
+
+  // Transitive combinational clock-network closure:
+  // Forward from known clock nets AND backward from known clock nets through
+  // non-sequential cells captures multi-level combinational clock-gating chains
+  // without ever touching data-enable cones or regular sequential cells.
+  if (flat_net2pin_start_map.size() == static_cast<std::size_t>(nn + 1) &&
+      flat_node2pin_start_map.size() >= static_cast<std::size_t>(num_insts + 1)) {
+    std::vector<uint8_t> fwd_net(static_cast<std::size_t>(nn), 0);
+    std::vector<uint8_t> fwd_node(static_cast<std::size_t>(num_insts), 0);
+    std::deque<int32_t> q;
+    for (int32_t nid = 0; nid < nn; ++nid) {
+      if (is_clk_net[static_cast<std::size_t>(nid)]) {
+        fwd_net[static_cast<std::size_t>(nid)] = 1;
+        q.push_back(nid);
+      }
+    }
+    while (!q.empty()) {
+      const int32_t net = q.front();
+      q.pop_front();
+      const int32_t pb = flat_net2pin_start_map[static_cast<std::size_t>(net)];
+      const int32_t pe = flat_net2pin_start_map[static_cast<std::size_t>(net + 1)];
+      for (int32_t idx = pb; idx < pe; ++idx) {
+        const int32_t pin = flat_net2pin_map[static_cast<std::size_t>(idx)];
+        if (!is_input_pin(pin)) continue;
+        const int32_t node = pin2node_map[static_cast<std::size_t>(pin)];
+        if (node < 0 || node >= num_insts || is_seq_node[static_cast<std::size_t>(node)] ||
+            fwd_node[static_cast<std::size_t>(node)]) {
+          continue;
+        }
+        fwd_node[static_cast<std::size_t>(node)] = 1;
+        const int32_t nb = flat_node2pin_start_map[static_cast<std::size_t>(node)];
+        const int32_t ne = flat_node2pin_start_map[static_cast<std::size_t>(node + 1)];
+        for (int32_t j = nb; j < ne; ++j) {
+          const int32_t op = flat_node2pin_map[static_cast<std::size_t>(j)];
+          if (!is_output_pin(op)) continue;
+          const int32_t onet = pin2net_map[static_cast<std::size_t>(op)];
+          if (onet >= 0 && onet < nn && !fwd_net[static_cast<std::size_t>(onet)]) {
+            fwd_net[static_cast<std::size_t>(onet)] = 1;
+            q.push_back(onet);
+          }
+        }
+      }
+    }
+
+    std::vector<uint8_t> bwd_net(static_cast<std::size_t>(nn), 0);
+    std::vector<uint8_t> bwd_node(static_cast<std::size_t>(num_insts), 0);
+    for (int32_t nid = 0; nid < nn; ++nid) {
+      if (is_clk_net[static_cast<std::size_t>(nid)]) {
+        bwd_net[static_cast<std::size_t>(nid)] = 1;
+        q.push_back(nid);
+      }
+    }
+    while (!q.empty()) {
+      const int32_t net = q.front();
+      q.pop_front();
+      const int32_t pb = flat_net2pin_start_map[static_cast<std::size_t>(net)];
+      const int32_t pe = flat_net2pin_start_map[static_cast<std::size_t>(net + 1)];
+      for (int32_t idx = pb; idx < pe; ++idx) {
+        const int32_t pin = flat_net2pin_map[static_cast<std::size_t>(idx)];
+        if (!is_output_pin(pin)) continue;
+        const int32_t node = pin2node_map[static_cast<std::size_t>(pin)];
+        if (node < 0 || node >= num_insts || is_seq_node[static_cast<std::size_t>(node)] ||
+            bwd_node[static_cast<std::size_t>(node)]) {
+          continue;
+        }
+        bwd_node[static_cast<std::size_t>(node)] = 1;
+        const int32_t nb = flat_node2pin_start_map[static_cast<std::size_t>(node)];
+        const int32_t ne = flat_node2pin_start_map[static_cast<std::size_t>(node + 1)];
+        for (int32_t j = nb; j < ne; ++j) {
+          const int32_t ip = flat_node2pin_map[static_cast<std::size_t>(j)];
+          if (!is_input_pin(ip)) continue;
+          const int32_t inet = pin2net_map[static_cast<std::size_t>(ip)];
+          if (inet >= 0 && inet < nn && !bwd_net[static_cast<std::size_t>(inet)]) {
+            bwd_net[static_cast<std::size_t>(inet)] = 1;
+            q.push_back(inet);
+          }
+        }
+      }
+    }
+
+    for (int32_t nid = 0; nid < nn; ++nid) {
+      if (fwd_net[static_cast<std::size_t>(nid)] && bwd_net[static_cast<std::size_t>(nid)]) {
+        is_clk_net[static_cast<std::size_t>(nid)] = 1;
+      }
+    }
+  }
+
+  // Any instance whose output pin drives a clock net belongs to the clock
+  // distribution/gating network and must not be downsized or VT-downgraded by
+  // pre-CTS placement sizers (regular data FFs only have clock *inputs*).
+  int64_t protected_count = 0;
+  for (std::size_t pin = 0; pin < np; ++pin) {
+    const int32_t net = pin2net_map[pin];
+    if (net < 0 || net >= nn || !is_clk_net[static_cast<std::size_t>(net)]) continue;
+    if (!is_output_pin(static_cast<int32_t>(pin))) continue;
+    const int32_t node = pin2node_map[pin];
+    if (node >= 0 && node < num_insts && timing->inst_is_sizeable.data[static_cast<std::size_t>(node)]) {
+      timing->inst_is_sizeable.data[static_cast<std::size_t>(node)] = false;
+      ++protected_count;
+    }
+  }
+  return protected_count;
+}
+
 void MacroPlaceDB::exclude_clock_nets_from_timing_arcs() {
   if (!timing) return;
   auto& starts = timing->net_flat_arcs_start;
@@ -1258,6 +1461,7 @@ Json MacroPlaceDB::rebuild(PlaceOptConfig& cfg, const python_interface::PlaceDB&
         clock_net_names.push_back(extra_clk);
       }
     }
+    (void)protect_clock_network_sizing();
     exclude_clock_nets_from_timing_arcs();
     native_cell_ids_ = timing->inst_cell_id.data;
     if (cfg.timing.timing_hold_enabled) {

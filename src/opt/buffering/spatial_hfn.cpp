@@ -3004,16 +3004,27 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
       const auto* ci = cands.info(mid);
       if (!ci || ci->output_term.empty()) continue;
       ieco::PinId out_p = ieco::kInvalidId;
+      bool touches_clock_net = false;
       for (ieco::PinId p : design.instPins(inst)) {
-        if (design.isPinAlive(p) && design.pinDir(p) == ieco::PinDir::kOutput) {
-          out_p = p;
+        if (!design.isPinAlive(p)) continue;
+        if (timing.isClockPin(p)) {
+          touches_clock_net = true;
           break;
         }
+        const ieco::NetId pn = design.pinNet(p);
+        if (pn != ieco::kInvalidId && design.isNetAlive(pn) &&
+            (design.isClockNet(pn) || timing.isClockNet(pn))) {
+          touches_clock_net = true;
+          break;
+        }
+        if (design.pinDir(p) == ieco::PinDir::kOutput && out_p == ieco::kInvalidId) {
+          out_p = p;
+        }
       }
-      if (out_p == ieco::kInvalidId) continue;
+      if (touches_clock_net || out_p == ieco::kInvalidId) continue;
       const ieco::NetId onet = design.pinNet(out_p);
       if (onet == ieco::kInvalidId || !design.isNetAlive(onet) || design.isClockNet(onet) ||
-          (respect_dont_touch && design.isDontTouchNet(onet))) {
+          timing.isClockNet(onet) || (respect_dont_touch && design.isDontTouchNet(onet))) {
         continue;
       }
       const float slk = timing.pinWorstSlack(out_p, ieco::CornerMode::kLate);

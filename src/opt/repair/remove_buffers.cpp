@@ -47,7 +47,7 @@ RemoveBuffersResult removeRedundantBuffers(ieco::EcoSession& session,
       if (!dv.isPinAlive(p)) continue;
       const ieco::NetId nid = dv.pinNet(p);
       if (nid == ieco::kInvalidId || !dv.isNetAlive(nid)) continue;
-      if (dv.isClockNet(nid)) touches_clock = true;
+      if (dv.isClockNet(nid) || tv.isClockNet(nid) || tv.isClockPin(p)) touches_clock = true;
       if (opts.respect_dont_touch && dv.isDontTouchNet(nid)) touches_dont_touch_net = true;
       for (ieco::PinId np : dv.netPins(nid)) {
         if (dv.isPinAlive(np) && dv.pinIsIoPort(np)) touches_io = true;
@@ -93,7 +93,9 @@ RemoveBuffersResult removeRedundantBuffers(ieco::EcoSession& session,
         if (!dv.isPinAlive(p)) continue;
         const ieco::NetId nid = dv.pinNet(p);
         if (nid == ieco::kInvalidId || !dv.isNetAlive(nid)) return false;
-        if (opts.skip_clock_nets && (dv.isClockNet(nid) || tv.isClockNet(nid))) return false;
+        if (opts.skip_clock_nets && (dv.isClockNet(nid) || tv.isClockNet(nid) || tv.isClockPin(p))) {
+          return false;
+        }
         if (opts.respect_dont_touch && dv.isDontTouchNet(nid)) return false;
         if (opts.skip_io_connected) {
           for (ieco::PinId np : dv.netPins(nid)) {

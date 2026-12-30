@@ -1181,6 +1181,155 @@ int main() {
     }
   }
 
+  // 6. Pre-CTS clock-network sizing protection: combinational clock-gating cells
+  //    at any depth between clock source and sequential CK pins must have
+  //    inst_is_sizeable cleared, while data-enable logic, regular sequential cells,
+  //    and regular data-path cells retain full sizing eligibility.
+  {
+    python_interface::PlaceDB cg;
+    python_interface::PlaceDBTiming ct;
+    cg.dbu = 1000;
+    // Nodes:
+    //   0: cg_l1    (comb clock gate level 1: A=clk_root -> Y=clk_mid)
+    //   1: cg_l2    (comb clock gate level 2: A=clk_mid, B=en_net -> Y=clk_gated)
+    //   2: en_gate  (data-enable comb cell: A=en_in -> Y=en_net)
+    //   3: reg_q    (sequential FF: CK=clk_gated, D=data_in -> Q=data_mid)
+    //   4: u_data   (data-path comb cell: A=data_mid -> Y=data_out)
+    //   5: CLK_PI   (clock primary input port)
+    //   6: EN_PI    (enable primary input port)
+    //   7: DATA_PI  (data primary input port)
+    //   8: DATA_PO  (data primary output port)
+    cg.num_nodes = 9;
+    cg.num_terminals = 0;
+    cg.num_terminal_NIs = 4;
+    cg.num_movable_pins = 12;
+    cg.xl = 0; cg.yl = 0; cg.xh = 120000; cg.yh = 120000;
+    cg.row_height = 1000; cg.site_width = 200;
+    cg.total_space_area = 120000.0 * 120000.0;
+    for (int y = 0; y < 120000; y += 1000) cg.rows.push_back({0, y, 120000, y + 1000});
+
+    cg.node_names = {"cg_l1", "cg_l2", "en_gate", "reg_q", "u_data", "CLK_PI", "EN_PI", "DATA_PI", "DATA_PO"};
+    cg.node_master_names = {"BUF_X1_HVT", "BUF_X1_HVT", "BUF_X1_HVT", "DFF_X1_HVT", "BUF_X1_HVT",
+                            "PI", "PI", "PI", "PO"};
+    cg.node_x = {10000, 20000, 15000, 30000, 40000, 0, 0, 0, 110000};
+    cg.node_y = {50000, 50000, 40000, 50000, 50000, 50000, 40000, 60000, 50000};
+    cg.node_size_x = {2000, 2000, 2000, 2000, 2000, 0, 0, 0, 0};
+    cg.node_size_y = {1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0};
+    cg.node_orient = std::vector<std::string>(9, "R0");
+    cg.node2orig_node_map = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    cg.node_is_hard_macro = std::vector<bool>(9, false);
+    cg.macro_writeback_candidate = std::vector<bool>(9, false);
+
+    // Pins:
+    //   0: cg_l1:A (IN, net 0 clk_root)     1: cg_l1:Y (OUT, net 1 clk_mid)
+    //   2: cg_l2:A (IN, net 1 clk_mid)      3: cg_l2:B (IN, net 3 en_net)     4: cg_l2:Y (OUT, net 2 clk_gated)
+    //   5: en_gate:A (IN, net 4 en_in)      6: en_gate:Y (OUT, net 3 en_net)
+    //   7: reg_q:CK (IN, net 2 clk_gated)   8: reg_q:D (IN, net 5 data_in)    9: reg_q:Q (OUT, net 6 data_mid)
+    //  10: u_data:A (IN, net 6 data_mid)   11: u_data:Y (OUT, net 7 data_out)
+    //  12: CLK_PI:P (OUT, net 0 clk_root)  13: EN_PI:P (OUT, net 4 en_in)
+    //  14: DATA_PI:P (OUT, net 5 data_in)  15: DATA_PO:P (IN, net 7 data_out)
+    cg.pin_names = {"cg_l1:A", "cg_l1:Y", "cg_l2:A", "cg_l2:B", "cg_l2:Y",
+                    "en_gate:A", "en_gate:Y", "reg_q:CK", "reg_q:D", "reg_q:Q",
+                    "u_data:A", "u_data:Y", "CLK_PI:P", "EN_PI:P", "DATA_PI:P", "DATA_PO:P"};
+    cg.pin_direct = {"INPUT", "OUTPUT", "INPUT", "INPUT", "OUTPUT",
+                     "INPUT", "OUTPUT", "INPUT", "INPUT", "OUTPUT",
+                     "INPUT", "OUTPUT", "OUTPUT", "OUTPUT", "OUTPUT", "INPUT"};
+    cg.pin_offset_x = std::vector<int>(16, 0);
+    cg.pin_offset_y = std::vector<int>(16, 0);
+    cg.pin2node_map = {0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 7, 8};
+    cg.pin2net_map  = {0, 1, 1, 3, 2, 4, 3, 2, 5, 6, 6, 7, 0, 4, 5, 7};
+    cg.net_names = {"clk_root", "clk_mid", "clk_gated", "en_net", "en_in", "data_in", "data_mid", "data_out"};
+    cg.net_weights = std::vector<int>(8, 1);
+    cg.net2pin_map = {{12, 0}, {1, 2}, {4, 7}, {6, 3}, {13, 5}, {14, 8}, {9, 10}, {11, 15}};
+    cg.flat_net2pin_map = {12, 0, 1, 2, 4, 7, 6, 3, 13, 5, 14, 8, 9, 10, 11, 15};
+    cg.flat_net2pin_start_map = {0, 2, 4, 6, 8, 10, 12, 14, 16};
+    cg.node2pin_map = {{0, 1}, {2, 3, 4}, {5, 6}, {7, 8, 9}, {10, 11}, {12}, {13}, {14}, {15}};
+    cg.flat_node2pin_map = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    cg.flat_node2pin_start_map = {0, 2, 5, 7, 10, 12, 13, 14, 15, 16};
+
+    ct.timing_schema_version = 2;
+    ct.r_unit = 5.0;
+    ct.c_unit = 1.0e-3;
+    ct.net2driver_pin_map = {12, 1, 4, 6, 13, 14, 9, 11};
+    // Only clock_source_net_names={"clk_root"} and clock_pins={7 (reg_q:CK)} are provided;
+    // intermediate clk_mid is NOT explicitly listed, testing transitive Forward∩Backward closure!
+    ct.clock_source_net_names = {"clk_root"};
+    ct.clock_pins = {7};
+    ct.FF_ids = {9};
+    ct.clk_pin_names = {"reg_q:CK"};
+    ct.clk_pin_r_aat = {0.0f};
+    ct.clk_pin_f_aat = {0.0f};
+    ct.clk_pin_rtran = {10.0f};
+    ct.clk_pin_ftran = {10.0f};
+
+    ct.flat_libcell_names = {"BUF_X1_HVT", "BUF_X4_LVT"};
+    ct.flat_libcell_info = {{"BUF_X1_HVT", 0, 1, 0}, {"BUF_X4_LVT", 0, 4, 1}};
+    ct.flat_libcell_width = {2000.0, 4000.0};
+    ct.flat_libcell_height = {1000.0, 1000.0};
+    ct.flat_libcell_leakage = {1.0, 4.0};
+    ct.main_id_2_cell_id_start = {0, 2};
+    ct.flat_libcell_main_id2size_vt_limit = {{"BUF", 2, 2}};
+    ct.main_id_is_sizeable = {true};
+    ct.cell_id_2_libpin_id_start = {0, 2, 4};
+    ct.cell_id_2_arc_id_start = {0, 1, 2};
+    ct.flat_lib_pin_names = {"A", "Y", "A", "Y"};
+    ct.flat_lib_pin_offset_x = {0, 0, 0, 0};
+    ct.flat_lib_pin_offset_y = {0, 0, 0, 0};
+    ct.flat_lib_pin_cap = {0.004, 0.0, 0.012, 0.0};
+    ct.flat_lib_pin_rcap = ct.flat_lib_pin_cap;
+    ct.flat_lib_pin_fcap = ct.flat_lib_pin_cap;
+    ct.flat_lib_pin_cap_limit = {0.0, 0.25, 0.0, 0.50};
+    ct.flat_lib_pin_slew_limit = {250.0, 250.0, 250.0, 250.0};
+    ct.inst_main_id = {0, 0, 0, 0, 0, -1, -1, -1, -1};
+    ct.inst_libcell_offset = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    ct.pin_2_libpin_offset = {0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, -1, -1, -1, -1};
+    ct.flat_libarc_info = {{"A", "Y", 0, 0, 1, 0}, {"A", "Y", 1, 0, 1, 0}};
+    ct.flat_libarc_check_types = {0, 0};
+    ct.flat_libarc_is_latch_data = {false, false};
+    ct.r_delay_luts = {makeTimingLut(40.0, 0.1, 400.0), makeTimingLut(18.0, 0.08, 60.0)};
+    ct.f_delay_luts = ct.r_delay_luts;
+    ct.r_trans_luts = {makeTimingLut(15.0, 0.2, 500.0), makeTimingLut(8.0, 0.15, 90.0)};
+    ct.f_trans_luts = ct.r_trans_luts;
+    ct.r_check_luts = {makeTimingLut(5.0, 0.0, 0.0), makeTimingLut(5.0, 0.0, 0.0)};
+    ct.f_check_luts = ct.r_check_luts;
+    ct.start_points = {13, 14};
+    ct.inrdelays = {0.0, 0.0};
+    ct.infdelays = {0.0, 0.0};
+    ct.inrtrans = {10.0, 10.0};
+    ct.inftrans = {10.0, 10.0};
+    ct.end_points = {15};
+    ct.endpoints_max = {{{true, true}, {0, 0}}};
+    ct.endpoints_rRAT = {100.0};
+    ct.endpoints_fRAT = {100.0};
+    ct.backend_endpoint_rSlew = {20.0};
+    ct.backend_endpoint_fSlew = {20.0};
+    ct.outcaps = {0.02};
+    ct.out_rcaps = {0.02};
+    ct.out_fcaps = {0.02};
+    ct.flat_inst_arcs_by_level = {{0, 9, 0, 0, 1, 1, 0, 0}, {10, 11, 0, 0, 1, 0, 0, 1}};
+    ct.flat_inst_arcs_by_level_start = {0, 1, 2};
+    ct.net_flat_arcs = {{12, 0}, {1, 2}, {4, 7}, {6, 3}, {13, 5}, {14, 8}, {9, 10}, {11, 15}};
+    ct.net_flat_arcs_start = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    ct.inst_topo_start = {0, 1, 2};
+    ct.inst_topo_ids = {3, 4};
+    ct.inst_flat_arcs_start = {0, 0, 0, 0, 1, 2, 2, 2, 2, 2};
+    ct.inst_flat_arcs = {0, 1};
+    ct.pin_to_inst_id = {0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, -1, -1, -1, -1};
+    ct.pin_to_node_id = {0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 7, 8};
+
+    auto cg_cfg = cfg;
+    MacroPlaceDB cg_db;
+    cg_db.init_db(cg_cfg, cg, &ct);
+    TORCH_CHECK(cg_db.timing.has_value(), "clock-gate guard test requires timing");
+    const auto& sz = cg_db.timing->inst_is_sizeable.data;
+    TORCH_CHECK(sz.size() == 9, "expected 9 instances in clock-gate guard test");
+    TORCH_CHECK(!sz[0], "level-1 combinational clock gate cg_l1 must not be sizeable pre-CTS");
+    TORCH_CHECK(!sz[1], "level-2 combinational clock gate cg_l2 must not be sizeable pre-CTS");
+    TORCH_CHECK(sz[2], "data-enable combinational cell en_gate must remain sizeable");
+    TORCH_CHECK(sz[3], "regular sequential cell reg_q must remain sizeable");
+    TORCH_CHECK(sz[4], "regular data-path cell u_data must remain sizeable");
+  }
+
   std::filesystem::remove_all(rdir);
   std::cout << "test_sizing_filter PASSED\n";
   return 0;

@@ -427,6 +427,14 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
     };
 
     auto initialize_learning_rate = [&](const torch::Tensor& p) {
+      struct LShapeLrProbeGuard {
+        PlaceObj* m;
+        std::optional<int64_t> saved;
+        explicit LShapeLrProbeGuard(PlaceObj* model_ptr) : m(model_ptr), saved(model_ptr->l_shape_outer_iteration) {
+          m->set_l_shape_outer_iteration(std::nullopt);
+        }
+        ~LShapeLrProbeGuard() { m->set_l_shape_outer_iteration(saved); }
+      } l_shape_probe_guard(model.get());
       if (flows::should_use_live_timing_loss(cfg, diff_tdp_step_status)) {
         torch::NoGradGuard no_grad;
         refresh_live_timing_topology(cfg, placedb, p);
@@ -582,6 +590,7 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
         }
         std::clog << "density_weight = " << model->density_weight.item<double>() << "\n";
       }
+      model->set_l_shape_outer_iteration(it);
       optimizer.zero_grad();
       if (sizing_optimizer) sizing_optimizer->zero_grad(false);
       {
@@ -1069,7 +1078,12 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
                 model->reset_timing_grad_balance("inflation_restart");
                 timing_grad_balance_state.reset();
               }
+              // Disable or reset L-shape BEFORE initialize_learning_rate(pos) so
+              // the restarted Nesterov LR matches the post-window objective.
               model->reset_l_shape_weight_state();
+              if (model->use_l_shape_routability && !cfg.l_shape.l_shape_keep_during_inflation) {
+                flows::disable_l_shape_for_inflation(cfg, *model, num_area_adjust);
+              }
               if (sizing_optimizer) {
                 restore_adam_sizing_state(*sizing_optimizer, initial_adam_state, sizing_parameters);
               } else {
@@ -1080,9 +1094,6 @@ std::vector<MetricPtr> NonLinearPlace::global_place(PlaceOptConfig& cfg, MacroPl
               best_metric.reset();
               best_pos = torch::Tensor();
               last_lgamma_discontinuity_step = Lgamma_step;
-              if (model->use_l_shape_routability && !cfg.l_shape.l_shape_keep_during_inflation) {
-                flows::disable_l_shape_for_inflation(cfg, *model, num_area_adjust);
-              }
               break;
             }
             if (cooptimization && !repair_first_window) {

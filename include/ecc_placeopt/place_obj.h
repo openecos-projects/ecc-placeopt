@@ -213,6 +213,7 @@ class PlaceObj {
   void init_l_shape_routability(double wire_width, int64_t num_bins_x, int64_t num_bins_y, const ops::LShapeTargets& targets);
   void reset_l_shape_weight_state();
   void start_l_shape_weight_controller(int64_t iteration);
+  void set_l_shape_outer_iteration(std::optional<int64_t> iteration) { l_shape_outer_iteration = iteration; }
   /// apply_l_shape_gradient: adds the weighted L-shape term to obj and pos.grad.
   torch::Tensor apply_l_shape_gradient(const torch::Tensor& pos, torch::Tensor obj, const torch::Tensor& wirelength_grad_raw);
   bool use_l_shape_routability = false, enable_l_shape_routability = false;
@@ -223,6 +224,7 @@ class PlaceObj {
   bool l_shape_weight_initialized = false;
   std::optional<double> l_shape_weight_anchor;
   std::optional<int64_t> l_shape_outer_iteration;
+  std::optional<int64_t> l_shape_weight_last_update_iter;
   /// LShapePolicy state on the model
   bool l_shape_auto_disabled = false, l_shape_ratio_guard_disabled = false, l_shape_inflation_guard_disabled = false;
   bool l_shape_paused_for_inflation = false;

@@ -28,6 +28,7 @@ torch::Tensor norm2(const torch::Tensor& x) {
 void PlaceObj::reset_l_shape_weight_state() {
   l_shape_routability_weight.fill_(l_shape_routability_weight_init);
   l_shape_weight_initialized = false;
+  l_shape_weight_last_update_iter.reset();
   if (!cfg_.l_shape.l_shape_preserve_weight_anchor) {
     l_shape_weight_anchor.reset();
   }
@@ -36,6 +37,7 @@ void PlaceObj::reset_l_shape_weight_state() {
 void PlaceObj::start_l_shape_weight_controller(int64_t iteration) {
   l_shape_outer_iteration = iteration;
   l_shape_weight_initialized = false;
+  l_shape_weight_last_update_iter.reset();
   if (!cfg_.l_shape.l_shape_preserve_weight_anchor) {
     l_shape_weight_anchor.reset();
   }
@@ -106,8 +108,15 @@ torch::Tensor PlaceObj::apply_l_shape_gradient(const torch::Tensor& pos, torch::
   if (l_shape_weight_anchor && l_shape_weight_max_multiplier > 0.0) {
     weight_max = std::min(weight_max, *l_shape_weight_anchor * l_shape_weight_max_multiplier);
   }
-  // raw l_shape_grad_norm * weight ~ target_ratio * raw wirelength_grad_norm
-  if (l_shape_grad_raw_norm_value > 1e-10 && reference_grad_norm_value > 1e-10) {
+  // raw l_shape_grad_norm * weight ~ target_ratio * raw wirelength_grad_norm.
+  // Adapt at most once per accepted outer iteration so line-search backtracking
+  // and LR finite-difference probes evaluate a stationary objective.
+  const bool already_updated_this_iter =
+      l_shape_weight_initialized &&
+      (!l_shape_outer_iteration.has_value() ||
+       (l_shape_weight_last_update_iter.has_value() &&
+        *l_shape_weight_last_update_iter == *l_shape_outer_iteration));
+  if (!already_updated_this_iter && l_shape_grad_raw_norm_value > 1e-10 && reference_grad_norm_value > 1e-10) {
     // _compute_l_shape_target_weight
     const double target_weight =
         (reference_grad_norm_value <= 1e-10 || l_shape_grad_raw_norm_value <= 1e-10)
@@ -133,6 +142,9 @@ torch::Tensor PlaceObj::apply_l_shape_gradient(const torch::Tensor& pos, torch::
       } else {
         l_shape_weight_anchor = std::min(*l_shape_weight_anchor, new_weight);
       }
+    }
+    if (l_shape_outer_iteration.has_value()) {
+      l_shape_weight_last_update_iter = *l_shape_outer_iteration;
     }
     current_weight = new_weight;
     l_shape_routability_weight.fill_(current_weight);

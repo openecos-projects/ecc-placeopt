@@ -88,6 +88,60 @@ SnappedSegmentMetrics recomputeSnappedSegmentLoad(ieco::PointDbu from_loc, ieco:
   return m;
 }
 
+WireRepeaterProgressGuard WireRepeaterProgressGuard::make(double orig_seg_len_m,
+                                                          double init_ref_cap_f,
+                                                          double row_height_m,
+                                                          uint32_t max_seg_buffers) {
+  WireRepeaterProgressGuard g;
+  g.orig_seg_len_m =
+      (std::isfinite(orig_seg_len_m) && orig_seg_len_m > 0.0) ? orig_seg_len_m : 0.0;
+  g.best_seg_len_m = g.orig_seg_len_m;
+  g.best_ref_cap_f =
+      (std::isfinite(init_ref_cap_f) && init_ref_cap_f > 0.0) ? init_ref_cap_f : 0.0;
+  const double rh = (std::isfinite(row_height_m) && row_height_m > 1e-9) ? row_height_m : 1e-6;
+  g.min_len_step_m = std::max(rh, 0.005 * g.orig_seg_len_m);
+  g.zero_adv_snap_slack_m = std::max(4.0 * rh, 0.25 * g.orig_seg_len_m);
+  g.max_seg_buffers = std::max<uint32_t>(1u, max_seg_buffers);
+  return g;
+}
+
+bool WireRepeaterProgressGuard::tryAcceptStep(bool zero_advance, double next_seg_len_m,
+                                              double buf_in_cap_f) {
+  if (seg_buffers >= max_seg_buffers) return false;
+  if (!std::isfinite(next_seg_len_m) || !std::isfinite(buf_in_cap_f)) return false;
+  const double next_len = std::max(0.0, next_seg_len_m);
+  const double next_cap = std::max(0.0, buf_in_cap_f);
+
+  // Path A: strict geometric advance closer to the segment root than our closest high-water mark.
+  const bool made_len_progress =
+      (!zero_advance) && (next_len <= best_seg_len_m - min_len_step_m);
+
+  // Path B: bounded load-isolation cascade (<= 2 stages) that strictly reduces downstream
+  // capacitance without snapping far away from the segment root.
+  constexpr uint32_t kMaxZeroAdvanceBuffers = 2u;
+  const bool made_cap_progress =
+      (zero_advance_buffers < kMaxZeroAdvanceBuffers) &&
+      (best_ref_cap_f > 0.0) &&
+      (next_cap < best_ref_cap_f * 0.90) &&
+      (next_len <= best_seg_len_m + zero_adv_snap_slack_m);
+
+  if (!made_len_progress && !made_cap_progress) {
+    return false;
+  }
+
+  ++seg_buffers;
+  if (made_len_progress) {
+    best_seg_len_m = next_len;
+    best_ref_cap_f = next_cap;
+    zero_advance_buffers = 0u;
+  } else {
+    best_seg_len_m = std::min(best_seg_len_m, next_len);
+    best_ref_cap_f = next_cap;
+    ++zero_advance_buffers;
+  }
+  return true;
+}
+
 float computeWireFractionCapTargetScale(float pin_cap_f, float wire_cap_f, float k_wire) {
   if (!std::isfinite(pin_cap_f) || !std::isfinite(wire_cap_f) || !std::isfinite(k_wire) ||
       k_wire <= 1.0f) {
@@ -1655,7 +1709,9 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         // on ordinary nets touching overflowing GCells so detailed routing does not re-violate.
         const bool die_congested = (live_routing != nullptr && live_routing->totalOverflow() >= 200.0);
         bool extreme_detour_2pin = false;
-        uint32_t net_buf_budget = rem_budget;
+        const uint32_t per_net_non_hfn_cap =
+            std::max<uint32_t>(256u, static_cast<uint32_t>(sinks.size()) * 64u);
+        uint32_t net_buf_budget = std::min(rem_budget, per_net_non_hfn_cap);
         double net_cap_cushion = 1.0;
         if (die_congested && opts.use_gr_routes && !opts.pre_placement) {
           if (sinks.size() == 1) {
@@ -1756,7 +1812,10 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             double total_len = 0.0, r_wire = 0.0, c_wire = 0.0, load_cap = 0.0, load_slew = 0.0;
             evalWireMetrics(seg_len_m, total_len, r_wire, c_wire, load_cap, load_slew);
 
-            int zero_progress_iters = 0;
+            const double row_h_m =
+                static_cast<double>(std::max(1, dv.rowHeightDbu())) / dbu_per_m;
+            auto wire_guard = detail::WireRepeaterProgressGuard::make(
+                seg_len_m, ref_cap, row_h_m, /*max_seg_buffers=*/128u);
             while (planned_bufs < net_buf_budget) {
               const float max_slew_marg =
                   std::isfinite(max_load_slew) ? (max_load_slew * slew_scale)
@@ -1801,7 +1860,6 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               const double buf_dist_m =
                   (split_len_m >= seg_len_m) ? seg_len_m : split_len_m * (1.0 - kLengthMargin);
               const bool zero_advance = (buf_dist_m <= 1e-12);
-              const double prev_ref_cap = ref_cap;
               const double frac = (seg_len_m > 1e-12) ? std::clamp(buf_dist_m / seg_len_m, 0.0, 1.0)
                                                       : 0.0;
               const ieco::PointDbu desired_loc{
@@ -1816,11 +1874,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                   ladder, buf_load_cap, max_slew_marg, cap_scale, ref_buf_in_slew, use_strong_rep, tv);
 
               ieco::PointDbu safe_loc = desired_loc;
+              uint32_t step_reloc = 0;
+              uint32_t step_skip = 0;
+              uint32_t step_cong_reloc = 0;
               if (!resolveMacroSafeLocation(desired_loc, bs_ptr->width_dbu, dv, macro_obs, abacus,
                                             live_routing,
                                             opts.enable_macro_crossing_guard && !opts.pre_placement,
-                                            safe_loc, res.macro_guard_relocations,
-                                            res.macro_guard_skips, res.congestion_relocations)) {
+                                            safe_loc, step_reloc, step_skip, step_cong_reloc)) {
+                res.macro_guard_skips += step_skip;
                 break;
               }
 
@@ -1838,7 +1899,15 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                                               cap_scale, ref_buf_in_slew, use_strong_rep, tv);
               }
               const auto& bs = *bs_ptr;
-              const double prev_seg_len_m = seg_len_m;
+
+              // Enforce strict well-founded progress BEFORE emitting a repeater so macro-boundary
+              // or congestion-ring snap oscillations/crawls can never build runaway series chains.
+              if (!wire_guard.tryAcceptStep(zero_advance, next_seg_len_m,
+                                            static_cast<double>(bs.in_cap_f))) {
+                break;
+              }
+              res.macro_guard_relocations += step_reloc;
+              res.congestion_relocations += step_cong_reloc;
 
               // Wrap downstream wire portion + new load-matched repeater
               const double down_r = actual_down_m * wire_res_per_m;
@@ -1859,15 +1928,6 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               max_load_slew = bs.max_in_slew_s;
               cur_fo = 1;
               evalWireMetrics(seg_len_m, total_len, r_wire, c_wire, load_cap, load_slew);
-
-              const bool no_seg_progress =
-                  (zero_advance || (seg_len_m >= prev_seg_len_m - 1e-12)) &&
-                  (ref_cap >= prev_ref_cap);
-              if (no_seg_progress) {
-                if (++zero_progress_iters >= 2) break;
-              } else {
-                zero_progress_iters = 0;
-              }
             }
 
             if (seg_len_m > 1e-12 || pure_via_r > 0.0) {

@@ -975,6 +975,51 @@ set_output_delay 0.020 -clock clk [get_ports dout]
               "wire-fraction scale must tighten wire-dominated nets while sparing pin-dominated nets");
       }
 
+      // (c2) WireRepeaterProgressGuard: strictly well-founded wire-repeater termination
+      {
+        using ecc_placeopt::opt::detail::WireRepeaterProgressGuard;
+
+        // 1) Normal unobstructed multi-buffer splitting: 600um wire advancing 180um/step.
+        auto g_norm = WireRepeaterProgressGuard::make(600e-6, 10e-15, 1.8e-6, 128u);
+        check(g_norm.tryAcceptStep(false, 420e-6, 4e-15), "normal step 1 must accept");
+        check(g_norm.tryAcceptStep(false, 240e-6, 4e-15), "normal step 2 must accept");
+        check(g_norm.tryAcceptStep(false, 60e-6, 4e-15), "normal step 3 must accept");
+        check(g_norm.seg_buffers == 3u, "normal splitting must count exactly 3 steps");
+
+        // 2) Period-2 snap oscillation (macro boundary / congestion ring A <-> B):
+        //    even step snaps to 350um with small Cin (2fF), odd step bounces to 354um with
+        //    large Cin (12fF). Guard must stop immediately after reaching A (0 bounce buffers!).
+        auto g_osc = WireRepeaterProgressGuard::make(400e-6, 12e-15, 1.8e-6, 128u);
+        check(g_osc.tryAcceptStep(false, 350e-6, 2e-15), "first advance to macro edge must accept");
+        check(!g_osc.tryAcceptStep(false, 354e-6, 12e-15),
+              "backward snap bounce to 354um must be rejected before inserting");
+        check(!g_osc.tryAcceptStep(false, 350e-6, 2e-15),
+              "repeated snap at identical high-water mark 350um must be rejected");
+        check(g_osc.seg_buffers == 1u, "period-2 oscillation must cap at 1 repeater");
+
+        // 3) Sub-row crawl along a macro edge (shrinking by 0.2*row_h per step): must halt.
+        auto g_crawl = WireRepeaterProgressGuard::make(200e-6, 3e-15, 1.8e-6, 128u);
+        check(!g_crawl.tryAcceptStep(false, 199.64e-6, 3e-15),
+              "sub-row 0.36um crawl must not count as geometric progress");
+
+        // 4) Zero-advance load-isolation cascade: allows <= 2 strictly decreasing Cin stages,
+        //    then stops cleanly even if downstream still violates.
+        auto g_iso = WireRepeaterProgressGuard::make(120e-6, 200e-15, 1.8e-6, 128u);
+        check(g_iso.tryAcceptStep(true, 120e-6, 15e-15), "zero-adv stage 1 (200fF->15fF) accepts");
+        check(g_iso.tryAcceptStep(true, 120e-6, 2e-15), "zero-adv stage 2 (15fF->2fF) accepts");
+        check(!g_iso.tryAcceptStep(true, 120e-6, 0.5e-15),
+              "zero-adv stage 3 must stop at 2-stage cascade bound");
+        check(g_iso.seg_buffers == 2u, "zero-advance isolation must stop at 2 buffers");
+
+        // 5) Hard per-segment cap: never exceeds max_seg_buffers even on tiny valid steps.
+        auto g_cap = WireRepeaterProgressGuard::make(500e-6, 3e-15, 1.8e-6, 4u);
+        uint32_t accepted = 0;
+        for (int k = 1; k <= 20; ++k) {
+          if (g_cap.tryAcceptStep(false, 500e-6 - k * 20e-6, 3e-15)) ++accepted;
+        }
+        check(accepted == 4u, "WireRepeaterProgressGuard must enforce max_seg_buffers cap");
+      }
+
       // (d) PostGrIcgSlewGuard
       {
         ecc_placeopt::flows::PostGrIcgSlewGuardMetrics m;
@@ -2226,8 +2271,192 @@ set_output_delay 0.020 -clock clk [get_ports out0]
               "Real negative hold fallback must preserve non-negative setup WNS");
         hr_session.flushAllAndDetach();
       }
+
+      // (c) Macro-obstructed wire repeater boundedness: fixed weak driver inside/adjacent to
+      //     a large placement blockage driving a far sink across the blockage with active
+      //     IncrementalAbacus and macro-crossing guard. RepairDesign must bound repeater count
+      //     and update OpenSTA incrementally without runaway series chains or stack overflow.
+      {
+        const fs::path mb_lib = tmp / "mb_guard.lib";
+        const fs::path mb_lef = tmp / "mb_guard.lef";
+        const fs::path mb_def = tmp / "mb_guard.def";
+        const fs::path mb_sdc = tmp / "mb_guard.sdc";
+        const fs::path mb_cfg = tmp / "mb_guard.json";
+        writeText(mb_lib, R"LIB(
+library(mb_guard_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  default_max_transition : 0.08;
+  lu_table_template(d2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.20");
+    index_2 ("0.002, 0.100");
+  }
+  cell(BUF_S) {
+    area : 2.0;
+    pin(A) { direction : input; capacitance : 0.004; max_transition : 0.08; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.025;
+      max_transition : 0.08;
+      timing() {
+        related_pin : "A";
+        cell_rise(d2x2) { values("0.020, 0.080", "0.030, 0.095"); }
+        cell_fall(d2x2) { values("0.020, 0.080", "0.030, 0.095"); }
+        rise_transition(d2x2) { values("0.015, 0.120", "0.025, 0.140"); }
+        fall_transition(d2x2) { values("0.015, 0.120", "0.025, 0.140"); }
+      }
+    }
+  }
+  cell(BUF_L) {
+    area : 6.0;
+    pin(A) { direction : input; capacitance : 0.012; max_transition : 0.08; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.080;
+      max_transition : 0.08;
+      timing() {
+        related_pin : "A";
+        cell_rise(d2x2) { values("0.018, 0.045", "0.025, 0.055"); }
+        cell_fall(d2x2) { values("0.018, 0.045", "0.025, 0.055"); }
+        rise_transition(d2x2) { values("0.012, 0.055", "0.018, 0.070"); }
+        fall_transition(d2x2) { values("0.012, 0.055", "0.018, 0.070"); }
+      }
+    }
+  }
+  cell(MACRO_DRV) {
+    area : 1000.0;
+    pin(A) { direction : input; capacitance : 0.005; }
+    pin(Q) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.015;
+      max_transition : 0.08;
+      timing() {
+        related_pin : "A";
+        cell_rise(d2x2) { values("0.050, 0.250", "0.070, 0.280"); }
+        cell_fall(d2x2) { values("0.050, 0.250", "0.070, 0.280"); }
+        rise_transition(d2x2) { values("0.030, 0.350", "0.050, 0.400"); }
+        fall_transition(d2x2) { values("0.030, 0.350", "0.050, 0.400"); }
+      }
+    }
+  }
+}
+)LIB");
+        writeText(mb_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUF_S
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.8 BY 1.0 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.1 0.7 0.3 ; END END Y
+END BUF_S
+MACRO BUF_L
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 2.4 BY 1.0 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.3 0.3 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 2.0 0.1 2.2 0.3 ; END END Y
+END BUF_L
+MACRO MACRO_DRV
+  CLASS BLOCK ; ORIGIN 0 0 ; SIZE 250.0 BY 40.0 ; SYMMETRY X Y ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 10.0 10.0 10.2 10.2 ; END END A
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 20.0 10.0 20.2 10.2 ; END END Q
+END MACRO_DRV
+END LIBRARY
+)LEF");
+        writeText(mb_def, R"DEF(
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN mb_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 500000 60000 ) ;
+ROW r0 core 260000 10000 N DO 1100 BY 1 STEP 200 0 ;
+ROW r1 core 260000 11000 FS DO 1100 BY 1 STEP 200 0 ;
+ROW r2 core 260000 12000 N DO 1100 BY 1 STEP 200 0 ;
+ROW r3 core 260000 13000 FS DO 1100 BY 1 STEP 200 0 ;
+ROW r4 core 260000 14000 N DO 1100 BY 1 STEP 200 0 ;
+
+PINS 2 ;
+- in0 + NET in0 + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 10000 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+- out0 + NET out0 + DIRECTION OUTPUT + USE SIGNAL + FIXED ( 480000 12000 ) N + LAYER M1 ( 0 0 ) ( 100 100 ) ;
+END PINS
+
+COMPONENTS 2 ;
+- u_macro MACRO_DRV + FIXED ( 0 0 ) N ;
+- u_sink BUF_S + PLACED ( 460000 12000 ) N ;
+END COMPONENTS
+
+NETS 3 ;
+- in0 ( PIN in0 ) ( u_macro A ) ;
+- n_cross ( u_macro Q ) ( u_sink A ) ;
+- out0 ( u_sink Y ) ( PIN out0 ) ;
+END NETS
+END DESIGN
+)DEF");
+        writeText(mb_sdc, R"SDC(
+set_input_delay 0.010 [get_ports in0]
+set_output_delay 0.010 [get_ports out0]
+)SDC");
+        writeText(mb_cfg, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
+                              "\",\"lef_paths\":[\"" + mb_lef.string() + "\"]}}");
+        ecc_placeopt_native::resetData();
+        check(ecc_placeopt_native::initConfig({mb_cfg, "", ""}), "mb initConfig");
+        check(ecc_placeopt_native::initTechLef(tech_lef), "mb initTechLef");
+        check(ecc_placeopt_native::initLef({mb_lef}), "mb initLef");
+        check(ecc_placeopt_native::readDef(mb_def), "mb readDef");
+
+        ieco::EcoSession mb_session;
+        check(mb_session.design().attachFromCurrentIdm(), "mb attach IDM");
+        ieco::OpenStaAttachConfig mb_ocfg;
+        mb_ocfg.max_lib_paths = {mb_lib.string()};
+        mb_ocfg.min_lib_paths = {mb_lib.string()};
+        mb_ocfg.sdc_path = mb_sdc.string();
+        mb_ocfg.top_module_name = "mb_top";
+        mb_ocfg.propagate_all_clocks = false;
+        mb_ocfg.thread_count = 2;
+        check(mb_session.timing().attachFromOpenSta(mb_ocfg), "mb attach OpenSTA");
+        auto& mdv = mb_session.design();
+        auto& mtv = mb_session.timing();
+        ecc_placeopt::analysis::ParasiticEstimator mb_est(mdv, mtv, nullptr);
+        mb_est.estimateAllPlacementRc();
+        mtv.updateIncremental();
+
+        ecc_placeopt::legalizer::IncrementalAbacus mb_abacus;
+        check(mb_abacus.init(mdv), "mb abacus init");
+        const auto mb_scale = ecc_placeopt::analysis::TechDesignScale::calibrate(mdv, mtv);
+        ecc_placeopt::opt::RepairDesignOptions mb_opts;
+        mb_opts.pre_placement = false;
+        mb_opts.enable_macro_crossing_guard = true;
+        mb_opts.allow_buffering = true;
+        mb_opts.use_gr_routes = false;
+        mb_opts.max_passes = 2;
+        mb_opts.max_buffers = 5000;
+        mb_opts.max_utilization = 0.98;
+        const auto mb_res = ecc_placeopt::opt::runRepairDesign(
+            mb_session, mb_est, mb_scale, &mb_abacus, mb_opts);
+        mtv.updateIncremental();
+        check(mb_res.inserted_buffers >= 1u && mb_res.inserted_buffers <= 32u,
+              "macro-obstructed wire repair must insert >=1 repeater and stay strictly bounded (got " +
+                  std::to_string(mb_res.inserted_buffers) + " buffers, reloc=" +
+                  std::to_string(mb_res.macro_guard_relocations) + ")");
+        mb_session.flushAllAndDetach();
+      }
       std::cout << "[PASS] RepairDesign live parent-guard suite: live_parent_guard + "
-                   "neg_hold_tier_retry_closure\n";
+                   "neg_hold_tier_retry_closure + macro_obstructed_wire_progress_guard\n";
     }
     ecc_placeopt_native::resetData();
     fs::remove_all(tmp);

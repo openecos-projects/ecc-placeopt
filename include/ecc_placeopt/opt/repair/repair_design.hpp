@@ -119,6 +119,29 @@ SnappedSegmentMetrics recomputeSnappedSegmentLoad(ieco::PointDbu from_loc, ieco:
                                                   double wire_cap_per_m,
                                                   double downstream_ref_cap_f);
 
+/// Monotonic high-water-mark progress guard for bottom-up wire repeater insertion after
+/// macro-boundary or congestion site snapping. Prevents period-2 snap oscillations, backward
+/// snaps, and sub-row boundary crawls from stamping runaway series buffer chains on a single
+/// segment, while remaining bit-identical on unobstructed wire-splitting segments.
+struct WireRepeaterProgressGuard {
+  double orig_seg_len_m = 0.0;
+  double best_seg_len_m = 0.0;
+  double best_ref_cap_f = 0.0;
+  double min_len_step_m = 0.0;
+  double zero_adv_snap_slack_m = 0.0;
+  uint32_t max_seg_buffers = 128u;
+  uint32_t seg_buffers = 0u;
+  uint32_t zero_advance_buffers = 0u;
+
+  static WireRepeaterProgressGuard make(double orig_seg_len_m, double init_ref_cap_f,
+                                        double row_height_m, uint32_t max_seg_buffers = 128u);
+
+  /// Return true (and advance high-water marks) if placing a repeater of input capacitance
+  /// `buf_in_cap_f` at snapped upstream distance `next_seg_len_m` makes strictly well-founded
+  /// progress; otherwise return false so the caller stops BEFORE inserting a stalled buffer.
+  bool tryAcceptStep(bool zero_advance, double next_seg_len_m, double buf_in_cap_f);
+};
+
 /// Wire-fraction structural cap-target scale for GR->DR wire uncertainty:
 /// `1 / (1 + f_w * (k_wire - 1))` where `f_w = wire_cap / (pin_cap + wire_cap)`.
 /// Pin-dominated nets (`f_w ~ 0`) keep scale ~1.0 (zero bloat), while long wire-dominated

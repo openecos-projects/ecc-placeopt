@@ -573,3 +573,11 @@ add_test(NAME hfn_4096_rc_egr COMMAND test_hfn_4096_rc_egr)
 add_test(NAME no_python_runtime_hfn_4096_rc_egr
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_hfn_4096_rc_egr>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_gp_lshape_and_buffer_compliance flows/test_gp_lshape_and_buffer_compliance.cpp)
+target_link_libraries(test_gp_lshape_and_buffer_compliance PRIVATE ecc_placeopt_core)
+set_target_properties(test_gp_lshape_and_buffer_compliance PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME gp_lshape_and_buffer_compliance COMMAND test_gp_lshape_and_buffer_compliance)
+add_test(NAME no_python_runtime_gp_lshape_and_buffer_compliance
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_gp_lshape_and_buffer_compliance>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

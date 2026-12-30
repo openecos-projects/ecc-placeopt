@@ -56,10 +56,13 @@ struct BufferDriveLibrary {
   BufferDeviceLut device_lut;  ///< float64
 };
 
-/// BufferFamilyContract._typed_legal_table + build_buffer_library_from_metadata
-/// + load_drive_type_table: the four EXPECTED_DRIVE_TYPE_MASTERS in order,
-/// validated against the drive-strength table JSON at table_path.
-BufferDriveLibrary build_drive_library(const python_interface::PlaceDBTiming& timing, const std::filesystem::path& table_path);
+/// Build the typed buffer drive library from Liberty timing metadata.
+/// When table_path is non-empty, loads and validates the drive-strength table
+/// JSON (schema ecc.discrete_buffer_drive_strength.v1) against the library;
+/// when table_path is empty, discovers up to four representative non-inverting
+/// buffer drive tiers dynamically from Liberty attributes.
+BufferDriveLibrary build_drive_library(const python_interface::PlaceDBTiming& timing,
+                                       const std::filesystem::path& table_path = {});
 
 /// Build drive library from characterized fast_buffers (fast_buffer_types.py).
 /// Filters delay cells with intrinsic_delay > 2 * min_intrinsic_delay.

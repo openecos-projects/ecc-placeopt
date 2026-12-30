@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -31,17 +33,9 @@ namespace ecc_placeopt::ops {
 
 namespace {
 
-/// drive_type_table.EXPECTED_DRIVE_TYPE_MASTERS / ASAP7_DRIVE_TYPE_MASTERS
-constexpr std::array<const char*, 4> kExpectedMasters = {"BUFX8H7L", "BUFX12H7L", "BUFX16H7L", "BUFX20H7L"};
-constexpr std::array<const char*, 4> kAsap7Masters = {
-    "BUFx4_ASAP7_75t_L", "BUFx8_ASAP7_75t_L", "BUFx12_ASAP7_75t_L", "BUFx24_ASAP7_75t_L"};
 constexpr const char* kDriveTableSchema = "ecc.discrete_buffer_drive_strength.v1";
-
-const std::array<const char*, 4>& resolve_drive_type_masters_for_library(const std::map<std::string, int64_t>& by_name) {
-  const bool all_asap7 = std::all_of(kAsap7Masters.begin(), kAsap7Masters.end(),
-                                     [&](const char* name) { return by_name.count(name) > 0; });
-  return all_asap7 ? kAsap7Masters : kExpectedMasters;
-}
+constexpr size_t kDefaultDriveTierCount = 4;
+constexpr double kDelayCellIntrinsicRatio = 2.0;
 
 /// _axis_bracket_with_status: finite axis values, clamp or extrapolate.
 std::tuple<size_t, size_t, double> axis_bracket(const std::vector<double>& raw, double point, bool extrapolate) {
@@ -277,174 +271,302 @@ void finish_drive_library(const python_interface::PlaceDBTiming& t, BufferDriveL
   library.device_lut.output_slew_lut = torch::stack(slew_tables);
 }
 
-}  // namespace
+struct DiscoveredBuffer {
+  int64_t cell_id = -1;
+  std::string name;
+  int64_t main_id = -1;
+  double size_value = 0.0;
+  double input_cap = 0.0;
+  double intrinsic_delay = 0.0;
+  double drive_slope = std::numeric_limits<double>::infinity();
+  double target_load = 0.02;
+};
 
-BufferDriveLibrary build_drive_library(const python_interface::PlaceDBTiming& t, const std::filesystem::path& table_path) {
-  // _typed_legal_table
-  std::set<int64_t> candidate_main_ids(t.buffer_main_type_candidate_indices.begin(), t.buffer_main_type_candidate_indices.end());
-  std::map<std::string, int64_t> by_name;
-  for (size_t i = 0; i < t.flat_libcell_names.size() && i < t.flat_libcell_info.size(); ++i) by_name.emplace(t.flat_libcell_names[i], i);
-  const auto& expected_masters = resolve_drive_type_masters_for_library(by_name);
-  BufferDriveLibrary library;
-  std::vector<std::string> missing;
-  for (size_t type = 0; type < expected_masters.size(); ++type) {
-    const std::string name = expected_masters[type];
-    auto it = by_name.find(name);
-    if (it == by_name.end()) {
-      missing.push_back(name);
-      continue;
-    }
-    const auto& info = t.flat_libcell_info[it->second];
-    if (!candidate_main_ids.empty() && !candidate_main_ids.count(info.main_id)) {
-      missing.push_back(name + ":not_buffer_family");
-      continue;
-    }
-    BufferDrive drive;
-    drive.drive_type_id = static_cast<int64_t>(type);
-    drive.master_name = name;
-    drive.cell_id = it->second;
-    drive.main_type_index = info.main_id;
-    drive.size_value = info.size_index;
-    library.drives.push_back(drive);
-  }
-  if (!missing.empty()) throw std::invalid_argument("typed buffer contract is not ok: missing " + missing.front());
-  finish_drive_library(t, library);
-  // load_drive_type_table
-  std::ifstream stream(table_path);
-  if (!stream) throw std::runtime_error("cannot read drive-strength table " + table_path.string());
-  const auto payload = nlohmann::json::parse(stream);
-  if (payload.value("schema", "") != kDriveTableSchema) throw std::invalid_argument("unsupported drive-strength table schema");
-  if (!payload.contains("units") || !payload["units"].is_object()) throw std::invalid_argument("drive-strength table requires units");
-  const auto& rows = payload.at("buffers");
-  if (!rows.is_array() || rows.size() != expected_masters.size()) throw std::invalid_argument("drive-strength table must contain exactly 4 buffers");
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const auto& row = rows[i];
-    if (row.at("drive_type_id").get<int64_t>() != static_cast<int64_t>(i) || row.at("master_name").get<std::string>() != expected_masters[i]) {
-      throw std::invalid_argument("drive-strength table rows must follow the expected masters");
-    }
-    if (row.contains("cell_id") && !row["cell_id"].is_null() && row["cell_id"].get<int64_t>() != library.drives[i].cell_id) {
-      throw std::invalid_argument("cell_id mismatch for " + library.drives[i].master_name);
-    }
-    if (!row.contains("drive_strength") || !std::isfinite(row["drive_strength"].get<double>())) {
-      throw std::invalid_argument("drive_strength is missing for " + library.drives[i].master_name);
-    }
-  }
-  return library;
+bool is_disallowed_special_buffer_name(const std::string& upper) {
+  return upper.find("CLK") != std::string::npos || upper.find("CKB") != std::string::npos ||
+         upper.find("CKBUF") != std::string::npos || upper.find("ICG") != std::string::npos ||
+         upper.find("TBUF") != std::string::npos || upper.find("BUFT") != std::string::npos ||
+         upper.find("BUFIF") != std::string::npos || upper.find("EBUF") != std::string::npos ||
+         upper.find("TRI") != std::string::npos || upper.find("ISO") != std::string::npos ||
+         upper.find("AOBUF") != std::string::npos || upper.find("LVL") != std::string::npos ||
+         upper.find("CLAMP") != std::string::npos;
 }
 
-BufferDriveLibrary build_fast_buffer_drive_library(const python_interface::PlaceDB& /*geometry*/,
-                                                   const python_interface::PlaceDBTiming& timing,
-                                                   double /*r_unit*/, double /*c_unit*/) {
-  struct CandBuf {
-    int64_t cell_id = -1;
-    std::string name;
-    int64_t main_id = -1;
-    double size_value = 0.0;
-    double intrinsic_delay = 0.0;
-    double target_load = 0.0;
-  };
+bool is_verified_plain_buffer(const python_interface::PlaceDBTiming& timing, size_t cell_id, const std::string& name) {
+  if (analysis::isDelayCellName(name)) return false;
+  std::string upper = name;
+  for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  if (is_disallowed_special_buffer_name(upper)) return false;
 
-  auto isDisallowedSpecialBufferName = [](const std::string& upper) {
-    return upper.find("CLK") != std::string::npos || upper.find("CKB") != std::string::npos ||
-           upper.find("CKBUF") != std::string::npos || upper.find("ICG") != std::string::npos ||
-           upper.find("TBUF") != std::string::npos || upper.find("BUFT") != std::string::npos ||
-           upper.find("BUFIF") != std::string::npos || upper.find("EBUF") != std::string::npos ||
-           upper.find("TRI") != std::string::npos || upper.find("ISO") != std::string::npos ||
-           upper.find("AOBUF") != std::string::npos || upper.find("LVL") != std::string::npos ||
-           upper.find("CLAMP") != std::string::npos;
-  };
+  // Require physical single-row dimensions when cell dimensions are populated.
+  if (cell_id < timing.flat_libcell_width.size() && timing.flat_libcell_width[cell_id] <= 0.0) {
+    return false;
+  }
+  if (cell_id < timing.flat_libcell_height.size() && timing.flat_libcell_height[cell_id] <= 0.0) {
+    return false;
+  }
 
-  auto isVerifiedPlainBuffer = [&](size_t cell_id, const std::string& name) -> bool {
-    if (analysis::isDelayCellName(name)) return false;
-    std::string upper = name;
-    for (char& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    if (isDisallowedSpecialBufferName(upper)) return false;
+  // Require exactly 2 signal pins (1 positive-cap input + 1 output) when pin metadata exists.
+  if (cell_id + 1 >= timing.cell_id_2_libpin_id_start.size()) return false;
+  const int64_t p0 = timing.cell_id_2_libpin_id_start[cell_id];
+  const int64_t p1 = timing.cell_id_2_libpin_id_start[cell_id + 1];
+  if (p0 < 0 || p1 - p0 != 2) return false;
+  if (static_cast<size_t>(p1) > timing.flat_lib_pin_cap.size()) return false;
+  int pos_cap_pins = 0;
+  for (int64_t p = p0; p < p1; ++p) {
+    if (timing.flat_lib_pin_cap[static_cast<size_t>(p)] > 0.0) ++pos_cap_pins;
+  }
+  if (pos_cap_pins != 1) return false;
 
-    // Require physical single-row dimensions when cell dimensions are populated.
-    if (cell_id < timing.flat_libcell_width.size() && timing.flat_libcell_width[cell_id] <= 0.0) {
+  // Require at least 1 combinational, strictly positive-unate timing arc on a single (in -> out)
+  // pin pair, with no clock-triggered, check, or latch-data arcs.
+  if (cell_id + 1 >= timing.cell_id_2_arc_id_start.size()) return false;
+  const int64_t a0 = timing.cell_id_2_arc_id_start[cell_id];
+  const int64_t a1 = timing.cell_id_2_arc_id_start[cell_id + 1];
+  if (a0 < 0 || a1 <= a0) return false;
+  if (static_cast<size_t>(a1) > timing.flat_libarc_info.size()) return false;
+  std::string src_port;
+  std::string dst_port;
+  for (int64_t a = a0; a < a1; ++a) {
+    const auto idx = static_cast<size_t>(a);
+    const auto& arc = timing.flat_libarc_info[idx];
+    // Positive-unate == +1; reject inverting (-1), non-unate (0), or clock-triggered (trigger != 0).
+    if (arc.sense != 1 || arc.trigger != 0) return false;
+    if (idx < timing.flat_libarc_check_types.size() && timing.flat_libarc_check_types[idx] != 0) {
       return false;
     }
-    if (cell_id < timing.flat_libcell_height.size() && timing.flat_libcell_height[cell_id] <= 0.0) {
+    if (idx < timing.flat_libarc_is_latch_data.size() && timing.flat_libarc_is_latch_data[idx]) {
       return false;
     }
-
-    // Require exactly 2 signal pins (1 positive-cap input + 1 output) when pin metadata exists.
-    if (cell_id + 1 >= timing.cell_id_2_libpin_id_start.size()) return false;
-    const int64_t p0 = timing.cell_id_2_libpin_id_start[cell_id];
-    const int64_t p1 = timing.cell_id_2_libpin_id_start[cell_id + 1];
-    if (p0 < 0 || p1 - p0 != 2) return false;
-    if (static_cast<size_t>(p1) > timing.flat_lib_pin_cap.size()) return false;
-    int pos_cap_pins = 0;
-    for (int64_t p = p0; p < p1; ++p) {
-      if (timing.flat_lib_pin_cap[static_cast<size_t>(p)] > 0.0) ++pos_cap_pins;
+    if (arc.source_port.empty() || arc.sink_port.empty() || arc.source_port == arc.sink_port) {
+      return false;
     }
-    if (pos_cap_pins != 1) return false;
-
-    // Require at least 1 combinational, strictly positive-unate timing arc on a single (in -> out)
-    // pin pair, with no clock-triggered, check, or latch-data arcs.
-    if (cell_id + 1 >= timing.cell_id_2_arc_id_start.size()) return false;
-    const int64_t a0 = timing.cell_id_2_arc_id_start[cell_id];
-    const int64_t a1 = timing.cell_id_2_arc_id_start[cell_id + 1];
-    if (a0 < 0 || a1 <= a0) return false;
-    if (static_cast<size_t>(a1) > timing.flat_libarc_info.size()) return false;
-    std::string src_port;
-    std::string dst_port;
-    for (int64_t a = a0; a < a1; ++a) {
-      const auto& arc = timing.flat_libarc_info[static_cast<size_t>(a)];
-      // Positive-unate == +1; reject inverting (-1), non-unate (0), or clock-triggered (trigger != 0).
-      if (arc.sense != 1 || arc.trigger != 0) return false;
-      if (static_cast<size_t>(a) < timing.flat_libarc_check_types.size() &&
-          timing.flat_libarc_check_types[static_cast<size_t>(a)] != 0) {
-        return false;
-      }
-      if (static_cast<size_t>(a) < timing.flat_libarc_is_latch_data.size() &&
-          timing.flat_libarc_is_latch_data[static_cast<size_t>(a)]) {
-        return false;
-      }
-      if (arc.source_port.empty() || arc.sink_port.empty() || arc.source_port == arc.sink_port) {
-        return false;
-      }
-      if (src_port.empty()) {
-        src_port = arc.source_port;
-        dst_port = arc.sink_port;
-      } else if (arc.source_port != src_port || arc.sink_port != dst_port) {
-        return false;
-      }
+    if (src_port.empty()) {
+      src_port = arc.source_port;
+      dst_port = arc.sink_port;
+    } else if (arc.source_port != src_port || arc.sink_port != dst_port) {
+      return false;
     }
-    return !src_port.empty();
-  };
+    if (idx >= timing.r_delay_luts.size() || idx >= timing.f_delay_luts.size() ||
+        idx >= timing.r_trans_luts.size() || idx >= timing.f_trans_luts.size()) {
+      return false;
+    }
+    const auto valid_2d_lut = [](const python_interface::TimingLut& lut) {
+      return lut.dim[0] > 0 && lut.dim[1] > 0 && lut.values.size() >= lut.dim[0] * lut.dim[1] &&
+             lut.axis1.size() == lut.dim[0] && lut.axis2.size() == lut.dim[1];
+    };
+    if (!valid_2d_lut(timing.r_delay_luts[idx]) || !valid_2d_lut(timing.f_delay_luts[idx]) ||
+        !valid_2d_lut(timing.r_trans_luts[idx]) || !valid_2d_lut(timing.f_trans_luts[idx])) {
+      return false;
+    }
+  }
+  return !src_port.empty();
+}
 
+std::vector<DiscoveredBuffer> discover_verified_plain_buffers(const python_interface::PlaceDBTiming& timing,
+                                                              bool filter_delay_cells) {
   std::set<int64_t> candidate_main_ids(timing.buffer_main_type_candidate_indices.begin(),
                                        timing.buffer_main_type_candidate_indices.end());
   if (candidate_main_ids.empty() && timing.buffer_main_type_index >= 0) {
     candidate_main_ids.insert(timing.buffer_main_type_index);
   }
 
-  std::vector<CandBuf> cands;
-  const size_t n = std::min(timing.flat_libcell_names.size(), timing.flat_libcell_info.size());
+  std::vector<DiscoveredBuffer> cands;
+  const size_t n = timing.flat_libcell_names.size();
   for (size_t i = 0; i < n; ++i) {
     const auto& name = timing.flat_libcell_names[i];
-    const auto& info = timing.flat_libcell_info[i];
-    if (!candidate_main_ids.empty() && candidate_main_ids.count(info.main_id) == 0) {
-      continue;
+    int64_t main_id = -1;
+    double size_value = 0.0;
+    if (i < timing.flat_libcell_info.size()) {
+      main_id = timing.flat_libcell_info[i].main_id;
+      size_value = static_cast<double>(timing.flat_libcell_info[i].size_index);
+      if (!candidate_main_ids.empty() && candidate_main_ids.count(main_id) == 0) {
+        continue;
+      }
     }
-    if (!isVerifiedPlainBuffer(i, name)) continue;
+    if (!is_verified_plain_buffer(timing, i, name)) continue;
+    const double input_cap = positive_input_cap(timing, static_cast<int64_t>(i));
     double intr = 0.0;
     double cap_load = 0.02;
+    double drive_slope = std::numeric_limits<double>::infinity();
     const int64_t a0 = timing.cell_id_2_arc_id_start[i];
     const int64_t a1 = timing.cell_id_2_arc_id_start[i + 1];
     if (a0 < a1 && static_cast<size_t>(a0) < timing.r_delay_luts.size()) {
       const auto& lut = timing.r_delay_luts[static_cast<size_t>(a0)];
       if (!lut.values.empty()) intr = lut.values.front();
-      if (!lut.axis2.empty()) cap_load = std::max(1e-4, lut.axis2.back() * 0.5);
+      if (!lut.axis2.empty()) {
+        cap_load = std::max(1e-4, lut.axis2.back() * 0.5);
+        const double cap_lo = lut.axis2.front();
+        const double cap_hi = lut.axis2.back();
+        if (std::isfinite(cap_lo) && std::isfinite(cap_hi) && cap_hi > cap_lo) {
+          const double d_lo = average_lookup(timing, static_cast<int64_t>(i), /*delay=*/true, 0.0, cap_lo);
+          const double d_hi = average_lookup(timing, static_cast<int64_t>(i), /*delay=*/true, 0.0, cap_hi);
+          const double slope = (d_hi - d_lo) / (cap_hi - cap_lo);
+          if (std::isfinite(slope) && slope > 0.0) {
+            drive_slope = slope;
+          }
+        }
+      }
     }
-    cands.push_back({static_cast<int64_t>(i), name, info.main_id,
-                     static_cast<double>(info.size_index), intr, cap_load});
+    cands.push_back(DiscoveredBuffer{static_cast<int64_t>(i), name, main_id, size_value, input_cap, intr,
+                                     drive_slope, cap_load});
   }
+  if (!filter_delay_cells || cands.empty()) return cands;
+
+  double fastest = std::numeric_limits<double>::infinity();
+  for (const auto& c : cands) {
+    if (c.intrinsic_delay > 0.0 && std::isfinite(c.intrinsic_delay)) {
+      fastest = std::min(fastest, c.intrinsic_delay);
+    }
+  }
+  if (!std::isfinite(fastest)) return cands;
+
+  std::vector<DiscoveredBuffer> filtered;
+  filtered.reserve(cands.size());
+  for (auto& c : cands) {
+    if (c.intrinsic_delay <= kDelayCellIntrinsicRatio * fastest) {
+      filtered.push_back(std::move(c));
+    }
+  }
+  return filtered;
+}
+
+std::vector<size_t> select_representative_tier_indices(size_t count, size_t max_tiers) {
+  std::vector<size_t> out;
+  if (count == 0 || max_tiers == 0) return out;
+  if (count <= max_tiers) {
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) out.push_back(i);
+    return out;
+  }
+  out.reserve(max_tiers);
+  const std::array<double, 4> quantiles = {0.25, 0.50, 0.75, 1.0};
+  for (size_t k = 0; k < max_tiers; ++k) {
+    const double q = (max_tiers == quantiles.size())
+                         ? quantiles[k]
+                         : static_cast<double>(k + 1) / static_cast<double>(max_tiers);
+    size_t idx = static_cast<size_t>(std::floor(q * static_cast<double>(count - 1) + 1e-9));
+    if (!out.empty() && idx <= out.back()) idx = out.back() + 1;
+    const size_t remaining = max_tiers - 1 - k;
+    const size_t max_allowed = count - 1 - remaining;
+    if (idx > max_allowed) idx = max_allowed;
+    out.push_back(idx);
+  }
+  return out;
+}
+
+}  // namespace
+
+BufferDriveLibrary build_drive_library(const python_interface::PlaceDBTiming& t, const std::filesystem::path& table_path) {
+  std::set<int64_t> candidate_main_ids(t.buffer_main_type_candidate_indices.begin(), t.buffer_main_type_candidate_indices.end());
+  if (candidate_main_ids.empty() && t.buffer_main_type_index >= 0) {
+    candidate_main_ids.insert(t.buffer_main_type_index);
+  }
+  std::map<std::string, int64_t> by_name;
+  for (size_t i = 0; i < t.flat_libcell_names.size(); ++i) {
+    by_name.emplace(t.flat_libcell_names[i], static_cast<int64_t>(i));
+  }
+
+  BufferDriveLibrary library;
+  if (!table_path.empty()) {
+    std::ifstream stream(table_path);
+    if (!stream) throw std::runtime_error("cannot read drive-strength table " + table_path.string());
+    const auto payload = nlohmann::json::parse(stream);
+    if (payload.value("schema", "") != kDriveTableSchema) {
+      throw std::invalid_argument("unsupported drive-strength table schema");
+    }
+    if (!payload.contains("units") || !payload["units"].is_object()) {
+      throw std::invalid_argument("drive-strength table requires units");
+    }
+    const auto& rows = payload.at("buffers");
+    if (!rows.is_array() || rows.empty()) {
+      throw std::invalid_argument("drive-strength table must contain at least one buffer");
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto& row = rows[i];
+      if (row.at("drive_type_id").get<int64_t>() != static_cast<int64_t>(i)) {
+        throw std::invalid_argument("drive-strength table rows must use sequential drive_type_id starting at 0");
+      }
+      const std::string name = row.at("master_name").get<std::string>();
+      auto it = by_name.find(name);
+      if (it == by_name.end()) {
+        throw std::invalid_argument("typed buffer contract is not ok: missing " + name);
+      }
+      const int64_t cell_id = it->second;
+      int64_t main_id = -1;
+      double size_value = 0.0;
+      if (static_cast<size_t>(cell_id) < t.flat_libcell_info.size()) {
+        const auto& info = t.flat_libcell_info[static_cast<size_t>(cell_id)];
+        main_id = info.main_id;
+        size_value = static_cast<double>(info.size_index);
+        if (!candidate_main_ids.empty() && !candidate_main_ids.count(main_id)) {
+          throw std::invalid_argument("typed buffer contract is not ok: " + name + ":not_buffer_family");
+        }
+      }
+      if (row.contains("cell_id") && !row["cell_id"].is_null() && row["cell_id"].get<int64_t>() != cell_id) {
+        throw std::invalid_argument("cell_id mismatch for " + name);
+      }
+      if (!row.contains("drive_strength") || !std::isfinite(row["drive_strength"].get<double>()) ||
+          row["drive_strength"].get<double>() <= 0.0) {
+        throw std::invalid_argument("drive_strength is missing or non-positive for " + name);
+      }
+      BufferDrive drive;
+      drive.drive_type_id = static_cast<int64_t>(i);
+      drive.master_name = name;
+      drive.cell_id = cell_id;
+      drive.main_type_index = main_id;
+      drive.size_value = size_value;
+      library.drives.push_back(std::move(drive));
+    }
+    finish_drive_library(t, library);
+    return library;
+  }
+
+  // Structural PDK-neutral discovery directly from Liberty attributes.
+  auto cands = discover_verified_plain_buffers(t, /*filter_delay_cells=*/true);
+  if (cands.empty()) {
+    throw std::invalid_argument("no legal non-inverting buffer masters found in Liberty for candidate buffering");
+  }
+  // Sort in ascending drive strength: larger output-load slope means weaker output drive.
+  std::sort(cands.begin(), cands.end(), [](const DiscoveredBuffer& a, const DiscoveredBuffer& b) {
+    const bool a_has_slope = std::isfinite(a.drive_slope);
+    const bool b_has_slope = std::isfinite(b.drive_slope);
+    if (a_has_slope != b_has_slope) return b_has_slope;
+    if (a_has_slope && b_has_slope) {
+      const double tol = 1e-9 * std::max(a.drive_slope, b.drive_slope);
+      if (std::abs(a.drive_slope - b.drive_slope) > tol) {
+        return a.drive_slope > b.drive_slope;
+      }
+    }
+    if (std::abs(a.input_cap - b.input_cap) > 1e-12) return a.input_cap < b.input_cap;
+    if (a.size_value != b.size_value) return a.size_value < b.size_value;
+    return a.name < b.name;
+  });
+  const auto chosen = select_representative_tier_indices(cands.size(), kDefaultDriveTierCount);
+  library.drives.reserve(chosen.size());
+  for (size_t k = 0; k < chosen.size(); ++k) {
+    const auto& c = cands[chosen[k]];
+    BufferDrive drive;
+    drive.drive_type_id = static_cast<int64_t>(k);
+    drive.master_name = c.name;
+    drive.cell_id = c.cell_id;
+    drive.main_type_index = c.main_id;
+    drive.size_value = c.size_value;
+    drive.target_load = c.target_load;
+    library.drives.push_back(std::move(drive));
+  }
+  finish_drive_library(t, library);
+  return library;
+}
+
+BufferDriveLibrary build_fast_buffer_drive_library(const python_interface::PlaceDB& /*geometry*/,
+                                                   const python_interface::PlaceDBTiming& timing,
+                                                   double /*r_unit*/, double /*c_unit*/) {
+  auto cands = discover_verified_plain_buffers(timing, /*filter_delay_cells=*/false);
   if (cands.empty()) {
     throw std::runtime_error("fast_buffers produced zero verified non-inverting candidate buffers");
   }
-  std::sort(cands.begin(), cands.end(), [](const CandBuf& a, const CandBuf& b) {
+  std::sort(cands.begin(), cands.end(), [](const DiscoveredBuffer& a, const DiscoveredBuffer& b) {
     if (a.size_value != b.size_value) return a.size_value < b.size_value;
     return a.name < b.name;
   });
@@ -454,7 +576,6 @@ BufferDriveLibrary build_fast_buffer_drive_library(const python_interface::Place
       fastest = std::min(fastest, c.intrinsic_delay);
     }
   }
-  constexpr double kDelayCellIntrinsicRatio = 2.0;
   BufferDriveLibrary library;
   for (const auto& c : cands) {
     if (std::isfinite(fastest) && c.intrinsic_delay > kDelayCellIntrinsicRatio * fastest) continue;

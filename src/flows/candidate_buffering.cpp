@@ -7,6 +7,7 @@
 #include <ecc_placeopt/ops/steiner_topo/steiner_topo.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <iostream>
@@ -19,6 +20,7 @@ namespace {
 struct CandidateInputStorage {
   std::vector<int32_t> net2driver;
   std::vector<int32_t> clock_pins;
+  std::vector<int32_t> dont_touch_net_ids;
 };
 
 ops::CandidateSetInputs candidate_set_inputs(
@@ -31,6 +33,13 @@ ops::CandidateSetInputs candidate_set_inputs(
   const auto& live = *data.buffering_timing_topology;
   storage.net2driver.assign(timing.net2driver_pin_map.begin(), timing.net2driver_pin_map.end());
   storage.clock_pins.assign(timing.clock_pins.begin(), timing.clock_pins.end());
+  storage.dont_touch_net_ids = db.bidirectional_port_net_ids();
+  const auto pad_nets = db.external_pad_net_ids();
+  storage.dont_touch_net_ids.insert(storage.dont_touch_net_ids.end(), pad_nets.begin(), pad_nets.end());
+  std::sort(storage.dont_touch_net_ids.begin(), storage.dont_touch_net_ids.end());
+  storage.dont_touch_net_ids.erase(
+      std::unique(storage.dont_touch_net_ids.begin(), storage.dont_touch_net_ids.end()),
+      storage.dont_touch_net_ids.end());
   const auto* rawdb = db.rawdb();
   ops::CandidateSetInputs input;
   input.flat_net2pin = &db.flat_net2pin_map;
@@ -43,6 +52,9 @@ ops::CandidateSetInputs candidate_set_inputs(
   input.clock_net_names = &db.clock_net_names;
   input.clock_pins = &storage.clock_pins;
   input.pin_direct = !db.pin_direct.empty() ? &db.pin_direct : &rawdb->pin_direct;
+  if (!storage.dont_touch_net_ids.empty()) {
+    input.dont_touch_net_ids = &storage.dont_touch_net_ids;
+  }
   input.num_movable_nodes = db.num_movable_nodes();
   input.num_terminals = db.num_terminals;
   input.net_flat_topo_sort = live.net_flat_topo_sort;

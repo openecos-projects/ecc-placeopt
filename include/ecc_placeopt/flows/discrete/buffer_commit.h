@@ -31,6 +31,22 @@ namespace ecc_placeopt::flows {
 using DirectBufferCommitCallback = std::function<Params::Json(
     PlacementEngine& engine, const ops::BufferCommitRequest& request)>;
 
+/// Normalize legacy buffer commit count aliases (`action_count`, `accepted_count`,
+/// `rejected_count`, `failed_count`) into canonical `*_action_count` fields without
+/// coercing malformed types. When `removing` is true and `accepted_action_count` is
+/// absent or 0, a valid nonnegative `removed_count` is promoted to `accepted_action_count`.
+Params::Json normalize_buffer_commit_summary(const Params::Json& summary, bool removing = false);
+
+/// Return true iff a non-empty atomic buffer commit JSON summary succeeded completely:
+/// status in {"accepted", "ok"}, ok != false, strict nonnegative integer counts with
+/// requested > 0, accepted == requested, rejected == 0, rejected_actions empty, and failed == 0.
+bool is_complete_buffer_commit(const Params::Json& summary,
+                               std::optional<int64_t> expected_count = std::nullopt);
+
+/// Typed completeness check for native `applyBufferActions` summaries.
+bool is_complete_buffer_summary(const python_interface::BufferSummary& summary,
+                                std::size_t expected_count);
+
 /// Return true when post-B1 buffers can commit directly to an ECC carrier DB.
 bool supports_direct_buffer_commit(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb);
 

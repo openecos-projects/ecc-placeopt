@@ -102,6 +102,22 @@ std::string resolve_spef_input(const PlaceOptConfig& cfg) {
   return cfg.io.design_inputs.spef_path;
 }
 
+std::vector<std::string> exclude_bidirectional_port_nets(
+    const MacroPlaceDB& placedb, ops::GRPinMapping& mapping) {
+  std::vector<std::string> excluded_names;
+  for (int32_t nid : placedb.bidirectional_port_net_ids()) {
+    if (nid < 0 || static_cast<size_t>(nid) >= mapping.eligible_nets.size()) continue;
+    mapping.eligible_nets[nid] = 0;
+    if (static_cast<size_t>(nid) < placedb.net_names.size()) {
+      excluded_names.push_back(placedb.net_names[nid]);
+    }
+  }
+  std::sort(excluded_names.begin(), excluded_names.end());
+  excluded_names.erase(std::unique(excluded_names.begin(), excluded_names.end()),
+                       excluded_names.end());
+  return excluded_names;
+}
+
 std::vector<std::string> exclude_bidirectional_inout_driver_conflicts(
     const ops::XplaceTimingRoutePack& pack, ops::GRPinMapping& mapping) {
   // Exclude eligible nets where a top-level bidirectional IO port conflicts
@@ -172,6 +188,7 @@ void prepare_spef_sizing(const PlaceOptConfig& cfg, MacroPlaceDB& placedb) {
   const bool reconcile_lumped_cap = cfg.timing.spef_reconcile_lumped_cap;
   const auto excluded_clocks = collect_excluded_clock_net_names(placedb);
   auto mapping = build_signal_pin_mapping(placedb, excluded_clocks);
+  const auto bidirectional_port_nets = exclude_bidirectional_port_nets(placedb, mapping);
   const std::string geometry_digest = compute_placedb_geometry_sha256(placedb);
   auto op = std::make_shared<ops::GRParasitics>(
       ops::prepare_spef_snapshot(spef_path.string(), mapping, coupling_cap_scale, reconcile_lumped_cap));
@@ -182,7 +199,10 @@ void prepare_spef_sizing(const PlaceOptConfig& cfg, MacroPlaceDB& placedb) {
                  {"router_calls", 0}, {"prepare_seconds", seconds(start)},
                  {"vertices", tree.parent.numel()}, {"edges", tree.edge_parent.numel()},
                  {"covered_pins", tree.valid_pin_ids.numel()}, {"eligible_nets", tree.net_ids.numel()},
-                 {"filtered_nets", tree.filtered_net_count}, {"wire_cap_pf", tree.wire_cap.sum().item<double>()},
+                 {"filtered_nets", tree.filtered_net_count},
+                 {"bidirectional_port_nets", bidirectional_port_nets},
+                 {"filtered_bidirectional_port_net_count", bidirectional_port_nets.size()},
+                 {"wire_cap_pf", tree.wire_cap.sum().item<double>()},
                  {"threads", cfg.device.num_threads}});
   const auto output = std::filesystem::path(cfg.io.result_dir) / "spef_parasitics";
   write_json(output / "snapshot.json", report);
@@ -249,6 +269,11 @@ void prepare_gr_sizing_impl(PlaceOptConfig& cfg, MacroPlaceDB& placedb,
   const double routing_seconds = seconds(start);
   const auto& pack = *routed.timing_route_pack;
   auto mapping = build_signal_pin_mapping(placedb, request.clock_net_names);
+  const auto bidirectional_port_nets = exclude_bidirectional_port_nets(placedb, mapping);
+  if (!bidirectional_port_nets.empty()) {
+    std::clog << "GR sizing excluded " << bidirectional_port_nets.size()
+              << " bidirectional port net(s) to fallback RC\n";
+  }
   const auto excluded_inout_nets = exclude_bidirectional_inout_driver_conflicts(pack, mapping);
   if (!excluded_inout_nets.empty()) {
     std::clog << "GR sizing excluded " << excluded_inout_nets.size()
@@ -274,6 +299,8 @@ void prepare_gr_sizing_impl(PlaceOptConfig& cfg, MacroPlaceDB& placedb,
                  {"vertices", tree.parent.numel()}, {"edges", tree.edge_parent.numel()},
                  {"covered_pins", tree.valid_pin_ids.numel()}, {"eligible_nets", tree.net_ids.numel()},
                  {"filtered_nets", tree.filtered_net_count},
+                 {"bidirectional_port_nets", bidirectional_port_nets},
+                 {"filtered_bidirectional_port_net_count", bidirectional_port_nets.size()},
                  {"filtered_inout_driver_conflict_net_count", excluded_inout_nets.size()},
                  {"wire_cap_pf", tree.wire_cap.sum().item<double>()},
                  {"parser_cache_hit", cache_hit}, {"threads", request.threads}, {"backend", request.backend}});

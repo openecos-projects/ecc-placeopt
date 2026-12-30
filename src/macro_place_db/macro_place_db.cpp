@@ -797,6 +797,50 @@ std::vector<int32_t> MacroPlaceDB::external_pad_net_ids() const {
   return result;
 }
 
+std::vector<int32_t> MacroPlaceDB::bidirectional_port_net_ids() const {
+  std::set<int32_t> result;
+  const int32_t nn = num_nets();
+  if (nn <= 0) return {};
+
+  const int32_t port_begin = num_physical_nodes - num_terminal_NIs;
+  const int32_t port_end = num_physical_nodes;
+  if (timing && port_begin >= 0 && port_end > port_begin) {
+    const std::unordered_set<int32_t> start_pins(
+        timing->start_points.data.begin(), timing->start_points.data.end());
+    for (int32_t pin : timing->end_points.data) {
+      if (!start_pins.count(pin)) continue;
+      if (pin < 0 || static_cast<std::size_t>(pin) >= pin2node_map.size() ||
+          static_cast<std::size_t>(pin) >= pin2net_map.size()) {
+        continue;
+      }
+      const int32_t node = pin2node_map[pin];
+      const int32_t net = pin2net_map[pin];
+      if (node >= port_begin && node < port_end && net >= 0 && net < nn) {
+        result.insert(net);
+      }
+    }
+  }
+
+  const std::vector<std::string>* dirs = !pin_direct.empty()
+                                             ? &pin_direct
+                                             : (rawdb_ && !rawdb_->pin_direct.empty() ? &rawdb_->pin_direct : nullptr);
+  if (dirs != nullptr) {
+    const std::size_t np = std::min(dirs->size(), pin2net_map.size());
+    for (std::size_t pin = 0; pin < np; ++pin) {
+      std::string tok;
+      tok.reserve((*dirs)[pin].size());
+      for (unsigned char c : (*dirs)[pin]) {
+        if (!std::isspace(c)) tok.push_back(static_cast<char>(std::toupper(c)));
+      }
+      if (tok == "INOUT" || tok == "IO" || tok == "TRISTATE" || tok == "OUTPUT_TRISTATE") {
+        const int32_t net = pin2net_map[pin];
+        if (net >= 0 && net < nn) result.insert(net);
+      }
+    }
+  }
+  return {result.begin(), result.end()};
+}
+
 void MacroPlaceDB::reconstruct_pin_directions_from_timing() {
   if (!timing) return;
   const std::size_t np = pin2node_map.size();

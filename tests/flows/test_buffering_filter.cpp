@@ -634,6 +634,67 @@ int main() {
     TORCH_CHECK(direct_res.value("accepted_count", int64_t{0}) == 1);
     TORCH_CHECK(coopt.committed_buffer_count == 1);
     TORCH_CHECK(coopt.committed_buffer_records.size() == 1);
+
+    // Fail-closed strict completeness checks on commit_buffer_request_to_ecc:
+    // (a) failed_count > 0 even with accepted == requested must throw and invalidate cache.
+    coopt.owner().incremental_sizing_cache().valid = true;
+    bool threw_failed = false;
+    try {
+      commit_buffer_request_to_ecc(
+          engine, coopt, req, &placer.pos, /*sync_from_idb=*/false,
+          [&](PlacementEngine&, const ops::BufferCommitRequest& r) -> Params::Json {
+            return {
+                {"accepted_count", static_cast<int64_t>(r.actions.size())},
+                {"failed_count", 1},
+                {"commit", {{"status", "accepted"}, {"ok", true}}},
+            };
+          });
+    } catch (const std::runtime_error&) {
+      threw_failed = true;
+    }
+    TORCH_CHECK(threw_failed, "commit_buffer_request_to_ecc must reject failed_count > 0");
+    TORCH_CHECK(!coopt.owner().incremental_sizing_cache().valid,
+                "failed commit must invalidate incremental_sizing_cache");
+
+    // (b) non-empty rejected_actions must throw fail-closed.
+    bool threw_rejected = false;
+    try {
+      commit_buffer_request_to_ecc(
+          engine, coopt, req, &placer.pos, /*sync_from_idb=*/false,
+          [&](PlacementEngine&, const ops::BufferCommitRequest& r) -> Params::Json {
+            return {
+                {"accepted_count", static_cast<int64_t>(r.actions.size())},
+                {"rejected_actions", Params::Json::array({{{"index", 0}, {"reason", "inout"}}})},
+                {"commit", {{"status", "accepted"}, {"ok", true}}},
+            };
+          });
+    } catch (const std::runtime_error&) {
+      threw_rejected = true;
+    }
+    TORCH_CHECK(threw_rejected, "commit_buffer_request_to_ecc must reject non-empty rejected_actions");
+
+    // (c) accepted < requested with requires_refresh=true must throw fail-closed and not advance counts.
+    coopt.owner().incremental_sizing_cache().valid = true;
+    bool threw_partial = false;
+    try {
+      commit_buffer_request_to_ecc(
+          engine, coopt, req, &placer.pos, /*sync_from_idb=*/false,
+          [&](PlacementEngine&, const ops::BufferCommitRequest&) -> Params::Json {
+            return {
+                {"accepted_count", 0},
+                {"requires_refresh", true},
+                {"topology_mutated", true},
+                {"commit", {{"status", "accepted"}, {"ok", true}}},
+            };
+          });
+    } catch (const std::runtime_error&) {
+      threw_partial = true;
+    }
+    TORCH_CHECK(threw_partial, "commit_buffer_request_to_ecc must reject accepted < requested");
+    TORCH_CHECK(!coopt.owner().incremental_sizing_cache().valid,
+                "dirty incomplete commit must invalidate incremental_sizing_cache");
+    TORCH_CHECK(coopt.committed_buffer_count == 1,
+                "rejected commits must not increment committed_buffer_count");
   }
 
   // 4. S5B1WindowAreaBudget (25% remaining-area budget, dynamic sizing/buffering fractions, rollover)

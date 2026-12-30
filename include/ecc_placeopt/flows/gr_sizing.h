@@ -20,6 +20,8 @@ struct GRSizingSession {
   uint64_t epoch = next_monotonic_epoch();
 };
 std::string resolve_spef_input(const PlaceOptConfig& cfg);
+std::vector<std::string> exclude_bidirectional_port_nets(
+    const MacroPlaceDB& placedb, ops::GRPinMapping& mapping);
 std::vector<std::string> exclude_bidirectional_inout_driver_conflicts(
     const ops::XplaceTimingRoutePack& pack, ops::GRPinMapping& mapping);
 void prepare_gr_sizing(PlaceOptConfig& cfg, MacroPlaceDB& placedb);

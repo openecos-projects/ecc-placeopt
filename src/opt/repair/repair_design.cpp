@@ -959,6 +959,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           has_inout = true;
           break;
         }
+        if (!dv.pinIsIoPort(p)) {
+          const ieco::InstId pi = dv.pinInst(p);
+          if (pi != ieco::kInvalidId && dv.isInstAlive(pi) &&
+              tv.isMasterThreeState(dv.instMaster(pi))) {
+            has_inout = true;
+            break;
+          }
+        }
         if (!dv.pinIsIoPort(p) && dv.pinDir(p) == ieco::PinDir::kOutput) {
           ++non_io_drv_cnt;
         }
@@ -1155,6 +1163,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         if (dv.pinDir(p) == ieco::PinDir::kInout) {
           has_inout = true;
           break;
+        }
+        if (!dv.pinIsIoPort(p)) {
+          const ieco::InstId pi = dv.pinInst(p);
+          if (pi != ieco::kInvalidId && dv.isInstAlive(pi) &&
+              tv.isMasterThreeState(dv.instMaster(pi))) {
+            has_inout = true;
+            break;
+          }
         }
         if (!dv.pinIsIoPort(p) && dv.pinDir(p) == ieco::PinDir::kOutput) {
           ++non_io_drv_cnt;

@@ -44,7 +44,8 @@ struct BufChoice {
 };
 
 bool collectDriverAndLoads(const ieco::DesignView& design, ieco::NetId net,
-                           ieco::PinId& driver, std::vector<ieco::PinId>& loads) {
+                           ieco::PinId& driver, std::vector<ieco::PinId>& loads,
+                           const ieco::TimingView* timing = nullptr) {
   driver = ieco::kInvalidId;
   loads.clear();
   const auto pins = design.netPins(net);
@@ -52,6 +53,13 @@ bool collectDriverAndLoads(const ieco::DesignView& design, ieco::NetId net,
   for (ieco::PinId p : pins) {
     if (!design.isPinAlive(p)) continue;
     const bool is_io = design.pinIsIoPort(p);
+    if (!is_io && timing != nullptr) {
+      const ieco::InstId inst = design.pinInst(p);
+      if (inst != ieco::kInvalidId && design.isInstAlive(inst) &&
+          timing->isMasterThreeState(design.instMaster(inst))) {
+        return false;  // tri-state driven/loaded net must not be buffered
+      }
+    }
     const auto dir = design.pinDir(p);
     // For top-level IO ports: input port drives the net, output port is a load.
     // For cell instance pins: output pin drives the net, input pin is a load.
@@ -600,7 +608,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     if (!design.isNetAlive(nid) || design.isClockNet(nid) || timing.isClockNet(nid)) continue;
     if (opts.respect_dont_touch && design.isDontTouchNet(nid)) continue;
     ieco::PinId drv = ieco::kInvalidId;
-    if (!collectDriverAndLoads(design, nid, drv, loads)) continue;
+    if (!collectDriverAndLoads(design, nid, drv, loads, &timing)) continue;
     if (timing.isClockPin(drv)) continue;
     bool is_non_sdc_icg = false;
     if (!design.pinIsIoPort(drv)) {
@@ -1198,7 +1206,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         const ieco::NetId nid = hfn_nets[idx];
         if (!design.isNetAlive(nid)) continue;
         ieco::PinId drv = ieco::kInvalidId;
-        if (!collectDriverAndLoads(design, nid, drv, scan_loads)) continue;
+        if (!collectDriverAndLoads(design, nid, drv, scan_loads, &timing)) continue;
         bool has_con = false;
         for (ieco::PinId lp : scan_loads) {
           if (std::isfinite(timing.pinRequired(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise)) ||
@@ -1226,7 +1234,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       ieco::PinId driver = ieco::kInvalidId;
       std::vector<ieco::PinId> net_loads;
       const bool is_drv_entry = drv_entry_nets.count(nid) > 0;
-      if (!collectDriverAndLoads(design, nid, driver, net_loads)) {
+      if (!collectDriverAndLoads(design, nid, driver, net_loads, &timing)) {
         continue;
       }
       if (!is_drv_entry && net_loads.size() <= kLeafMaxFanout) {
@@ -1859,7 +1867,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       ieco::PinId driver = ieco::kInvalidId;
       std::vector<ieco::PinId> net_loads;
       const bool is_drv_entry = drv_entry_nets.count(nid) > 0;
-      if (!collectDriverAndLoads(design, nid, driver, net_loads)) continue;
+      if (!collectDriverAndLoads(design, nid, driver, net_loads, &timing)) continue;
       if (!is_drv_entry && net_loads.size() <= kLeafMaxFanout) continue;
       if (is_drv_entry && net_loads.size() < kMinDrvSinks) continue;
 
@@ -2768,7 +2776,7 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
     if (respect_dont_touch && design.isDontTouchNet(nid)) continue;
     ieco::PinId drv = ieco::kInvalidId;
     std::vector<ieco::PinId> loads;
-    if (!collectDriverAndLoads(design, nid, drv, loads) || loads.size() < 4u) continue;
+    if (!collectDriverAndLoads(design, nid, drv, loads, &timing) || loads.size() < 4u) continue;
     if (timing.isClockPin(drv) || design.pinIsIoPort(drv)) continue;
     const ieco::InstId di = design.pinInst(drv);
     if (di == ieco::kInvalidId || !design.isInstAlive(di) || design.isInstFixed(di) ||
@@ -3091,7 +3099,7 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
     if (!design.isNetAlive(pl.v.nid) || !design.isInstAlive(pl.v.inst)) continue;
     ieco::PinId cur_drv = ieco::kInvalidId;
     std::vector<ieco::PinId> cur_loads;
-    if (!collectDriverAndLoads(design, pl.v.nid, cur_drv, cur_loads) || cur_loads.empty()) continue;
+    if (!collectDriverAndLoads(design, pl.v.nid, cur_drv, cur_loads, &timing) || cur_loads.empty()) continue;
 
     int64_t sx = 0, sy = 0;
     for (ieco::PinId lp : cur_loads) {

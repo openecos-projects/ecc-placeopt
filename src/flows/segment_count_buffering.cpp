@@ -9,6 +9,7 @@
 #include <ecc_placeopt/ops/steiner_topo/steiner_topo.h>
 #include <ecc_placeopt/ops/timing_propagation/timing_propagation.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <cmath>
 #include <utility>
@@ -20,6 +21,7 @@ namespace {
 struct InputStorage {
   std::vector<int32_t> net2driver;
   std::vector<int32_t> clock_pins;
+  std::vector<int32_t> dont_touch_net_ids;
 };
 
 ops::CandidateSetInputs live_inputs(PlaceObj& model, const MacroPlaceDBTiming& timing,
@@ -30,6 +32,13 @@ ops::CandidateSetInputs live_inputs(PlaceObj& model, const MacroPlaceDBTiming& t
   TORCH_CHECK(data.buffering_timing_topology, "segment-count buffering needs a live timing topology");
   storage.net2driver = timing.net2driver_pin_map.data;
   storage.clock_pins = timing.clock_pins.data;
+  storage.dont_touch_net_ids = db.bidirectional_port_net_ids();
+  const auto pad_nets = db.external_pad_net_ids();
+  storage.dont_touch_net_ids.insert(storage.dont_touch_net_ids.end(), pad_nets.begin(), pad_nets.end());
+  std::sort(storage.dont_touch_net_ids.begin(), storage.dont_touch_net_ids.end());
+  storage.dont_touch_net_ids.erase(
+      std::unique(storage.dont_touch_net_ids.begin(), storage.dont_touch_net_ids.end()),
+      storage.dont_touch_net_ids.end());
   const auto& live = *data.buffering_timing_topology;
   ops::CandidateSetInputs input;
   input.flat_net2pin = &db.flat_net2pin_map;
@@ -44,6 +53,9 @@ ops::CandidateSetInputs live_inputs(PlaceObj& model, const MacroPlaceDBTiming& t
     input.pin_direct = &db.pin_direct;
   } else if (db.rawdb() && !db.rawdb()->pin_direct.empty()) {
     input.pin_direct = &db.rawdb()->pin_direct;
+  }
+  if (!storage.dont_touch_net_ids.empty()) {
+    input.dont_touch_net_ids = &storage.dont_touch_net_ids;
   }
   input.num_movable_nodes = db.num_movable_nodes();
   input.num_terminals = db.num_terminals;

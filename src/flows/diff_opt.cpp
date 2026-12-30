@@ -10,6 +10,7 @@
 #include <ecc_placeopt/config/runtime_env.h>
 #include <ecc_placeopt/flows/candidate_buffering.h>
 #include <ecc_placeopt/flows/diff_sizing.h>
+#include <ecc_placeopt/flows/discrete/buffer_commit.h>
 #include <ecc_placeopt/flows/discrete_timing_owner.h>
 #include <ecc_placeopt/ops/buffer_insertion/buffer_commit.h>
 #include <ecc_placeopt/ops/steiner_topo/steiner_topo.h>
@@ -407,8 +408,17 @@ Params::Json run_diff_opt(PlacementEngine& engine) {
   if (!request.actions.empty()) {
     ECC_PLACEOPT_PROFILE_SCOPE("commit.buffer");
     const auto summary = ecc_placeopt_native::applyBufferActions(request.actions);
-    buffer_commit = buffer_summary_json(summary);
-    if (!summary.ok || summary.accepted_count != request.actions.size()) {
+    buffer_commit = normalize_buffer_commit_summary(buffer_summary_json(summary));
+    if (!is_complete_buffer_summary(summary, request.actions.size()) ||
+        !is_complete_buffer_commit(buffer_commit, static_cast<int64_t>(request.actions.size()))) {
+      if (summary.requires_refresh || summary.topology_mutated) {
+        try {
+          buffer_commit["dirty_recovery_refresh"] = refresh_from_ecc_backend(
+              engine, sizing_commit.value("accepted_count", 0) > 0, /*buffer_mutated=*/true);
+        } catch (const std::exception& e) {
+          buffer_commit["dirty_recovery_refresh"] = {{"status", "failed"}, {"error", e.what()}};
+        }
+      }
       throw std::runtime_error("diff_opt native buffer transaction failed: " + buffer_commit.dump());
     }
     buffer_mutated = summary.accepted_count != 0;

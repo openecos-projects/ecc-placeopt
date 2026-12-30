@@ -180,6 +180,15 @@ RepairBufferingStageResult run_repair_buffering_stage(
 
     auto& design = session.design();
     auto& timing = session.timing();
+    design.markExternalPadOnlyNetsDontTouch();
+    for (int32_t bid_nid : placedb.bidirectional_port_net_ids()) {
+      if (bid_nid >= 0 && static_cast<size_t>(bid_nid) < placedb.net_names.size()) {
+        const ieco::NetId ieco_nid = design.findNet(placedb.net_names[bid_nid]);
+        if (ieco_nid != ieco::kInvalidId && design.isNetAlive(ieco_nid)) {
+          design.setDontTouchNet(ieco_nid, true);
+        }
+      }
+    }
     if (!cfg.discrete.s5b1_cone_opt_dont_use.empty()) {
       applyDontUsePatterns(design, cfg.discrete.s5b1_cone_opt_dont_use);
     }

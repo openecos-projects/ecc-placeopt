@@ -581,3 +581,11 @@ add_test(NAME gp_lshape_and_buffer_compliance COMMAND test_gp_lshape_and_buffer_
 add_test(NAME no_python_runtime_gp_lshape_and_buffer_compliance
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_gp_lshape_and_buffer_compliance>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_clock_gating_hold_and_inout_protection test_clock_gating_hold_and_inout_protection.cpp)
+target_link_libraries(test_clock_gating_hold_and_inout_protection PRIVATE ecc_placeopt_core)
+set_target_properties(test_clock_gating_hold_and_inout_protection PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME clock_gating_hold_and_inout_protection COMMAND test_clock_gating_hold_and_inout_protection)
+add_test(NAME no_python_runtime_clock_gating_hold_and_inout_protection
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_clock_gating_hold_and_inout_protection>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

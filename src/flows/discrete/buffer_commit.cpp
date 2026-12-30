@@ -17,6 +17,118 @@ namespace ecc_placeopt::flows {
 
 using Json = Params::Json;
 
+namespace {
+
+std::optional<int64_t> parse_nonnegative_int(const Json& value) {
+  if (value.is_boolean() || !value.is_number_integer()) return std::nullopt;
+  const int64_t v = value.get<int64_t>();
+  return v >= 0 ? std::optional<int64_t>(v) : std::nullopt;
+}
+
+std::optional<int64_t> commit_count(const Json& summary, const char* canonical_key,
+                                    const char* legacy_key,
+                                    std::optional<int64_t> fallback = std::nullopt) {
+  if (summary.contains(canonical_key)) return parse_nonnegative_int(summary[canonical_key]);
+  if (summary.contains(legacy_key)) return parse_nonnegative_int(summary[legacy_key]);
+  return fallback;
+}
+
+void recover_dirty_carrier_after_failed_commit(PlacementEngine& engine,
+                                               InflationS5B1& cooptimization,
+                                               bool sizing_mutated,
+                                               bool sync_from_idb,
+                                               Json& commit_json) {
+  cooptimization.owner().incremental_sizing_cache().valid = false;
+  cooptimization.owner().incremental_sizing_cache().engine.reset();
+  const bool dirty = commit_json.value("requires_refresh", false) ||
+                     commit_json.value("topology_mutated", false);
+  if (!dirty || !sync_from_idb) return;
+  auto& cfg = engine.cfg;
+  const bool fillers_enabled = cfg.geometry.enable_fillers;
+  struct FillerGuard {
+    PlaceOptConfig& c;
+    bool saved;
+    ~FillerGuard() { c.geometry.enable_fillers = saved; }
+  } guard{cfg, fillers_enabled};
+  cfg.geometry.enable_fillers = false;
+  try {
+    commit_json["dirty_recovery_refresh"] =
+        refresh_from_ecc_backend(engine, sizing_mutated, /*buffer_mutated=*/true);
+  } catch (const std::exception& e) {
+    commit_json["dirty_recovery_refresh"] = {{"status", "failed"}, {"error", e.what()}};
+  }
+}
+
+}  // namespace
+
+Json normalize_buffer_commit_summary(const Json& summary, bool removing) {
+  Json normalized = summary.is_object() ? summary : Json::object();
+  if (removing) {
+    const auto inserted = commit_count(normalized, "accepted_action_count", "accepted_count", int64_t{0});
+    const auto removed = normalized.contains("removed_count")
+                             ? parse_nonnegative_int(normalized["removed_count"])
+                             : std::nullopt;
+    if (inserted.has_value() && *inserted == 0 && removed.has_value()) {
+      normalized["accepted_action_count"] = *removed;
+    }
+  }
+  constexpr std::pair<const char*, const char*> kCountPairs[] = {
+      {"requested_action_count", "action_count"},
+      {"accepted_action_count", "accepted_count"},
+      {"rejected_action_count", "rejected_count"},
+      {"failed_action_count", "failed_count"},
+  };
+  for (const auto& [canonical_key, legacy_key] : kCountPairs) {
+    if (!normalized.contains(canonical_key) && normalized.contains(legacy_key)) {
+      normalized[canonical_key] = normalized[legacy_key];
+    }
+  }
+  if (!normalized.contains("rejected_action_count") && normalized.contains("rejected_actions") &&
+      normalized["rejected_actions"].is_array()) {
+    normalized["rejected_action_count"] =
+        static_cast<int64_t>(normalized["rejected_actions"].size());
+  }
+  return normalized;
+}
+
+bool is_complete_buffer_commit(const Json& summary, std::optional<int64_t> expected_count) {
+  if (!summary.is_object()) return false;
+  if (!summary.contains("status") || !summary["status"].is_string()) return false;
+  const std::string status = summary["status"].get<std::string>();
+  if (status != "accepted" && status != "ok") return false;
+  if (summary.contains("ok")) {
+    if (!summary["ok"].is_boolean() || !summary["ok"].get<bool>()) return false;
+  }
+  const auto requested = commit_count(summary, "requested_action_count", "action_count");
+  const auto accepted = commit_count(summary, "accepted_action_count", "accepted_count");
+  const auto rejected = commit_count(summary, "rejected_action_count", "rejected_count", int64_t{0});
+  const auto failed = commit_count(summary, "failed_action_count", "failed_count", int64_t{0});
+  if (!requested.has_value() || !accepted.has_value() ||
+      !rejected.has_value() || !failed.has_value()) {
+    return false;
+  }
+  if (summary.contains("rejected_actions")) {
+    if (!summary["rejected_actions"].is_array() || !summary["rejected_actions"].empty()) {
+      return false;
+    }
+  }
+  if (expected_count.has_value()) {
+    if (*expected_count <= 0 || *requested != *expected_count || *accepted != *expected_count) {
+      return false;
+    }
+  }
+  return *requested > 0 && *accepted == *requested && *rejected == 0 && *failed == 0;
+}
+
+bool is_complete_buffer_summary(const python_interface::BufferSummary& summary,
+                                std::size_t expected_count) {
+  return expected_count > 0 && summary.ok &&
+         (summary.status == "accepted" || summary.status == "ok") &&
+         summary.accepted_count == expected_count &&
+         summary.rejected_actions.empty() &&
+         summary.failed_count == 0;
+}
+
 bool supports_direct_buffer_commit(const PlaceOptConfig& cfg, const MacroPlaceDB& placedb) {
   if (!cfg.discrete.timing_buffering_direct_commit) return false;
   if (cfg.io.place_io_engine != PlaceIoEngine::Ecc) return false;
@@ -29,6 +141,9 @@ Json commit_buffer_request_to_ecc(
     const ops::BufferCommitRequest& request, const torch::Tensor* pos,
     bool sync_from_idb, const DirectBufferCommitCallback& callback) {
   ECC_PLACEOPT_PROFILE_SCOPE("commit.direct_buffer");
+  if (request.actions.empty()) {
+    throw std::runtime_error("Direct post-B1 buffer commit failed: empty buffer commit request");
+  }
   auto& cfg = engine.cfg;
   auto& placedb = engine.placedb;
   Json sizing_sync = cooptimization.sync_native_sizing();
@@ -38,11 +153,54 @@ Json commit_buffer_request_to_ecc(
 
   Json commit_json, refresh_json;
   int64_t accepted = 0;
+  const int64_t expected_count = static_cast<int64_t>(request.actions.size());
+  const bool sizing_mutated = sizing_sync.value("accepted_count", 0) > 0;
   if (callback) {
     Json res = callback(engine, request);
-    accepted = res.value("accepted_count", static_cast<int64_t>(request.actions.size()));
-    commit_json = res.value("commit", Json{{"status", "accepted"}, {"accepted_action_count", accepted}});
-    refresh_json = res.value("refresh", Json{{"status", "ok"}, {"refresh_mode", "offline_callback"}});
+    commit_json = (res.is_object() && res.contains("commit") && res["commit"].is_object())
+                      ? res["commit"]
+                      : Json{{"status", "accepted"}};
+    if (!commit_json.contains("requested_action_count") && !commit_json.contains("action_count")) {
+      if (res.is_object() && res.contains("requested_action_count")) {
+        commit_json["requested_action_count"] = res["requested_action_count"];
+      } else if (res.is_object() && res.contains("action_count")) {
+        commit_json["requested_action_count"] = res["action_count"];
+      } else {
+        commit_json["requested_action_count"] = expected_count;
+      }
+    }
+    if (!commit_json.contains("accepted_action_count") && !commit_json.contains("accepted_count")) {
+      if (res.is_object() && res.contains("accepted_action_count")) {
+        commit_json["accepted_action_count"] = res["accepted_action_count"];
+      } else if (res.is_object() && res.contains("accepted_count")) {
+        commit_json["accepted_action_count"] = res["accepted_count"];
+      } else {
+        commit_json["accepted_action_count"] = expected_count;
+      }
+    }
+    if (res.is_object()) {
+      for (const char* key : {"ok", "failed_count", "failed_action_count", "rejected_count",
+                              "rejected_action_count", "rejected_actions", "requires_refresh",
+                              "topology_mutated", "removed_count"}) {
+        if (!commit_json.contains(key) && res.contains(key)) commit_json[key] = res[key];
+      }
+    }
+    commit_json = normalize_buffer_commit_summary(commit_json);
+    if (!is_complete_buffer_commit(commit_json, expected_count)) {
+      recover_dirty_carrier_after_failed_commit(
+          engine, cooptimization, sizing_mutated, sync_from_idb, commit_json);
+      throw std::runtime_error("Direct post-B1 buffer commit failed: " + commit_json.dump());
+    }
+    accepted = commit_count(commit_json, "accepted_action_count", "accepted_count")
+                   .value_or(expected_count);
+    refresh_json = (res.is_object() && res.contains("refresh"))
+                       ? res["refresh"]
+                       : Json{{"status", "ok"}, {"refresh_mode", "offline_callback"}};
+    if (refresh_json.value("status", "") != "ok") {
+      recover_dirty_carrier_after_failed_commit(
+          engine, cooptimization, sizing_mutated, sync_from_idb, commit_json);
+      throw std::runtime_error("Direct post-B1 carrier refresh failed: " + refresh_json.dump());
+    }
   } else {
     TORCH_CHECK(sync_from_idb, "direct buffer commit requires live iDB or offline callback override");
     const auto result = ecc_placeopt_native::applyBufferActions(request.actions);
@@ -51,20 +209,26 @@ Json commit_buffer_request_to_ecc(
       rejected.push_back({{"index", action.index}, {"reason", action.reason}});
     }
     accepted = static_cast<int64_t>(result.accepted_count);
-    commit_json = {
+    commit_json = normalize_buffer_commit_summary({
         {"status", result.status},
         {"ok", result.ok},
         {"backend", "ecc"},
         {"commit_enabled", true},
         {"action_count", request.actions.size()},
+        {"requested_action_count", request.actions.size()},
+        {"accepted_count", accepted},
         {"accepted_action_count", accepted},
+        {"rejected_action_count", result.rejected_actions.size()},
         {"failed_count", result.failed_count},
+        {"failed_action_count", result.failed_count},
         {"rejected_actions", rejected},
+        {"topology_mutated", result.topology_mutated},
         {"requires_refresh", result.requires_refresh},
         {"message", result.message},
         {"committed_buffer_instance_names", result.committed_buffer_instance_names},
-    };
-    if (!result.ok || accepted != static_cast<int64_t>(request.actions.size()) || result.status != "accepted") {
+    });
+    if (!is_complete_buffer_summary(result, request.actions.size()) ||
+        !is_complete_buffer_commit(commit_json, expected_count)) {
       std::unordered_map<std::string, int> sim_net;
       int conflicts = 0;
       for (size_t idx = 0; idx < request.actions.size() && conflicts < 10; ++idx) {
@@ -93,12 +257,13 @@ Json commit_buffer_request_to_ecc(
         }
         for (const auto& p : a.load_pin_names) sim_net[p] = static_cast<int>(idx);
       }
+      recover_dirty_carrier_after_failed_commit(
+          engine, cooptimization, sizing_mutated, sync_from_idb, commit_json);
       throw std::runtime_error("Direct post-B1 buffer commit failed: " + commit_json.dump());
     }
     const bool fillers_enabled = cfg.geometry.enable_fillers;
     cfg.geometry.enable_fillers = false;
-    refresh_json = refresh_from_ecc_backend(
-        engine, sizing_sync.value("accepted_count", 0) > 0, accepted > 0);
+    refresh_json = refresh_from_ecc_backend(engine, sizing_mutated, accepted > 0);
     cfg.geometry.enable_fillers = fillers_enabled;
     if (refresh_json.value("status", "") != "ok") {
       throw std::runtime_error("Direct post-B1 carrier refresh failed: " + refresh_json.dump());

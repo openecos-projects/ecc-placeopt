@@ -119,6 +119,11 @@ class MacroPlaceDB {
   /// Nets connecting one top-level port directly to the PAD pin of a fixed cell.
   std::vector<int32_t> external_pad_net_ids() const;
 
+  /// Bidirectional (INOUT/tristate) port nets identified from terminal-NI pins
+  /// appearing in both STA start_points and end_points or from explicit
+  /// INOUT/TRISTATE pin directions.
+  std::vector<int32_t> bidirectional_port_net_ids() const;
+
   /// macroPlaceDB.apply_clock_net_weight_policy(cfg, restore_default_if_enabled).
   void apply_clock_net_weight_policy(const PlaceOptConfig& cfg, bool restore_default_if_enabled = false);
 

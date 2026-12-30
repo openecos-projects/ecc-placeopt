@@ -244,6 +244,7 @@ void MacroPlaceDB::initialize_from_rawdb(PlaceOptConfig& cfg, const python_inter
     throw std::invalid_argument("Native macro masks must align with DreamPlace nodes");
   }
   node2orig_node_map.assign(db.node2orig_node_map.begin(), db.node2orig_node_map.end());
+  infer_ecc_place_blockages(cfg);
   pin_offset_x.assign(db.pin_offset_x.begin(), db.pin_offset_x.end());
   pin_offset_y.assign(db.pin_offset_y.begin(), db.pin_offset_y.end());
   net_names = db.net_names;
@@ -322,6 +323,33 @@ void MacroPlaceDB::initialize_from_rawdb(PlaceOptConfig& cfg, const python_inter
   populate_row_and_node_parity_from_rawdb(db);
 }
 
+void MacroPlaceDB::infer_ecc_place_blockages(const PlaceOptConfig& cfg) {
+  num_place_blockages = 0;
+  if (cfg.io.place_io_engine != PlaceIoEngine::Ecc || num_terminals <= 0) return;
+  const int32_t fixed_start = num_movable_nodes();
+  const int32_t fixed_end = fixed_start + num_terminals;
+  if (fixed_start < 0 || fixed_end <= fixed_start ||
+      static_cast<std::size_t>(fixed_end) > node2orig_node_map.size()) {
+    return;
+  }
+  int32_t trailing_blockages = 0;
+  for (int32_t r = num_terminals - 1; r >= 0; --r) {
+    if (node2orig_node_map[static_cast<std::size_t>(fixed_start + r)] < 0) {
+      ++trailing_blockages;
+    } else {
+      break;
+    }
+  }
+  if (trailing_blockages > 0) {
+    if (trailing_blockages > num_terminals) {
+      throw std::runtime_error("Invalid ECC placement blockage bookkeeping: num_place_blockages exceeds num_terminals");
+    }
+    num_place_blockages = trailing_blockages;
+    std::clog << "Inferred ECC num_place_blockages=" << num_place_blockages
+              << " from trailing synthetic fixed terminals (node2orig_node_map < 0)\n";
+  }
+}
+
 namespace {
 
 /// crop_to_site for a Python scalar: site * np.ceil/floor/round(v / site) -> np.float64
@@ -372,8 +400,19 @@ void MacroPlaceDB::update_macros(PlaceOptConfig& cfg) {
     const int32_t i = nm + r;
     fixed_macro_mask[r] = macro_only ? node_is_hard_macro[i] : (node_areas[i] > mean_area && node_size_y[i] > height_limit);
   }
-  // _fixed_placement_blockage_mask is empty: PyPlaceDB reports no place blockages.
-  num_fixed_macro_excluded_place_blockages = 0;
+  // Exclude trailing synthetic placement blockages (e.g. macro halos and no-row
+  // keepouts) from fixed_macro_mask so downstream routing models do not treat
+  // placement-only blockages as solid metal macro obstructions.
+  const int32_t clamped_blockages = std::clamp(num_place_blockages, 0, num_terminals);
+  const int32_t real_fixed_end = num_terminals - clamped_blockages;
+  int32_t excluded_place_blockages = 0;
+  for (int32_t r = real_fixed_end; r < num_terminals; ++r) {
+    if (fixed_macro_mask[r]) {
+      ++excluded_place_blockages;
+      fixed_macro_mask[r] = false;
+    }
+  }
+  num_fixed_macro_excluded_place_blockages = excluded_place_blockages;
   fixed_macro_idx.clear();
   for (int32_t r = 0; r < num_terminals; ++r) {
     if (fixed_macro_mask[r]) fixed_macro_idx.push_back(nm + r);

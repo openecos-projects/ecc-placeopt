@@ -267,6 +267,7 @@ class MacroPlaceDB {
                     python_interface::PlaceDB* mutable_rawdb, const python_interface::PlaceDBTiming* timing);
   void restore_refresh_baseline(PlaceOptConfig& cfg) const;
   void initialize_from_rawdb(PlaceOptConfig& cfg, const python_interface::PlaceDB& rawdb);
+  void infer_ecc_place_blockages(const PlaceOptConfig& cfg);
   void populate_row_and_node_parity_from_rawdb(const python_interface::PlaceDB& rawdb);
   void initialize(PlaceOptConfig& cfg);
   void update_macros(PlaceOptConfig& cfg);

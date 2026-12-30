@@ -318,10 +318,40 @@ void prepare_gr_sizing(PlaceOptConfig& cfg, MacroPlaceDB& placedb) {
   prepare_gr_sizing_impl(cfg, placedb, nullptr);
 }
 
+std::shared_ptr<GRSizingSession> remap_gr_sizing_session(const GRSizingSession& session, const MacroPlaceDB& placedb) {
+  if (!session.op) {
+    throw std::runtime_error("Cannot remap GR sizing session without an active GRParasitics operator");
+  }
+  std::vector<int64_t> order;
+  order.reserve(placedb.pin_names.size());
+  std::map<std::string, int32_t> pin_names;
+  for (size_t i = 0; i < placedb.pin_names.size(); ++i) {
+    const auto& pin = placedb.pin_names[i];
+    const auto it = session.pin_names.find(pin);
+    if (it == session.pin_names.end()) {
+      throw std::out_of_range("GR sizing session missing pin during terminal remap: " + pin);
+    }
+    order.push_back(it->second);
+    if (!pin_names.emplace(pin, static_cast<int32_t>(i)).second) {
+      throw std::runtime_error("GR timing requires unique physical pin names");
+    }
+  }
+  auto order_tensor = torch::tensor(order, torch::kInt64);
+  auto frozen_op = std::make_shared<ops::GRParasitics>(session.op->snapshot.remap_pins(order_tensor));
+  Json report = session.report;
+  report["router_calls"] = 0;
+  report["reused_optimization_lane_route"] = true;
+  return std::make_shared<GRSizingSession>(
+      GRSizingSession{std::move(frozen_op), std::move(report), std::move(pin_names), session.router_cache});
+}
+
 Params::Json finalize_gr_sizing(PlacementEngine& engine, Params::Json result) {
   ECC_PLACEOPT_PROFILE_SCOPE("terminal.gr_sta");
   if (result.value("status", std::string()) != "ok") return result;
   const auto session = engine.placedb.gr_sizing;
+  if (!session || !session->op) {
+    throw std::runtime_error("finalize_gr_sizing requires an active optimization-lane GR session");
+  }
   const auto output = std::filesystem::path(engine.cfg.io.result_dir) / "gr_parasitics";
   const auto final_def = output / "final.def", final_v = output / "final.v";
   engine.write_back(final_def); engine.write_verilog(final_v);
@@ -349,18 +379,15 @@ Params::Json finalize_gr_sizing(PlacementEngine& engine, Params::Json result) {
   if (terminal.routability.gpugr_backend == GpuGrBackend::Auto) {
     terminal.routability.gpugr_backend = GpuGrBackend::CpuPrMt;
   }
-  // The current ECC native design already contains the committed, legal
-  // masters. Re-export timing and sync the cached Xplace router in memory.
+  // Reuse the optimization-lane frozen GR snapshot remapped onto the refreshed
+  // PlaceDB pin order instead of launching a redundant second full GPUGR route.
   refresh_from_ecc_backend(engine, result.at("diff_sizing").at("refresh").at("backend_capabilities")
                                      .value("supports_apply_sizing", false));
-  prepare_gr_sizing_impl(terminal, engine.placedb, session ? session->router_cache : nullptr);
-  const auto terminal_session = engine.placedb.gr_sizing;
+  const auto terminal_session = remap_gr_sizing_session(*session, engine.placedb);
+  engine.placedb.gr_sizing = terminal_session;
   engine.timing_model = std::make_unique<TimingModel>(terminal, engine.placedb);
   auto& terminal_model = *engine.timing_model;
   auto timing = terminal_model.evaluate_sta_record(engine.placedb);
-  std::vector<int64_t> order;
-  for (const auto& pin : engine.placedb.pin_names) order.push_back(session->pin_names.at(pin));
-  auto frozen = std::make_shared<ops::GRParasitics>(session->op->snapshot.remap_pins(torch::tensor(order)));
   auto& elmore = *terminal_model.op_collections.elmore_delay_op;
   Json frozen_timing;
   {
@@ -374,7 +401,7 @@ Params::Json finalize_gr_sizing(PlacementEngine& engine, Params::Json result) {
         op.betas = betas; op.impulses = impulses;
       }
     } restore{elmore, elmore.frozen_gr, elmore.loads, elmore.delays, elmore.ldelays, elmore.betas, elmore.impulses};
-    elmore.frozen_gr = frozen;
+    elmore.frozen_gr = terminal_session->op;
     torch::NoGradGuard guard;
     auto metrics = terminal_model.model->timing_obj(terminal_model.pos, std::string("lut_only"));
     auto& timing_op = *terminal_model.op_collections.timing_propagation_op;
@@ -383,7 +410,7 @@ Params::Json finalize_gr_sizing(PlacementEngine& engine, Params::Json result) {
                     {"master_state", "fresh_native_final"}};
   }
   Json report = {{"status", "ok"}, {"initial_snapshot", session->report}, {"terminal_snapshot", terminal_session->report},
-                 {"router_calls", 2}, {"optimization_rc_calls", session->op->forward_calls},
+                 {"router_calls", 1}, {"optimization_rc_calls", session->op->forward_calls},
                  {"optimization_rc_seconds", session->op->forward_seconds}, {"terminal_timing", timing},
                  {"frozen_snapshot_lut_timing", frozen_timing}, {"def", final_def.string()}, {"verilog", final_v.string()},
                  {"def_sha256", sha256_file(final_def.string())}, {"verilog_sha256", sha256_file(final_v.string())},

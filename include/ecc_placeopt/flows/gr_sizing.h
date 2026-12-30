@@ -26,6 +26,7 @@ std::vector<std::string> exclude_bidirectional_inout_driver_conflicts(
     const ops::XplaceTimingRoutePack& pack, ops::GRPinMapping& mapping);
 void prepare_gr_sizing(PlaceOptConfig& cfg, MacroPlaceDB& placedb);
 void prepare_spef_sizing(const PlaceOptConfig& cfg, MacroPlaceDB& placedb);
+std::shared_ptr<GRSizingSession> remap_gr_sizing_session(const GRSizingSession& session, const MacroPlaceDB& placedb);
 Params::Json finalize_gr_sizing(PlacementEngine& engine, Params::Json result);
 }  // namespace flows
 }  // namespace ecc_placeopt

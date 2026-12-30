@@ -9,7 +9,7 @@ inputs:
   ecc_tools_ref:
     description: Git ref of openecos-projects/ecc-tools to build EccToolsPlaceopt from
     required: false
-    default: ca03b83f6959a8f70ab00fd153795ef9b5c4e71f
+    default: 58e8fa3cfeab1a01480fc1a4dd61ad76c3a32481
   torch_version:
     description: Official PyTorch C++ LibTorch version (C++11 ABI)
     required: false
@@ -378,6 +378,11 @@ runs:
         fi
         for elf in "$bin" "${pkg_root}"/lib/ecc-placeopt/*.so*; do
           [ -f "$elf" ] && [ ! -L "$elf" ] || continue
+          dynamic="$(readelf -d "$elf")"
+          if [[ "$dynamic" != *"(RPATH)"* || "$dynamic" == *"(RUNPATH)"* ]]; then
+            echo "::error::Expected DT_RPATH without DT_RUNPATH in ${elf}"
+            exit 1
+          fi
           rp="$(patchelf --print-rpath "$elf" || true)"
           if printf '%s\n' "$rp" | grep -F '/nix/store/' >/dev/null; then
             echo "::error::RPATH of ${elf} references /nix/store/: ${rp}"
@@ -502,8 +507,23 @@ runs:
         grep -F 'Version 3' "${pkg_root}/share/ecc-placeopt/licenses/LICENSE.opensta" >/dev/null
 
         echo "==> 4. Verifying clean env -i --version, --help, OpenSTA + Tcl_Init smoke, and ista_inc fallback smoke"
-        env -i PATH=/usr/bin:/bin "$bin" --version
+        clean_version="$(env -i PATH=/usr/bin:/bin "$bin" --version)"
+        echo "$clean_version"
         env -i PATH=/usr/bin:/bin "$bin" --help >/dev/null
+
+        poison_dir="${audit_dir}/poison_ld"
+        mkdir -p "$poison_dir"
+        for lib in libtorch_cpu.so libc10.so libstdc++.so.6 libtcl8.6.so libidb.so libcairo.so.2; do
+          printf 'NOT_AN_ELF_POISON\n' > "$poison_dir/$lib"
+        done
+        poisoned_version="$(env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$poison_dir" "$bin" --version)"
+        expected_version="${pkg_name#ecc-placeopt-v}"
+        expected_version="${expected_version%%-linux-*}"
+        if [[ "$poisoned_version" != "ecc-placeopt $expected_version "* || "$poisoned_version" != "$clean_version" ]]; then
+          echo "::error::Unexpected version with poisoned LD_LIBRARY_PATH: $poisoned_version"
+          exit 1
+        fi
+        env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$poison_dir" "$bin" --help >/dev/null
 
         smoke_dir="${audit_dir}/tcl_smoke"
         mkdir -p "$smoke_dir"
@@ -592,7 +612,7 @@ runs:
         }
         EOF
 
-        if ! smoke_out="$(env -i PATH=/usr/bin:/bin \
+        if ! smoke_out="$(env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$poison_dir" \
           "$bin" \
           --mode place_opt_unified \
           --sta-backend opensta \
@@ -626,7 +646,7 @@ runs:
         assert tel.get("stopped_after") == "preplace", f"opensta smoke telemetry stopped_after != preplace: {tel}"
         PY
 
-        if ! ista_out="$(env -i PATH=/usr/bin:/bin \
+        if ! ista_out="$(env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$poison_dir" \
           "$bin" \
           --mode place_opt_unified \
           --sta-backend ista_inc \

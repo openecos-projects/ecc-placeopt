@@ -6,7 +6,7 @@ on:
       ecc_tools_ref:
         description: Git ref of openecos-projects/ecc-tools
         required: false
-        default: ca03b83f6959a8f70ab00fd153795ef9b5c4e71f
+        default: 58e8fa3cfeab1a01480fc1a4dd61ad76c3a32481
       run_cuda:
         description: Force CUDA compile check
         required: false
@@ -147,7 +147,7 @@ jobs:
         id: cpu
         uses: ./.github/actions/package-cpu-release
         with:
-          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'ca03b83f6959a8f70ab00fd153795ef9b5c4e71f' }}
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || '58e8fa3cfeab1a01480fc1a4dd61ad76c3a32481' }}
           run_tests: "true"
           build_tarball: "true"
           dist_dir: dist
@@ -278,7 +278,14 @@ jobs:
             sh -eu -c '
               test ! -e /nix
               /pkg/bin/ecc-placeopt --version
-              opensta_log="$(/pkg/bin/ecc-placeopt \
+              mkdir -p /tmp/poison_ld
+              for lib in libtorch_cpu.so libc10.so libstdc++.so.6 libtcl8.6.so libidb.so libcairo.so.2; do
+                printf "NOT_AN_ELF_POISON\n" > "/tmp/poison_ld/$lib"
+              done
+              version="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --version)"
+              printf "%s\n" "$version" | grep "^ecc-placeopt "
+              LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --help >/dev/null
+              opensta_log="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt \
                 --mode place_opt_unified \
                 --sta-backend opensta \
                 --stop-after preplace \
@@ -291,9 +298,12 @@ jobs:
                 --output-def /smoke/out_opensta.def 2>&1)"
               printf "%s\n" "$opensta_log"
               printf "%s\n" "$opensta_log" | grep -F "Notice: linked with OpenSTA (GPLv3)." >/dev/null
+              if printf "%s\n" "$opensta_log" | grep -F "find a usable init.tcl" >/dev/null; then
+                exit 1
+              fi
               test -s /smoke/out_opensta.def
               test -s /smoke/telemetry_opensta.json
-              /pkg/bin/ecc-placeopt \
+              LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt \
                 --mode place_opt_unified \
                 --sta-backend ista_inc \
                 --stop-after preplace \
@@ -478,7 +488,7 @@ jobs:
       - name: Resolve ecc-tools commit
         id: ecctools-ref
         env:
-          ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref || 'ca03b83f6959a8f70ab00fd153795ef9b5c4e71f' }}
+          ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref || '58e8fa3cfeab1a01480fc1a4dd61ad76c3a32481' }}
         run: |
           set -euo pipefail
           if [[ ! "$ECC_TOOLS_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then

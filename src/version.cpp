@@ -3,7 +3,7 @@
 #include <torch/version.h>
 
 #ifndef ECC_PLACEOPT_VERSION_STR
-#define ECC_PLACEOPT_VERSION_STR "0.1.0"
+#define ECC_PLACEOPT_VERSION_STR "0.2.0"
 #endif
 
 #ifndef ECC_PLACEOPT_GIT_COMMIT_STR

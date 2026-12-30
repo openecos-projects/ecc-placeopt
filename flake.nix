@@ -89,7 +89,7 @@
           cudaArchitectures ? "89",
         }: pkgs.stdenv.mkDerivation {
           pname = "ecc-placeopt";
-          version = "0.1.0-${builtins.substring 0 7 placeoptCommit}";
+          version = "0.2.0-${builtins.substring 0 7 placeoptCommit}";
 
           src = with pkgs.lib.fileset; toSource {
             root = ./.;

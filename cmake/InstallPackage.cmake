@@ -413,8 +413,12 @@ if(_patchelf)
     OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE _rpath_rc)
 
+  # Bundles must resolve their own dependencies before LD_LIBRARY_PATH.
+  # Keep the default RUNPATH behavior for developer and Nix installations.
+  set(_rpath_flags "")
   set(_final_elf_rpaths ${_origin_rpaths})
   if(ECC_PLACEOPT_BUNDLE_RUNTIME)
+    set(_rpath_flags --force-rpath)
     if(ECC_PLACEOPT_BUNDLE_GLIBC)
       list(APPEND _final_elf_rpaths "\$ORIGIN/${_rel_to_pkg_lib}/glibc")
     elseif(_nix_glibc_dir)
@@ -455,7 +459,7 @@ if(_patchelf)
   list(JOIN _final_elf_rpaths ":" _final_elf_rpath_str)
 
   execute_process(
-    COMMAND "${_patchelf}" --set-rpath "${_final_elf_rpath_str}" "${_elf}"
+    COMMAND "${_patchelf}" ${_rpath_flags} --set-rpath "${_final_elf_rpath_str}" "${_elf}"
     RESULT_VARIABLE _set_elf_rc)
   if(NOT _set_elf_rc EQUAL 0)
     message(FATAL_ERROR "patchelf --set-rpath failed on ${_elf}")
@@ -504,7 +508,7 @@ if(_patchelf)
       list(REMOVE_DUPLICATES _so_rpaths)
       list(JOIN _so_rpaths ":" _so_rpath_str)
       execute_process(
-        COMMAND "${_patchelf}" --set-rpath "${_so_rpath_str}" "${_so}"
+        COMMAND "${_patchelf}" ${_rpath_flags} --set-rpath "${_so_rpath_str}" "${_so}"
         RESULT_VARIABLE _set_so_rc)
       if(NOT _set_so_rc EQUAL 0)
         message(FATAL_ERROR "patchelf --set-rpath failed on ${_so}")

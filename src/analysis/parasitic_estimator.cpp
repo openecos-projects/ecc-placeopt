@@ -417,6 +417,20 @@ ieco::NetRcTree extractNetRcWithCapTable3D(const ieco::DesignView& design,
   return out;
 }
 
+void applyDrawnResistance(const parasitics::CapTable3DModel& model, double temp_c,
+                          std::vector<ieco::LayerRcEntry>& table) {
+  for (size_t i = 0; i < table.size(); ++i) {
+    const auto layer = static_cast<int32_t>(i);
+    const double metal = model.layerResOhmPerM(
+        layer, temp_c, parasitics::ResistanceWidthConvention::kDrawnWidth);
+    if (metal > 0.0) table[i].res_ohm_per_m = metal;
+    if (i + 1 < table.size()) {
+      const double via = model.viaResOhm(layer, layer + 1, temp_c);
+      if (via > 0.0) table[i].via_res_ohm = via;
+    }
+  }
+}
+
 }  // namespace
 
 std::string RcProvenance::summary() const {
@@ -451,6 +465,20 @@ ParasiticEstimator::ParasiticEstimator(ieco::DesignView& design, ieco::TimingVie
   rc_provenance_.early_captbl_requested = !opts_.early_captbl_file.empty();
   rc_provenance_.late_captbl_loaded = loadTable(captbl_model_, opts_.captbl_file, "late");
   rc_provenance_.early_captbl_loaded = loadTable(early_captbl_model_, opts_.early_captbl_file, "early");
+  if (rc_provenance_.early_captbl_loaded) {
+    // Keep early/hold RC on its original clustering and shielding assumptions.
+    auto early_params = early_captbl_model_.params();
+    early_params.open_signal_cluster_gamma = 0.90;
+    early_params.signal_local_cluster_floor = 0.0;
+    early_params.open_bg_shield_below = 0.0;
+    early_params.open_bg_shield_above = 0.0;
+    early_params.signal_cluster_gamma = 0.90;
+    early_captbl_model_.setParams(early_params);
+    // holdCornerSetupOptions reuses the hold table as the alternate late table.
+    if (!opts_.hold_setup_placement_rc.empty() && rc_provenance_.late_captbl_loaded) {
+      captbl_model_.setParams(early_params);
+    }
+  }
   setSource(ParasiticsSrc::kNone);
   refreshTechnologyAndObstacles();
 }
@@ -588,8 +616,8 @@ void ParasiticEstimator::refreshTechnologyAndObstacles() {
   };
   resolved_gr_layer_rc_ = opts_.gr_setup_use_lef_rc ? lef_only_gr_rc : resolved_layer_rc_;
   fill_gr(resolved_gr_layer_rc_);
-  const bool split_captbl = early_captbl_model_.isLoaded() ||
-      (captbl_model_.isLoaded() && opts_.late_temperature_c != opts_.early_temperature_c);
+  // CapTable capacitance is corner-specific even with one library and equal temperatures.
+  const bool split_captbl = early_captbl_model_.isLoaded() || captbl_model_.isLoaded();
   has_split_early_gr_rc_ = split_captbl || !opts_.early_layer_rc_override.empty() ||
                            (opts_.gr_setup_use_lef_rc && !opts_.layer_rc_override.empty());
   if (has_split_early_gr_rc_) {
@@ -712,21 +740,8 @@ void ParasiticEstimator::refreshTechnologyAndObstacles() {
     // Apply temperature-corrected drawn-width metal R + via R independently to early/hold
     // tables while preserving early/hold wire capacitance untouched (astra_r12_irt_rc §§20-21).
     if (early_captbl_model_.isLoaded() && opts_.early_captbl_resistance_only) {
-      auto applyEarlyDrawnRes = [&](std::vector<ieco::LayerRcEntry>& dst) {
-        for (size_t li = 0; li < dst.size(); ++li) {
-          const double mr = early_captbl_model_.layerResOhmPerM(
-              static_cast<int32_t>(li), opts_.early_temperature_c,
-              parasitics::ResistanceWidthConvention::kDrawnWidth);
-          if (mr > 0.0) dst[li].res_ohm_per_m = mr;
-          if (li + 1 < dst.size()) {
-            const double vr = early_captbl_model_.viaResOhm(
-                static_cast<int32_t>(li), static_cast<int32_t>(li + 1), opts_.early_temperature_c);
-            if (vr > 0.0) dst[li].via_res_ohm = vr;
-          }
-        }
-      };
-      applyEarlyDrawnRes(resolved_early_layer_rc_);
-      applyEarlyDrawnRes(resolved_early_gr_layer_rc_);
+      applyDrawnResistance(early_captbl_model_, opts_.early_temperature_c, resolved_early_layer_rc_);
+      applyDrawnResistance(early_captbl_model_, opts_.early_temperature_c, resolved_early_gr_layer_rc_);
     }
   }
   // Never leave CapTable3DModel at an uninitialized u=0.0 vacuum grid when cells/nets or
@@ -1454,12 +1469,20 @@ bool ParasiticEstimator::estimateNetPlacementRc(ieco::NetId net, bool apply_spef
   const auto scale = spef_scales_.find(net);
   const bool split_spef = apply_spef_scale && scale != spef_scales_.end() &&
                           scale->second.early.valid;
-  const bool split_captbl_early =
-      (captbl_model_.isLoaded() || early_captbl_model_.isLoaded()) && timing_.hasDualCorner();
+  const bool split_captbl_early = captbl_model_.isLoaded() || early_captbl_model_.isLoaded();
   if (has_split_early_rc_ || split_spef || split_captbl_early) {
     const auto& early_table = has_split_early_rc_ ? resolved_early_layer_rc_ : resolved_layer_rc_;
     ieco::NetRcTree rc_early =
         computeScaledPlacementRc(rt, early_table, apply_spef_scale, ieco::CornerMode::kEarly);
+    if (rc_early.segments.empty() && captbl_model_.isLoaded()) {
+      rc_early = buildBoundedStarRcTree(net, ieco::CornerMode::kEarly, apply_spef_scale);
+      if (rc_early.segments.empty()) {
+        timing_.clearNetParasitics(net);
+        cached_net_rc_.erase(net);
+        cached_early_net_rc_.erase(net);
+        return false;
+      }
+    }
     const ieco::NetRcTree& eff_early = rc_early.segments.empty() ? rc_late : rc_early;
     timing_.setNetRcTreeForCorner(ieco::CornerMode::kLate, rc_late);
     timing_.setNetRcTreeForCorner(ieco::CornerMode::kEarly, eff_early);
@@ -1498,18 +1521,25 @@ uint32_t ParasiticEstimator::estimateAllPlacementRc(bool include_clocks, bool pr
   return count;
 }
 
-ParasiticEstimatorOptions ParasiticEstimator::holdCornerSetupOptions() const {
+ParasiticEstimatorOptions ParasiticEstimator::holdCornerSetupOptions(double override_setup_temp_c) const {
   auto alt = opts_;
+  const double target_temp_c = std::isfinite(override_setup_temp_c)
+                                   ? override_setup_temp_c : opts_.early_temperature_c;
+  const bool resistance_only = early_captbl_model_.isLoaded() && opts_.early_captbl_resistance_only;
   // The resolved GR table includes temperature-corrected resistance-only
   // overrides and preserves the hold capacitance before placement scalars.
   alt.layer_rc_override = has_split_early_gr_rc_ ? resolved_early_gr_layer_rc_ : resolved_gr_layer_rc_;
   alt.hold_setup_placement_rc = has_split_early_rc_ ? resolved_early_layer_rc_ : resolved_layer_rc_;
+  if (resistance_only && std::isfinite(override_setup_temp_c) &&
+      target_temp_c != opts_.early_temperature_c) {
+    applyDrawnResistance(early_captbl_model_, target_temp_c, alt.layer_rc_override);
+    applyDrawnResistance(early_captbl_model_, target_temp_c, alt.hold_setup_placement_rc);
+  }
   // The resistance-only overlay already replaced the placement scalar on
   // each covered layer. Reapplying it would erase the thermal resistance.
-  alt.signal_res_ohm_per_m = early_captbl_model_.isLoaded() && opts_.early_captbl_resistance_only
-                                ? 0.0 : alt.early_signal_res_ohm_per_m;
+  alt.signal_res_ohm_per_m = resistance_only ? 0.0 : alt.early_signal_res_ohm_per_m;
   alt.signal_cap_f_per_m = alt.early_signal_cap_f_per_m;
-  alt.late_temperature_c = alt.early_temperature_c;
+  alt.late_temperature_c = target_temp_c;
   alt.gr_setup_use_lef_rc = false;
   alt.captbl_file = alt.early_captbl_resistance_only ? std::filesystem::path{} : alt.early_captbl_file;
   return alt;
@@ -1554,7 +1584,7 @@ void ParasiticEstimator::extractGlobalRouteRc(const ieco::RouteTree3D& gr_tree,
 
   // Flow-wide standalone CapTable3DModel path: when a `.captbl` is loaded (and not
   // explicitly forced to Tech LEF via `gr_setup_use_lef_rc`), extract exact GCell-integrated
-  // 3D wire capacitance (with signal u^0.90 vs clock u^2 distinction) + pure cut-via cap!
+  // 3D wire capacitance (with clustered signals vs clock u^2) + pure cut-via cap!
   const bool late_use_captbl = captbl_model_.isLoaded() && !opts_.gr_setup_use_lef_rc;
   const bool early_use_captbl_cap =
       early_captbl_model_.isLoaded() && !opts_.early_captbl_resistance_only;
@@ -1605,11 +1635,20 @@ void ParasiticEstimator::extractGlobalRouteRc(const ieco::RouteTree3D& gr_tree,
   }
   out.tree = late_cap_scaled ? ieco::extractNetRcFromSegments(design_, gr_tree, occ_late_tbl)
                              : extractRouteTreeRc(gr_tree, ieco::CornerMode::kLate);
-  out.has_early_rc = has_split_early_gr_rc_ || early_use_captbl_cap ||
-                     ((late_use_captbl || late_cap_scaled) && timing_.hasDualCorner());
+  // Even one timing library has min/max parasitics. Never share setup coupling with hold.
+  out.has_early_rc = has_split_early_gr_rc_ || early_use_captbl_cap || late_use_captbl || late_cap_scaled;
   if (out.has_early_rc) {
     out.early_tree = extractRouteTreeRc(gr_tree, ieco::CornerMode::kEarly);
-    if (out.early_tree.segments.empty()) out.early_tree = out.tree;
+    if (out.early_tree.segments.empty()) {
+      out.early_tree = (late_use_captbl || late_cap_scaled)
+                           ? buildBoundedStarRcTree(gr_tree.net, ieco::CornerMode::kEarly, false)
+                           : out.tree;
+      if (out.early_tree.segments.empty()) {
+        out.has_early_rc = false;
+        out.had_rc = false;
+        return;
+      }
+    }
   }
   out.had_rc = !out.tree.segments.empty() || !out.early_tree.segments.empty();
   if (!out.had_rc) out.has_early_rc = false;
@@ -2357,11 +2396,8 @@ bool ParasiticEstimator::applyIncrementalDisplacementRc(
 
   ieco::NetRcTree adj_late = adjustTree(base_snap.tree, eff_sig_r_per_m_, eff_sig_c_per_m_);
   if (base_snap.has_early_rc) {
-    const double er =
-        (opts_.early_signal_res_ohm_per_m > 0.0) ? opts_.early_signal_res_ohm_per_m : eff_sig_r_per_m_;
-    const double ec =
-        (opts_.early_signal_cap_f_per_m > 0.0) ? opts_.early_signal_cap_f_per_m : eff_sig_c_per_m_;
-    ieco::NetRcTree adj_early = adjustTree(base_snap.early_tree, er, ec);
+    ieco::NetRcTree adj_early = adjustTree(base_snap.early_tree, effectiveEarlySignalResOhmPerM(),
+                                           effectiveEarlySignalCapFPerM());
     timing_.setNetRcTreeForCorner(ieco::CornerMode::kLate, adj_late);
     timing_.setNetRcTreeForCorner(ieco::CornerMode::kEarly, adj_early);
     cached_early_net_rc_[net] = std::move(adj_early);

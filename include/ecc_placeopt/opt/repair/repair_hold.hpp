@@ -133,9 +133,30 @@ inline EffectiveHoldBudget computeEffectiveHoldBudget(uint32_t alive_insts, doub
 /// without demanding more than `before_raw_hold_s` (and clamping to <= 0 when
 /// `requested_hold_margin_s <= 0`).
 inline float computeAchievedHoldFloor(float before_raw_hold_s, float requested_hold_margin_s) {
-  const float req = std::max(0.0f, requested_hold_margin_s);
-  if (!std::isfinite(before_raw_hold_s)) return 0.0f;
-  return std::min(before_raw_hold_s, req);
+  if (!std::isfinite(before_raw_hold_s) || !std::isfinite(requested_hold_margin_s)) return 0.0f;
+  return std::min(before_raw_hold_s, std::max(0.0f, requested_hold_margin_s));
+}
+
+/// Density-dependent portion of a positive hold target that warrants spending setup slack.
+inline float computeMandatoryHoldSafetyFloor(float requested_hold_margin_s, double cur_util) {
+  if (!std::isfinite(requested_hold_margin_s) || requested_hold_margin_s <= 0.0f ||
+      !std::isfinite(cur_util)) {
+    return 0.0f;
+  }
+  const float cap = cur_util >= 0.935 ? 15.0e-12f : (cur_util >= 0.90 ? 25.0e-12f : 45.0e-12f);
+  return std::min(requested_hold_margin_s, cap);
+}
+
+inline float holdSafetyFloorSetupAllowance(float raw_setup_wns_s, float setup_margin_s,
+                                           bool below_safety_floor) {
+  if (!below_safety_floor || !std::isfinite(raw_setup_wns_s) || raw_setup_wns_s <= 0.0f ||
+      !std::isfinite(setup_margin_s)) {
+    return 0.0f;
+  }
+  const float base_margin = std::max(0.0f, setup_margin_s);
+  const float floor_s = std::max(base_margin, 0.5f * raw_setup_wns_s);
+  const float avail = std::max(0.0f, raw_setup_wns_s - floor_s);
+  return std::min({avail, 0.10f * raw_setup_wns_s, 30.0e-12f});
 }
 
 /// Compute effective hold target for the current iteration:
@@ -191,10 +212,11 @@ inline float holdCushionProtectedSetupFloor(float setup_margin_s, float raw_setu
 /// In cushion-only mode (`is_cushion_only == true`, i.e. endpoint hold >= 0) on a setup-met
 /// chip or positive `reg2reg` group (`raw_setup_wns_s > 0`), preserves a positive setup reserve
 /// (`min(raw_setup_wns_s, 15ps) + extra_margin_s`) while allowing excess positive setup slack
-/// above `setup_margin_s` to be spent to meet `--hold-margin`. Real negative hold
-/// (`is_cushion_only == false`) is NEVER blocked.
+/// above `setup_margin_s` to be spent to meet `--hold-margin`. An explicit nonnegative
+/// allowance instead limits the drop from raw WNS. Negative hold keeps the base floor.
 float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
-                               bool is_cushion_only, float extra_margin_s = 2.0e-12f);
+                               bool is_cushion_only, float extra_margin_s = 2.0e-12f,
+                               float setup_allowance_s = -1.0f);
 
 /// Per-pin raw-setup protection floor for hold cushion buffering:
 /// Preserves positive setup reserve on BOTH global (`initial_raw_setup_wns_s`) AND `reg2reg`
@@ -204,15 +226,19 @@ inline float holdCushionPinSetupFloor(float base_floor_s, float pin_setup_s,
                                       float initial_raw_setup_wns_s,
                                       float initial_raw_r2r_wns_s,
                                       bool is_cushion_only,
-                                      float extra_margin_s = 2.0e-12f) {
+                                      float extra_margin_s = 2.0e-12f,
+                                      float setup_allowance_s = -1.0f,
+                                      float r2r_setup_allowance_s = -1.0f) {
   if (!is_cushion_only) return base_floor_s;
-  float floor_s =
-      holdCushionRawSetupFloor(base_floor_s, initial_raw_setup_wns_s, true, extra_margin_s);
+  float floor_s = holdCushionRawSetupFloor(base_floor_s, initial_raw_setup_wns_s, true,
+                                           extra_margin_s, setup_allowance_s);
   if (std::isfinite(initial_raw_r2r_wns_s) && initial_raw_r2r_wns_s > 0.0f &&
       (!std::isfinite(pin_setup_s) || pin_setup_s >= initial_raw_r2r_wns_s - 1.0e-12f)) {
-    floor_s = std::max(
-        floor_s,
-        holdCushionRawSetupFloor(base_floor_s, initial_raw_r2r_wns_s, true, extra_margin_s));
+    const float r2r_allow =
+        r2r_setup_allowance_s >= 0.0f ? r2r_setup_allowance_s : setup_allowance_s;
+    const float r2r_floor = holdCushionRawSetupFloor(
+        base_floor_s, initial_raw_r2r_wns_s, true, extra_margin_s, r2r_allow);
+    floor_s = std::max(floor_s, r2r_floor);
   }
   return floor_s;
 }
@@ -241,6 +267,28 @@ inline float computeRawReg2RegSetupWns(const ieco::DesignView& design,
   }
   return worst_r2r;
 }
+
+// Mandatory swaps share a cumulative setup floor. Optional swaps must also
+// preserve both live WNS values, including any improvement since the last swap.
+struct HoldCushionSetupFloor {
+  float global;
+  float r2r;
+
+  HoldCushionSetupFloor withLiveBaseline(float live_global, float live_r2r) const {
+    auto stricter = [](float floor, float live) {
+      if (!std::isfinite(live)) return floor;
+      return std::isfinite(floor) ? std::max(floor, live) : live;
+    };
+    return {stricter(global, live_global), stricter(r2r, live_r2r)};
+  }
+
+  bool preserved(float after_global, float after_r2r, float global_noise = 1.0e-12f) const {
+    return (!std::isfinite(global) ||
+            (std::isfinite(after_global) && after_global >= global - global_noise)) &&
+           (!std::isfinite(r2r) ||
+            (std::isfinite(after_r2r) && after_r2r >= r2r - 1.5e-12f));
+  }
+};
 
 /// Effective raw setup WNS for cushion-only hold/VT and AreaRecovery Fmax protection:
 /// takes `max(global_raw_setup_wns, raw_reg2reg_setup_wns)` when finite so positive `reg2reg`
@@ -302,10 +350,18 @@ inline float zaReg2RegLocalSetupFloor(float orig_pin_slack_s, float raw_r2r_wns_
 inline bool physHoldReg2RegViolated(float initial_raw_r2r_wns_s, float initial_global_wns_s,
                                     float cur_raw_r2r_wns_s, float setup_margin_s,
                                     bool is_tradeoff, bool is_cushion_only,
-                                    float allowed_tradeoff_drop_s, float tol_s = 1.5e-12f) {
+                                    float allowed_tradeoff_drop_s, float tol_s = 1.5e-12f,
+                                    float setup_allowance_s = -1.0f) {
+  const float eff_tol = std::max(tol_s, 1.0e-12f);
+  // Explicit cushion budgets also protect an already-negative, unmasked group.
+  if (is_cushion_only && setup_allowance_s >= 0.0f && std::isfinite(initial_raw_r2r_wns_s)) {
+    const float cushion_floor = initial_raw_r2r_wns_s > 0.0f
+                                    ? std::max(0.0f, initial_raw_r2r_wns_s - setup_allowance_s)
+                                    : initial_raw_r2r_wns_s;
+    return !std::isfinite(cur_raw_r2r_wns_s) || cur_raw_r2r_wns_s < cushion_floor - eff_tol;
+  }
   if (!hasReg2RegSetupGuard(initial_raw_r2r_wns_s, initial_global_wns_s)) return false;
   if (!std::isfinite(cur_raw_r2r_wns_s)) return true;
-  const float eff_tol = std::max(tol_s, 1.0e-12f);
   if (initial_raw_r2r_wns_s > 0.0f) {
     if (is_cushion_only) {
       const float cushion_floor =
@@ -350,6 +406,51 @@ inline HoldState classifyHoldSlack(float hold_slack_s, bool is_constrained = tru
 
 inline bool isHoldViolating(float hold_slack_s) {
   return classifyHoldSlack(hold_slack_s) == HoldState::kViolating;
+}
+
+enum class SwapTier { kViolation, kMandatory, kOptional };
+
+inline SwapTier holdSwapTier(float endpoint_hold, float global_hold, float safety_floor) {
+  if (isHoldViolating(endpoint_hold)) return SwapTier::kViolation;
+  return endpoint_hold < safety_floor && global_hold < safety_floor
+             ? SwapTier::kMandatory : SwapTier::kOptional;
+}
+
+struct HoldReplayBaseline {
+  float endpoint_hold;
+  float global_hold;
+  float setup;
+  float r2r;
+};
+
+inline bool holdReplayEditAccepted(const HoldReplayBaseline& live,
+                                   float after_endpoint_hold, float after_global_hold,
+                                   float tol_s = 1e-12f) {
+  if (!std::isfinite(live.global_hold) || !std::isfinite(after_global_hold)) return false;
+  if (after_global_hold < live.global_hold - tol_s) return false;
+  const bool endpoint_gain =
+      std::isfinite(live.endpoint_hold) && std::isfinite(after_endpoint_hold) &&
+      after_endpoint_hold > live.endpoint_hold + tol_s;
+  const bool global_gain = after_global_hold > live.global_hold + tol_s;
+  return endpoint_gain || global_gain;
+}
+
+/// Each attempt must finish its commit or rollback before reading the next baseline.
+template <typename Edit, typename Measure, typename TryEdit>
+uint32_t replayHoldEdits(const std::vector<Edit>& edits, SwapTier original_tier,
+                         float target, float safety_floor, HoldCushionSetupFloor mandatory,
+                         HoldCushionSetupFloor optional, Measure measure, TryEdit try_edit) {
+  uint32_t committed = 0;
+  for (const auto& edit : edits) {
+    const auto live = measure(edit);
+    if (!std::isfinite(live.endpoint_hold) || live.endpoint_hold >= target) continue;
+    const auto tier = holdSwapTier(live.endpoint_hold, live.global_hold, safety_floor);
+    if (original_tier == SwapTier::kOptional && tier != SwapTier::kOptional) continue;
+    const auto floor = tier == SwapTier::kOptional
+                           ? optional.withLiveBaseline(live.setup, live.r2r) : mandatory;
+    if (try_edit(edit, live, tier, floor)) ++committed;
+  }
+  return committed;
 }
 
 /// Strict upstream-edge violation filter shared between upstream cut discovery and execution.

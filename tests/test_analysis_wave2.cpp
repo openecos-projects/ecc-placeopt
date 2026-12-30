@@ -1045,6 +1045,37 @@ int main() {
                   !sameRc(hit.tree, hit.early_tree), "GR rollback bypassed corner-specific extraction");
 
         const auto route = session.routing().netRouteTree(n2);
+        // One timing library, equal temperatures and no early overrides must still
+        // produce a separate linear hold tree for both placement and global routing.
+        check(!tv.hasDualCorner() && route.valid(), "Expected single-library routed fixture");
+        ecc_placeopt::analysis::ParasiticEstimatorOptions linear_opts;
+        linear_opts.enable_occupancy_coupling_cap = false;
+        linear_opts.early_temperature_c = linear_opts.late_temperature_c;
+        ParasiticEstimator linear(dv, tv, &session.routing(), linear_opts);
+        auto late_only_opts = linear_opts;
+        late_only_opts.captbl_file = late_open_captab;
+        ParasiticEstimator late_only(dv, tv, &session.routing(), late_only_opts);
+        late_only.updateCapTableUtilizationGrid(dense_u);
+        auto wireCap = [](const ieco::NetRcTree& tree) {
+          double cap = 0.0;
+          for (const auto& seg : tree.segments) cap += seg.capacitance_f;
+          return cap;
+        };
+        for (bool routed : {false, true}) {
+          auto extract = [&](ParasiticEstimator& estimator) {
+            check(routed ? estimator.estimateNetGlobalRouteRc(n2)
+                         : estimator.estimateNetPlacementRc(n2),
+                  "Single-library RC extraction failed");
+            return estimator.snapshotNetRc(n2);
+          };
+          const auto reference = extract(linear);
+          const auto split = extract(late_only);
+          check(split.has_early_rc && sameRc(split.early_tree, reference.tree) &&
+                    wireCap(split.tree) > wireCap(split.early_tree),
+                routed ? "Late OPEN_CAPTAB leaked into single-library GR hold RC"
+                       : "Late OPEN_CAPTAB leaked into single-library placement hold RC");
+        }
+
         ecc_placeopt::analysis::ParasiticEstimatorOptions raw;
         raw.enable_occupancy_coupling_cap = true;
         ParasiticEstimator coupled(dv, tv, &session.routing(), raw);
@@ -1054,12 +1085,18 @@ int main() {
         const auto cached = coupled.snapshotNetRc(n2);
         raw.enable_occupancy_coupling_cap = false;
         ParasiticEstimator isolated(dv, tv, &session.routing(), raw);
-        check(isolated.estimateNetGlobalRouteRc(n2) &&
-                  !sameRc(cached.tree, isolated.snapshotNetRc(n2).tree),
-              "fixture did not activate occupancy coupling");
-        check(sameRc(uncached.tree, cached.tree) && uncached.has_early_rc == cached.has_early_rc &&
-                  (!cached.has_early_rc || sameRc(uncached.early_tree, cached.early_tree)),
+        check(isolated.estimateNetGlobalRouteRc(n2), "isolated GR extraction failed");
+        const auto uninflated = isolated.snapshotNetRc(n2);
+        check(cached.has_early_rc && sameRc(cached.early_tree, uninflated.tree) &&
+                  wireCap(cached.early_tree) < wireCap(cached.tree),
+              "Occupancy coupling must inflate only the single-library late tree");
+        check(sameRc(uncached.tree, cached.tree) && uncached.has_early_rc &&
+                  sameRc(uncached.early_tree, cached.early_tree),
               "GR cache miss lost occupancy coupling");
+        check(coupled.estimateAllGlobalRouteRc() > 0, "bulk occupancy extraction failed");
+        const auto bulk = coupled.snapshotNetRc(n2);
+        check(bulk.has_early_rc && sameRc(bulk.early_tree, uninflated.tree) &&
+                  sameRc(bulk.tree, cached.tree), "bulk GR extraction mixed setup and hold coupling");
         for (const auto* source : {&pe, &open_dual_est, &setup_only_cap}) {
           const auto alt = source->holdCornerSetupOptions();
           check(!alt.gr_setup_use_lef_rc && alt.late_temperature_c == full.early_temperature_c &&

@@ -79,50 +79,65 @@ void MacroPlaceDB::populate_row_and_node_parity_from_rawdb(const python_interfac
   }
 
   row_is_fs.clear();
-  if (db.row_height <= 0 || db.yh <= db.yl || db.rows.empty()) return;
-  if (!ecc_placeopt_native::hasActiveDesign()) {
-    return;
-  }
-  const auto snap = ecc_placeopt_native::queryRoutingResourceSnapshot();
-  if (!snap.valid || snap.rows.size() != db.rows.size()) return;
+  if (db.rows.empty() || !ecc_placeopt_native::hasActiveDesign()) return;
+  row_is_fs = validated_row_parity(db, ecc_placeopt_native::queryRoutingResourceSnapshot());
+}
 
-  // Verify the active iDB row list matches rawdb.rows geometry so synthetic non-iDB
-  // unit-test PlaceDBs never inherit stale global DataManager rows.
-  std::vector<std::pair<int32_t, uint8_t>> sorted_rows;
-  sorted_rows.reserve(snap.rows.size());
-  for (std::size_t i = 0; i < snap.rows.size(); ++i) {
-    const auto& snap_row = snap.rows[i];
-    const auto& r = db.rows[i];
-    if (std::abs(snap_row.orig_x - r[0]) > 1 || std::abs(snap_row.orig_y - r[1]) > 1) {
-      return;
-    }
-    if (snap_row.num_y == 1 && std::abs((r[3] - r[1]) - db.row_height) > 1) {
-      return;
-    }
-    if (snap_row.num_x > 1 && snap_row.step_x > 0) {
-      const int64_t min_hx =
-          static_cast<int64_t>(snap_row.orig_x) + static_cast<int64_t>(snap_row.num_x - 1) * snap_row.step_x;
-      if (r[2] < min_hx - 1) return;
-    }
-    // RowSnapshot::orient_def uses DEF encoding: 0=N,1=W,2=S,3=E,4=FN,5=FW,6=FS,7=FE,-1=unknown.
-    const uint8_t flip_y = (snap_row.orient_def == 6 || snap_row.orient_def == 2) ? 1 : 0;
-    sorted_rows.emplace_back(snap_row.orig_y, flip_y);
+std::vector<uint8_t> MacroPlaceDB::validated_row_parity(
+    const python_interface::PlaceDB& db, const ecc_placeopt_native::RoutingResourceSnapshot& snap) {
+  if (db.site_width <= 0 || db.row_height <= 0 || db.yh <= db.yl || db.rows.empty() ||
+      !snap.valid || !snap.has_die || snap.rows.size() != db.rows.size() ||
+      (db.dbu && snap.dbu_per_micron && db.dbu != static_cast<int32_t>(snap.dbu_per_micron))) {
+    return {};
   }
-  if (sorted_rows.empty()) return;
+  // An omitted DEF DO ... BY ... leaves both site counts at -1 (one site).
+  auto valid_count = [](int64_t count) { return count == -1 || count > 0; };
+  for (const auto& row : snap.rows) {
+    if (row.orient_def < 0 || row.orient_def > 7 ||
+        !valid_count(row.num_x) || !valid_count(row.num_y)) return {};
+  }
+
+  // Row snapshots lack site dimensions. Use SDK bounding boxes, including rotated
+  // and single-site rows, independently of the caller's placement geometry.
+  std::vector<std::pair<int64_t, uint8_t>> sorted_rows;
+  sorted_rows.reserve(snap.rows.size());
+  std::pair<int64_t, uint8_t> last_row;
+  try {
+    const auto ref = ecc_placeopt_native::buildPlaceDB({});
+    auto matches = [](int64_t a, int64_t b) { return std::abs(a - b) <= 1; };
+    if (ref.rows.size() != db.rows.size() || !matches(ref.site_width, db.site_width) ||
+        !matches(ref.row_height, db.row_height)) return {};
+    for (std::size_t i = 0; i < ref.rows.size(); ++i) {
+      const auto& row = snap.rows[i];
+      const auto& bounds = ref.rows[i];
+      if (!matches(row.orig_x, bounds[0]) || !matches(row.orig_y, bounds[1])) return {};
+      for (int k = 0; k < 4; ++k) {
+        if (!matches(bounds[k], db.rows[i][k])) return {};
+      }
+      // SDK writeback indexes only DEF origins, even for vertical arrays.
+      // Above the last origin it uses the first row at the maximum Y.
+      const uint8_t flip_y = row.orient_def == 2 || row.orient_def == 6;
+      sorted_rows.emplace_back(row.orig_y, flip_y);
+      if (i == 0 || row.orig_y > last_row.first) last_row = sorted_rows.back();
+    }
+  } catch (...) {
+    // An incomplete active design may have rows but no exportable core yet.
+    return {};
+  }
 
   std::stable_sort(sorted_rows.begin(), sorted_rows.end(),
                    [](const auto& a, const auto& b) { return a.first < b.first; });
-  const int64_t num_rows = static_cast<int64_t>(std::llround(static_cast<double>(db.yh - db.yl) / db.row_height));
-  if (num_rows <= 0) return;
+  const int64_t num_rows = std::llround((static_cast<double>(db.yh) - db.yl) / db.row_height);
+  if (num_rows <= 0) return {};
 
-  row_is_fs.assign(static_cast<std::size_t>(num_rows), 0);
+  std::vector<uint8_t> parity(static_cast<std::size_t>(num_rows));
   for (int64_t r = 0; r < num_rows; ++r) {
-    const int32_t target_y = static_cast<int32_t>(std::llround(db.yl + static_cast<double>(r) * db.row_height));
+    const int64_t target_y = db.yl + r * db.row_height;
     auto it = std::lower_bound(sorted_rows.begin(), sorted_rows.end(), target_y,
-                               [](const auto& entry, int32_t y) { return entry.first < y; });
-    if (it == sorted_rows.end()) --it;
-    row_is_fs[static_cast<std::size_t>(r)] = it->second;
+                               [](const auto& entry, int64_t y) { return entry.first < y; });
+    parity[static_cast<std::size_t>(r)] = it == sorted_rows.end() ? last_row.second : it->second;
   }
+  return parity;
 }
 
 void MacroPlaceDB::init_db(PlaceOptConfig& cfg, python_interface::PlaceDB& rawdb,

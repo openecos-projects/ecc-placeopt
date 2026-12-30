@@ -1850,6 +1850,252 @@ END DUALOUT
   fs::remove_all(f.tmp_dir);
 }
 
+void testAdditionalSetupDrvRetries() {
+  using namespace ecc_placeopt::flows;
+  const auto f = setupFixtures("drv_retries");
+  const auto alt_lib = f.tmp_dir / "drv.lib";
+  std::string relaxed = kUnifiedSdc;
+  relaxed.replace(relaxed.find("0.35"), 4, "2.00");
+  writeText(f.sdc_file, relaxed);
+
+  // Only g_hfn is editable. Its ten loads exceed the HVT cap limit. The first
+  // pass clears cap and improves slew, but the LVT cell has a tighter slew
+  // limit. The second pass therefore tries X4, slow in the primary view only.
+  auto lib = makeLiberty("drv_target", 1.0);
+  auto setTable = [&](const char* cell, const char* table, const char* values) {
+    const std::string prefix = "values (";
+    const auto entry = lib.find(prefix, lib.find(table, lib.find(cell)));
+    check(entry != std::string::npos, "missing DRV fixture timing table");
+    const auto start = entry + prefix.size();
+    lib.replace(start, lib.find(");", start) - start, values);
+  };
+  for (auto table : {"rise_transition", "fall_transition"}) {
+    setTable("cell(BUFX1_HVT)", table, R"("0.150, 0.190", "0.160, 0.200")");
+    setTable("cell(BUFX1_LVT)", table, R"("0.060, 0.075", "0.065, 0.080")");
+  }
+  const std::string weak = "max_capacitance : 0.020; max_transition : 0.30";
+  const std::string medium = "max_capacitance : 0.035; max_transition : 0.30";
+  lib.replace(lib.find(weak), weak.size(), "max_capacitance : 0.020; max_transition : 0.110");
+  lib.replace(lib.find(medium), medium.size(), "max_capacitance : 0.200; max_transition : 0.055");
+  writeText(alt_lib, lib);
+  writeText(f.min_lib, std::string(lib).replace(lib.find("drv_target"), 10, "drv_min"));
+  lib.replace(lib.find("drv_target"), 10, "drv_primary");
+  for (auto table : {"cell_rise", "cell_fall"}) {
+    setTable("cell(BUFX4_LVT)", table, R"("3.000, 3.020", "3.010, 3.030")");
+  }
+  writeText(f.typ_lib, lib);
+
+  ecc_placeopt_native::resetData();
+  check(ecc_placeopt_native::initConfig({f.db_cfg, "", ""}) &&
+            ecc_placeopt_native::initTechLef(f.tech_lef) &&
+            ecc_placeopt_native::initLef({f.cell_lef}) && ecc_placeopt_native::readDef(f.def_file),
+        "load DRV retry fixture");
+  {
+    ieco::EcoSession session;
+    auto& design = session.design();
+    UnifiedFlowConfig cfg;
+    cfg.design_name = "unified_top";
+    cfg.resume_from = UnifiedStage::kGlobalRoute;
+    cfg.stop_after = UnifiedStage::kPostGr;
+    cfg.timing_backend = ieco::TimingBackendKind::kOpenSta;
+    cfg.opensta_config.max_lib_paths = {f.typ_lib.string()};
+    cfg.opensta_config.min_lib_paths = {f.min_lib.string()};
+    cfg.opensta_config.sdc_path = f.sdc_file.string();
+    cfg.opensta_config.thread_count = 2;
+    check(design.attachFromCurrentIdm() && session.timing().attachFromOpenSta(cfg.opensta_config),
+          "attach primary DRV retry view");
+    cfg.post_gr_setup_sdc_file = f.sdc_file;
+    cfg.post_gr_setup_lib_paths = {alt_lib.string()};
+    cfg.post_gr_setup_only = true;
+    cfg.post_gr_setup_passes = 4;
+    cfg.post_gr_setup_search.profile = true;
+    const auto driver = design.findInst("g_hfn");
+    check(driver != ieco::kInvalidId, "missing DRV fixture driver");
+    for (ieco::InstId i = 0; i < design.numInstSlots(); ++i) {
+      if (design.isInstAlive(i)) design.setDontTouchInst(i, true);
+    }
+    auto run = [&](bool checkpoint, const std::vector<int>& expected) {
+      cfg.post_gr_setup_search.checkpoint = checkpoint;
+      std::ostringstream log;
+      struct RestoreLog {
+        std::streambuf* saved;
+        ~RestoreLog() { std::clog.rdbuf(saved); }
+      } restore{std::clog.rdbuf(log.rdbuf())};
+      const auto result = runFullUnifiedFlow(session, cfg);
+      check(result.ok && result.stopped_after == "post_gr" && result.legal,
+            "DRV-only routed flow failed: " + log.str());
+      std::vector<int> budgets;
+      std::istringstream lines(log.str());
+      const std::string marker = "[SETUP-DRV-ONLY] passes=";
+      for (std::string line; std::getline(lines, line); ) {
+        const auto pos = line.find(marker);
+        if (pos != std::string::npos) budgets.push_back(std::stoi(line.substr(pos + marker.size())));
+      }
+      check(budgets == expected, "unexpected effective ForwardSlew budgets: " + log.str());
+      return log.str();
+    };
+    // No edits are possible, so the checkpoint and fallback both roll back.
+    const auto blocked = run(true, {1, 2});
+    check(blocked.find("[SETUP-CHECKPOINT] pass=1 kept=0") != std::string::npos &&
+              blocked.find("[SETUP-CHECKPOINT-FALLBACK] restored=1 passes=4 original_policy=0") != std::string::npos &&
+              blocked.find("ROLLBACK setup_corner:") != std::string::npos &&
+              blocked.find("SETUP-CORNER-RETRY") == std::string::npos &&
+              design.instMaster(driver) == design.findMaster("BUFX1_HVT"),
+          "checkpoint fallback must not repeat the failed one-pass budget: " + blocked);
+
+    design.setDontTouchInst(driver, false);
+    cfg.resume_from = UnifiedStage::kPostGr;
+    const auto recovered = run(false, {2, 1});
+    check(recovered.find("ROLLBACK setup_corner:") != std::string::npos &&
+              recovered.find("[iECO-SETUP-CORNER-RETRY] primary_ok=0") != std::string::npos &&
+              recovered.find("[iECO-SETUP-CORNER] committed=1") != std::string::npos &&
+              recovered.find("requested_passes=4 passes=1") != std::string::npos &&
+              design.instMaster(driver) == design.findMaster("BUFX1_LVT"),
+          "primary guard must reject X4 and keep the one-pass LVT repair: " + recovered);
+    session.flushAllAndDetach();
+  }
+  ecc_placeopt_native::resetData();
+  fs::remove_all(f.tmp_dir);
+
+  // Verify original_policy=1 fallback with inactive setup-search flags (branches, no gcell)
+  // preserves the attempted 1-pass DRV budget (effective sequence {1, 2}, never {1, 2, 1}).
+  {
+    ecc_placeopt::opt::SetupSearch with_branches{};
+    with_branches.branches = true;
+    with_branches.profile = true;
+    ecc_placeopt::opt::SetupSearch fallback_plain{};
+    fallback_plain.profile = true;
+    check(!additionalSetupDrvPolicyChanged(with_branches, fallback_plain, /*abacus_active=*/true),
+          "dropping inactive joint-VG flags must not invalidate DRV budget dedup");
+    auto with_gcell = with_branches;
+    with_gcell.gcell = true;
+    check(additionalSetupDrvPolicyChanged(with_gcell, fallback_plain, /*abacus_active=*/true) &&
+              !additionalSetupDrvPolicyChanged(with_gcell, fallback_plain, /*abacus_active=*/false),
+          "gcell rebound change matters for DRV-only retries only when Abacus is active");
+
+    const auto f2 = setupFixtures("drv_orig_policy");
+    const auto alt_lib2 = f2.tmp_dir / "drv_alt.lib";
+    std::string relaxed2 = kUnifiedSdc;
+    relaxed2.replace(relaxed2.find("0.35"), 4, "2.00");
+    writeText(f2.sdc_file, relaxed2);
+
+    // 2x2 GCell cut (gcell_pitch_dbu=20000 + PITCH 20.000 -> 1 track/edge, 2-track horizontal cut):
+    // g_hfn starts at x=19400 (left half) with fixed blockers on its left. Upsizing BUFX1_HVT
+    // (600) -> BUFX4_LVT (1200) clears the cap DRV (checks_passed=1) while Abacus shifts g_hfn
+    // to x=20000 (right half), forcing n_q1 across the already-saturated cut (ovf += 1 ->
+    // outer GR guard rollback -> original_policy=1 fallback must still yield {1, 2}).
+    std::string tight_tech = kTechLef;
+    for (std::size_t pos = 0; (pos = tight_tech.find("PITCH 0.200 ;", pos)) != std::string::npos;) {
+      tight_tech.replace(pos, 13, "PITCH 20.000 ;");
+      pos += 14;
+    }
+    writeText(f2.tech_lef, tight_tech);
+
+    std::string tight_def = kUnifiedDef;
+    const std::string hfn_line = "- g_hfn BUFX1_HVT + PLACED ( 4000 4000 ) FS ;";
+    const auto hfn_pos = tight_def.find(hfn_line);
+    check(hfn_pos != std::string::npos, "missing g_hfn placement line");
+    tight_def.replace(hfn_pos, hfn_line.size(),
+                      "- g_hfn BUFX1_HVT + PLACED ( 19400 10000 ) FS ;");
+    const std::string s0_line = "- s0 BUFX1_LVT + PLACED ( 28000 1000 ) N ;";
+    const auto s0_pos = tight_def.find(s0_line);
+    check(s0_pos != std::string::npos, "missing s0 placement line");
+    tight_def.replace(s0_pos, s0_line.size(),
+                      "- s0 BUFX1_LVT + PLACED ( 4000 2000 ) FS ;");
+    const std::string g2_line = "- g2 INVX1_LVT + PLACED ( 10000 1000 ) N ;";
+    const auto g2_pos = tight_def.find(g2_line);
+    check(g2_pos != std::string::npos, "missing g2 placement line");
+    tight_def.replace(g2_pos, g2_line.size(),
+                      "- g2 INVX1_LVT + PLACED ( 24000 2000 ) FS ;");
+    const std::string comp_hdr = "COMPONENTS 24 ;";
+    tight_def.replace(tight_def.find(comp_hdr), comp_hdr.size(), "COMPONENTS 27 ;");
+    const std::string comp_end = "END COMPONENTS";
+    tight_def.replace(tight_def.find(comp_end), comp_end.size(),
+                      "- blk_hfn0 DFFX1 + FIXED ( 18200 10000 ) FS ;\n"
+                      "- blk_hfn1 DFFX1 + FIXED ( 20000 10000 ) FS ;\n"
+                      "- blk_hfn2 DFFX1 + FIXED ( 18800 9000 ) N ;\n"
+                      "END COMPONENTS");
+    writeText(f2.def_file, tight_def);
+
+    auto alt_l = makeLiberty("drv_orig_alt", 1.0);
+    const std::string med_cap = "max_capacitance : 0.035; max_transition : 0.30";
+    alt_l.replace(alt_l.find(med_cap), med_cap.size(), "max_capacitance : 0.020; max_transition : 0.30");
+    writeText(alt_lib2, alt_l);
+
+    auto pri_l = alt_l;
+    pri_l.replace(pri_l.find("drv_orig_alt"), 12, "drv_orig_pri");
+    writeText(f2.typ_lib, pri_l);
+    writeText(f2.min_lib, std::string(pri_l).replace(pri_l.find("drv_orig_pri"), 12, "drv_orig_min"));
+
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({f2.db_cfg, "", ""}) &&
+              ecc_placeopt_native::initTechLef(f2.tech_lef) &&
+              ecc_placeopt_native::initLef({f2.cell_lef}) && ecc_placeopt_native::readDef(f2.def_file),
+          "load orig-policy DRV fixture");
+    {
+      ieco::EcoSession session;
+      auto& design = session.design();
+      UnifiedFlowConfig cfg;
+      cfg.design_name = "unified_top";
+      cfg.resume_from = UnifiedStage::kPostGr;
+      cfg.stop_after = UnifiedStage::kPostGr;
+      cfg.timing_backend = ieco::TimingBackendKind::kOpenSta;
+      cfg.opensta_config.max_lib_paths = {f2.typ_lib.string()};
+      cfg.opensta_config.min_lib_paths = {f2.min_lib.string()};
+      cfg.opensta_config.sdc_path = f2.sdc_file.string();
+      cfg.opensta_config.thread_count = 2;
+      check(design.attachFromCurrentIdm() && session.timing().attachFromOpenSta(cfg.opensta_config),
+            "attach primary orig-policy DRV view");
+      ieco::RoutingConfig rcfg;
+      rcfg.gcell_pitch_dbu = 20000;
+      rcfg.default_track_supply = 1;
+      rcfg.max_overflow_iters = 10;
+      check(session.routing().attachFromGlobalRoute(rcfg),
+            "attach tight 1-track lightweight GR for orig-policy DRV test");
+      cfg.post_gr_setup_sdc_file = f2.sdc_file;
+      cfg.post_gr_setup_lib_paths = {alt_lib2.string()};
+      cfg.post_gr_setup_only = true;
+      cfg.post_gr_setup_passes = 4;
+      cfg.post_gr_vg_policy = ecc_placeopt::opt::VgProbePolicy::kJoint;
+      cfg.post_gr_setup_search.branches = true;
+      cfg.post_gr_setup_search.checkpoint = true;
+      cfg.post_gr_setup_search.profile = true;
+      const auto driver = design.findInst("g_hfn");
+      check(driver != ieco::kInvalidId, "missing orig-policy DRV driver");
+      for (ieco::InstId i = 0; i < design.numInstSlots(); ++i) {
+        if (design.isInstAlive(i) && i != driver) design.setDontTouchInst(i, true);
+      }
+      std::ostringstream log;
+      {
+        struct RestoreLog {
+          std::streambuf* saved;
+          ~RestoreLog() { std::clog.rdbuf(saved); }
+        } restore{std::clog.rdbuf(log.rdbuf())};
+        const auto result = runFullUnifiedFlow(session, cfg);
+        check(result.ok && result.stopped_after == "post_gr" && result.legal,
+              "orig-policy DRV flow failed: " + log.str());
+      }
+      std::vector<int> budgets;
+      std::istringstream lines(log.str());
+      const std::string marker = "[SETUP-DRV-ONLY] passes=";
+      for (std::string line; std::getline(lines, line); ) {
+        const auto pos = line.find(marker);
+        if (pos != std::string::npos) budgets.push_back(std::stoi(line.substr(pos + marker.size())));
+      }
+      check(budgets == std::vector<int>({1, 2}),
+            "original_policy=1 without gcell must not repeat 1-pass DRV work: " + log.str());
+      check(log.str().find("[SETUP-CHECKPOINT] pass=1 kept=0") != std::string::npos &&
+                log.str().find("[SETUP-CHECKPOINT-FALLBACK] restored=1 passes=4 original_policy=1") !=
+                    std::string::npos &&
+                log.str().find("SETUP-CORNER-RETRY") == std::string::npos,
+            "expected original_policy=1 fallback with no duplicate retry: " + log.str());
+      session.flushAllAndDetach();
+    }
+    ecc_placeopt_native::resetData();
+    fs::remove_all(f2.tmp_dir);
+  }
+}
+
 void testAdditionalSetupCorner(const TestFixtures& f) {
   using ecc_placeopt::analysis::LocalConeEvaluator;
   using ecc_placeopt::analysis::ParasiticEstimator;
@@ -3419,6 +3665,7 @@ int main() {
     if (ieco::TimingView::isOpenStaAvailable()) {
       testFullSingleProcessUnifiedFlowOpenSta(f);
       testAdditionalSetupCorner(f);
+      testAdditionalSetupDrvRetries();
       testCoupledVgOpenSta(false);
       testCoupledVgOpenSta(true);
       testJointVgReplay(false);

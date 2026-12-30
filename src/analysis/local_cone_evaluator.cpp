@@ -59,6 +59,8 @@ LocalConeMetrics LocalConeEvaluator::measureCone(
     out.validity.hold_valid = detailed_result->valid && std::isfinite(gm.hold_wns) &&
                               (detailed_result->measured_hold_endpoints > 0 ||
                                detailed_result->measured_setup_endpoints == 0);
+    out.validity.full_incremental =
+        detailed_result->actual_accuracy == ieco::TrialAccuracy::kFullIncremental;
     out.validity.requireds_complete = detailed_result->complete_requireds;
     out.validity.drv_complete = detailed_result->complete_drv;
     out.validity.measured_setup_endpoints = detailed_result->measured_setup_endpoints;

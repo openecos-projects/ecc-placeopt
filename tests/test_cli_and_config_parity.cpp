@@ -92,7 +92,7 @@ CmdResult runBinary(const std::string& bin, const std::string& args) {
 }
 
 void testCliParity(const std::string& bin) {
-  // 1. --version exits 0 and prints 0.1.0
+  // 1. --version exits 0 and reports the linked library version
   const auto ver = runBinary(bin, "--version");
   check(ver.exit_code == 0, "--version must exit 0, got " + std::to_string(ver.exit_code));
   const std::string expected_prefix = std::string("ecc-placeopt ") + ecc_placeopt::version() + " ";
@@ -117,6 +117,7 @@ void testCliParity(const std::string& bin) {
         "--early-res-captbl",
         "--late-temp-c",
         "--early-temp-c",
+        "--post-gr-setup-temp-c",
         "--dr-mode",
         "verified-native-gr",
         "--fail-on-dr-drc",
@@ -216,6 +217,30 @@ void testCliParity(const std::string& bin) {
           std::string("non-finite/negative numeric CLI must exit 2 for: ") + bad_num_args +
               ", got " + std::to_string(res.exit_code));
   }
+
+  // Temperature and required corner inputs are validated before opening the design.
+  const std::string inputs = " --db-config missing_corner_db.json --def b --design c"
+                             " --sta-backend opensta --post-gr-setup-temp-c ";
+  const std::string route = "--mode route_opt_unified" + inputs;
+  const std::string corner = " --post-gr-setup-sdc cold.sdc --post-gr-setup-lib cold.lib";
+  for (const char* invalid : {"nan", "abc", "1e999"}) {
+    const auto bad_temp = runBinary(bin, route + invalid + corner);
+    check(bad_temp.exit_code == 2, "invalid post-GR temperature must fail parsing: " + bad_temp.output);
+  }
+  const auto wrong_mode = runBinary(bin, "--mode place_opt_unified" + inputs + "-40");
+  check(wrong_mode.exit_code == 2 &&
+            wrong_mode.output.find("requires unified_flow or route_opt_unified") != std::string::npos,
+        "post-GR temperature must require a routing mode: " + wrong_mode.output);
+  for (const char* partial : {"", " --post-gr-setup-sdc cold.sdc", " --post-gr-setup-lib cold.lib"}) {
+    const auto missing = runBinary(bin, route + "-40" + partial);
+    check(missing.exit_code == 2 && missing.output.find("--post-gr-setup-sdc") != std::string::npos &&
+              missing.output.find("--post-gr-setup-lib") != std::string::npos,
+          "post-GR temperature must require both corner inputs: " + missing.output);
+  }
+  const auto valid = runBinary(bin, route + "-40" + corner);
+  check(valid.exit_code == 1 &&
+            valid.output.find("cannot read missing_corner_db.json") != std::string::npos,
+        "valid -40 C corner must reach design loading: " + valid.output);
 }
 
 void testConfigRobustnessAndTelemetry() {
@@ -742,6 +767,27 @@ void testNativeRc(ieco::EcoSession& session, const fs::path& root) {
               alt.signal_cap_f_per_m == opts.early_signal_cap_f_per_m &&
               std::abs(alt.layer_rc_override.at(0).via_res_ohm - expected) < 1e-6,
           "alternate setup lost hold capacitance or temperature-corrected via");
+    const auto cold = res_only.holdCornerSetupOptions(-40.0);
+    const auto hot_setup = res_only.holdCornerSetupOptions(125.0);
+    check(cold.late_temperature_c == -40.0 && hot_setup.late_temperature_c == 125.0 &&
+              cold.early_temperature_c == temp && hot_setup.early_temperature_c == temp,
+          "Setup temperature override changed the hold temperature");
+    auto checkOverlay = [](const auto& low, const auto& high, const auto& original) {
+      check(low.size() >= 2 && low.size() == high.size() && low.size() == original.size() &&
+                std::abs(low[0].via_res_ohm - 2.96) < 1e-6 &&
+                std::abs(high[0].via_res_ohm - 5.6) < 1e-6 &&
+                low[0].res_ohm_per_m > 0.0 &&
+                std::abs(high[0].res_ohm_per_m / low[0].res_ohm_per_m - 1.40 / 0.74) < 1e-6,
+            "Alternate setup must recompute metal and via resistance at the requested temperature");
+      for (size_t i = 0; i < low.size(); ++i) {
+        check(low[i].cap_f_per_m == original[i].cap_f_per_m &&
+                  high[i].cap_f_per_m == original[i].cap_f_per_m,
+              "Resistance-only setup temperature override changed hold capacitance");
+      }
+    };
+    checkOverlay(cold.layer_rc_override, hot_setup.layer_rc_override, alt.layer_rc_override);
+    checkOverlay(cold.hold_setup_placement_rc, hot_setup.hold_setup_placement_rc,
+                 alt.hold_setup_placement_rc);
     for (int mode = 0; mode < 3; ++mode) {
       auto corner = opts;
       corner.early_captbl_resistance_only = mode == 1;
@@ -753,6 +799,15 @@ void testNativeRc(ieco::EcoSession& session, const fs::path& root) {
       }
       ParasiticEstimator primary(design, timing, nullptr, corner);
       ParasiticEstimator setup(design, timing, nullptr, primary.holdCornerSetupOptions());
+      if (mode == 0) {
+        check(primary.hasCapTableModel() && setup.hasCapTableModel() &&
+                  primary.capTableModel()->params().open_signal_cluster_gamma == 0.70 &&
+                  setup.capTableModel()->params().open_signal_cluster_gamma == 0.90 &&
+                  setup.capTableModel()->params().signal_local_cluster_floor == 0.0 &&
+                  setup.capTableModel()->params().open_bg_shield_below == 0.0 &&
+                  setup.capTableModel()->params().open_bg_shield_above == 0.0,
+              "An additional setup view using hold RC must retain the early CapTable parameters");
+      }
       check(primary.estimateNetPlacementRc(net) && setup.estimateNetPlacementRc(net),
             "alternate placement extraction failed");
       const auto source = primary.snapshotNetRc(net);
@@ -788,6 +843,36 @@ void testNativeRc(ieco::EcoSession& session, const fs::path& root) {
   // the lens has rolled back temporary repairs and refreshed placement RC.
   const auto endpoint = design.findInstPin(design.findInst("ff1"), "D");
   check(endpoint != ieco::kInvalidId, "missing register endpoint");
+  {
+    // One micron of new wire. Average the reference layers, including any uncharacterized metal.
+    auto opts = flows::buildParasiticEstimatorOptions(inherited);
+    opts.early_signal_res_ohm_per_m = 0.0;
+    opts.early_temperature_c = -40.0;
+    opts.early_captbl_resistance_only = true;
+    ParasiticEstimator primary(design, timing, nullptr, opts);
+    const auto setup_opts = primary.holdCornerSetupOptions(125.0);
+    auto stubOhms = [](const auto& layers) {
+      double sum = 0.0;
+      for (const auto& layer : layers) sum += layer.res_ohm_per_m;
+      return 1e-6 * sum / layers.size();
+    };
+    const double early_r = stubOhms(primary.holdCornerSetupOptions().hold_setup_placement_rc);
+    const double late_r = stubOhms(setup_opts.layer_rc_override);
+    check(early_r > 0 && late_r > early_r, "thermal displacement references must differ");
+    ParasiticEstimator alternate(design, timing, nullptr, setup_opts);
+    check(alternate.estimateNetPlacementRc(net), "alternate displacement baseline");
+    const auto base = alternate.snapshotNetRc(net);
+    const std::pair<ieco::PinId, int64_t> move{endpoint, design.dbuPerMicron()};
+    check(base.has_early_rc && alternate.applyIncrementalDisplacementRc(net, base, 0, 0, {&move, 1}),
+          "alternate displacement extraction");
+    const auto moved = alternate.snapshotNetRc(net);
+    check(moved.has_early_rc && moved.early_tree.segments.size() == base.early_tree.segments.size() + 1 &&
+              moved.tree.segments.size() == base.tree.segments.size() + 1 &&
+              std::abs(moved.early_tree.segments.back().resistance_ohm - early_r) < 1e-5 &&
+              std::abs(moved.tree.segments.back().resistance_ohm - late_r) < 1e-5,
+          "Displacement stubs must retain -40 C hold and 125 C alternate setup resistance");
+    alternate.restoreNetRc(base);
+  }
   auto lensArrival = [&](double temp) {
     auto cfg = inherited;
     cfg.late_temperature_c = temp;

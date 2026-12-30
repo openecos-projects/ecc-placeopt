@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -396,7 +397,8 @@ class ParasiticEstimator {
 
   const ParasiticEstimatorOptions& options() const { return opts_; }
   /// Map the resolved hold corner onto an additional post-GR setup analysis.
-  ParasiticEstimatorOptions holdCornerSetupOptions() const;
+  ParasiticEstimatorOptions holdCornerSetupOptions(
+      double override_setup_temp_c = std::numeric_limits<double>::quiet_NaN()) const;
   ieco::DesignView& design() { return design_; }
   ieco::TimingView& timing() { return timing_; }
   ieco::RoutingView* routing() { return routing_; }

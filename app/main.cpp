@@ -132,6 +132,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--post-gr-vg-probes <count>] [--post-gr-vg-policy legacy|prefilter|per-net|joint]\n"
         "  [--post-gr-setup-search branches,branch-drivers,drivers,frontier,depth,backup,pin-flow,checkpoint,adaptive,profile]\n"
         "  [--post-gr-setup-sdc <setup.sdc> --post-gr-setup-lib <setup.lib>]...\n"
+        "  [--post-gr-setup-temp-c <celsius>]\n"
         "  [--post-gr-setup-use-hold-rc <0|1>] [--post-gr-setup-only <0|1>]\n"
         "  [--post-gr-setup-worst-tns <0|1>] [--post-gr-setup-passes <count>]\n"
         "  [--post-gr-setup-repair-test-hold <0|1>] [--post-gr-drv-reserve-share <0..1>]\n"
@@ -384,7 +385,8 @@ int runCli(int argc, char** argv, CliRun& run) {
       "post-cts-coneopt-max-area-growth", "post-cts-coneopt-only", "post-gr-branch-split",
       "post-gr-data-only", "post-gr-drv-reserve-share", "post-gr-early-tree", "post-gr-logic-isolation",
       "post-gr-setup-lib", "post-gr-setup-only", "post-gr-setup-passes", "post-gr-setup-repair-test-hold",
-      "post-gr-setup-sdc", "post-gr-setup-search", "post-gr-setup-use-hold-rc", "post-gr-setup-worst-tns",
+      "post-gr-setup-sdc", "post-gr-setup-search", "post-gr-setup-temp-c",
+      "post-gr-setup-use-hold-rc", "post-gr-setup-worst-tns",
       "post-gr-tns-polish", "post-gr-vg-policy", "post-gr-vg-probes", "post-gr-vt-sweep", "ppa",
       "pre-cts-uskew-max-pull-ps", "pre-cts-uskew-max-push-ps", "prehold-coneopt-unlock-hold",
       "preplace-lowstack-min-delay", "preplace-lowstack-scope", "progress-jsonl", "result-dir",
@@ -489,6 +491,7 @@ int runCli(int argc, char** argv, CliRun& run) {
     }
     const bool has_post_gr_setup = args.count("post-gr-setup-sdc") ||
                                    !cli_post_gr_setup_libs.empty() ||
+                                   args.count("post-gr-setup-temp-c") ||
                                    args.count("post-gr-setup-only") ||
                                    args.count("post-gr-setup-worst-tns") ||
                                    args.count("post-gr-setup-repair-test-hold") ||
@@ -533,12 +536,19 @@ int runCli(int argc, char** argv, CliRun& run) {
         return parsed;
       };
       auto parseStrictFiniteDouble = [](const std::string& raw, const char* flag) -> double {
+        const auto invalid = [&]() {
+          return std::invalid_argument(std::string(flag) + " must be a finite number, got '" + raw + "'");
+        };
         size_t parsed = 0;
-        const double v = std::stod(raw, &parsed);
-        if (parsed != raw.size() || !std::isfinite(v)) {
-          throw std::invalid_argument(
-              std::string(flag) + " must be a finite number, got '" + raw + "'");
+        double v;
+        try {
+          v = std::stod(raw, &parsed);
+        } catch (const std::invalid_argument&) {
+          throw invalid();
+        } catch (const std::out_of_range&) {
+          throw invalid();
         }
+        if (parsed != raw.size() || !std::isfinite(v)) throw invalid();
         return v;
       };
       auto requireExistingFile = [&](const std::string& raw, const std::string& flag) {
@@ -605,6 +615,20 @@ int runCli(int argc, char** argv, CliRun& run) {
       if (args.count("min-spef")) requireExistingFile(args["min-spef"], "--min-spef");
       std::optional<double> cli_late_temp_c, cli_early_temp_c, cli_max_utilization;
       std::optional<float> cli_max_fanout;
+      if (has_post_gr_setup) {
+        if (args.count("post-gr-setup-temp-c")) {
+          ucfg.post_gr_setup_temp_c =
+              parseStrictFiniteDouble(args.at("post-gr-setup-temp-c"), "--post-gr-setup-temp-c");
+        }
+        if (args.count("post-gr-setup-sdc")) {
+          ucfg.post_gr_setup_sdc_file = args.at("post-gr-setup-sdc");
+        }
+        ucfg.post_gr_setup_lib_paths = std::move(cli_post_gr_setup_libs);
+        if (ucfg.post_gr_setup_sdc_file.empty() || ucfg.post_gr_setup_lib_paths.empty()) {
+          throw std::invalid_argument("additional Post-GR setup requires --post-gr-setup-sdc and "
+                                      "--post-gr-setup-lib");
+        }
+      }
       if (args.count("late-temp-c")) {
         cli_late_temp_c = parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
       }
@@ -990,14 +1014,8 @@ int runCli(int argc, char** argv, CliRun& run) {
             throw std::invalid_argument("--post-gr-setup-passes expects a positive 32-bit integer");
           }
         }
-        if (args.count("post-gr-setup-sdc")) {
-          ucfg.post_gr_setup_sdc_file = args.at("post-gr-setup-sdc");
-        }
-        ucfg.post_gr_setup_lib_paths = std::move(cli_post_gr_setup_libs);
-        if (ucfg.post_gr_setup_sdc_file.empty() || ucfg.post_gr_setup_lib_paths.empty() ||
-            ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta) {
-          throw std::invalid_argument("additional Post-GR setup requires --post-gr-setup-sdc, "
-                                      "--post-gr-setup-lib and --sta-backend opensta");
+        if (ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta) {
+          throw std::invalid_argument("additional Post-GR setup requires --sta-backend opensta");
         }
         if (ucfg.post_gr_setup_only) {
           if (ucfg.resume_from == flows::UnifiedStage::kNone) {

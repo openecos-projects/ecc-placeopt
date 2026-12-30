@@ -7,7 +7,7 @@
 //     bilinear electrostatic interpolation for OPEN_CAPTAB 1.0)
 //   - 3D GCell utilization field `Grid3DUtil` updatable from ExactEgr / GR / Steiner at any stage
 //     (Placement, Pre-CTS, CTS, Post-CTS, Post-GR)
-//   - Analytical 3D electrostatics: u_sig = u^0.90, u_clk = u^2, 5-tier geometric spacing
+//   - Analytical 3D electrostatics: clustered signals, u_clk = u^2, 5-tier geometric spacing
 //     expectation, inter-layer grating shielding S_k = d_k / (d_k + (1 - d_k) * alpha_k),
 //     and cut-via resistance/capacitance (R_via, C_via)
 #pragma once
@@ -129,9 +129,15 @@ struct CapTableViaData {
 };
 
 struct CapTable3DParams {
-  double signal_cluster_gamma = 0.90;  // Mild bus track clustering: u_sig = u^gamma
-  double bottom_layer_shield = 0.80;   // Effective stdcell M1/poly ground shield S[0]
-  double via_cut_cap_ff = 0.0;         // Residual cut-via cap (fF/cut); 0.0 unless characterized
+  double signal_cluster_gamma = 0.90;        // Legacy .captbl signal clustering
+  double bottom_layer_shield = 0.80;         // Effective stdcell M1/poly ground shield S[0]
+  double via_cut_cap_ff = 0.0;               // Residual cut-via cap (fF/cut) when characterized
+
+  // OPEN_CAPTAB four-plate parameters follow the legacy aggregate fields.
+  double open_signal_cluster_gamma = 0.70;
+  double signal_local_cluster_floor = 0.20;
+  double open_bg_shield_below = 0.50;
+  double open_bg_shield_above = 0.25;
 };
 
 /// 3D GCell track-utilization field U[layer, gy, gx] in [0, 1+].

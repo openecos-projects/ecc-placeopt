@@ -718,6 +718,130 @@ void verify_pin_parity_matches_pos(const MacroPlaceDB& placedb,
   }
 }
 
+void test_sdk_row_origins(const fs::path& work_dir) {
+  const auto tech_path = work_dir / "row_origins_tech.lef";
+  const auto cell_path = work_dir / "row_origins_cells.lef";
+  const auto def_path = work_dir / "row_origins.def";
+  std::string tech = kTechLef;
+  tech.replace(tech.find("1.400"), 5, "1.000");
+  write_text(tech_path, tech);
+  write_text(cell_path, R"LEF(VERSION 5.8 ;
+MACRO ROWCELL
+  CLASS CORE ;
+  SIZE 0.200 BY 1.000 ;
+  SYMMETRY X Y ;
+  SITE core_site ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+      RECT 0.050 0.150 0.150 0.250 ;
+    END
+  END A
+END ROWCELL
+END LIBRARY
+)LEF");
+  for (bool vertical : {false, true}) {
+    std::string def = R"DEF(VERSION 5.8 ;
+DESIGN row_origins ;
+UNITS DISTANCE MICRONS 1000 ;
+)DEF";
+    def += vertical ? R"DEF(DIEAREA ( 0 0 ) ( 2000 4000 ) ;
+ROW R_BOT core_site 0 0 N DO 10 BY 1 STEP 200 0 ;
+ROW R_VERT core_site 0 1000 FS DO 1 BY 2 STEP 0 1000 ;
+ROW R_TOP core_site 0 3000 N DO 10 BY 1 STEP 200 0 ;
+)DEF" : R"DEF(DIEAREA ( 0 0 ) ( 2000 2000 ) ;
+ROW R0 core_site 0 0 N DO 10 BY 1 STEP 200 0 ;
+ROW R1 core_site 0 1000 FS ;
+)DEF";
+    def += R"DEF(COMPONENTS 1 ;
+- u0 ROWCELL + PLACED ( 0 0 ) FS ;
+END COMPONENTS
+PINS 1 ;
+- in0 + NET in0 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -50 -50 ) ( 50 50 ) + FIXED ( 0 500 ) N ;
+END PINS
+NETS 1 ;
+- in0 ( PIN in0 ) ( u0 A ) ;
+END NETS
+END DESIGN
+)DEF";
+    write_text(def_path, def);
+    check(ecc_placeopt_native::initConfig({}) && ecc_placeopt_native::initTechLef(tech_path) &&
+              ecc_placeopt_native::initLef({cell_path}) && ecc_placeopt_native::readDef(def_path),
+          "SDK row-origin fixture load");
+    auto snap = ecc_placeopt_native::queryRoutingResourceSnapshot();
+    check(snap.rows.size() == (vertical ? 3u : 2u), "expected DEF row origins");
+    auto db = ecc_placeopt_native::buildPlaceDB({});
+    auto cfg = parse_placeopt_config_json({{"place_io_engine", "ecc"}, {"with_sta", 0},
+                                          {"global_place_flag", 0}, {"enable_fillers", 0}});
+    MacroPlaceDB placedb;
+    placedb.init_db(cfg, db);
+    if (!vertical) {
+      check(snap.rows[1].num_x == -1 && snap.rows[1].num_y == -1, "implicit single-site counts");
+      check(placedb.row_is_fs == std::vector<uint8_t>{0, 1}, "implicit single-site row parity");
+      for (int invalid : {0, -2}) {
+        snap.rows[1].num_x = invalid;
+        check(MacroPlaceDB::validated_row_parity(db, snap).empty(), "invalid horizontal count");
+        snap.rows[1].num_x = -1;
+        snap.rows[1].num_y = invalid;
+        check(MacroPlaceDB::validated_row_parity(db, snap).empty(), "invalid vertical count");
+        snap.rows[1].num_y = -1;
+      }
+    } else {
+      check(placedb.num_movable_nodes() == 1 && placedb.node_is_fs[0] == 1,
+            "vertical fixture starts with one flipped cell");
+      std::vector<float> x{0.0f}, y{2000.0f};
+      ecc_placeopt_native::writePlacementBack(x, y);
+      const auto written = ecc_placeopt_native::buildPlaceDB({});
+      const auto u = find_index(written.node_names, "u0");
+      const auto& orient = written.node_orient.at(u);
+      check(written.node_y.at(u) == 2000 && (orient == "N" || orient == "N_R0" || orient == "R0"),
+            "SDK writeback must select the next N origin inside a vertical FS array");
+      check(placedb.row_is_fs == std::vector<uint8_t>{0, 1, 0, 0} &&
+                placedb.row_is_fs[2] == MacroPlaceDB::is_vertical_flip_orient(orient),
+            "second repeated site parity must match SDK writeback");
+    }
+    ecc_placeopt_native::resetData();
+  }
+}
+
+void test_sdk_row_bounds(const fs::path& work_dir) {
+  const auto def_path = work_dir / "row_shapes.def";
+  auto def = make_alternating_row_def();
+  const auto first = def.find("ROW ROW_1 ");
+  def.replace(first, def.find("ROW ROW_9 ") - first, R"DEF(ROW single core_site 0 1400 FS DO 1 BY 1 STEP 200 0 ;
+ROW west core_site 0 2800 W DO 1 BY 1 STEP 1400 0 ;
+ROW east core_site 0 4200 E DO 1 BY 1 STEP 1400 0 ;
+ROW fw core_site 0 5600 FW DO 1 BY 1 STEP 1400 0 ;
+ROW fe core_site 0 7000 FE DO 1 BY 1 STEP 1400 0 ;
+ROW vertical core_site 0 8400 FS DO 1 BY 3 STEP 0 1400 ;
+)DEF");
+  write_text(def_path, def);
+  check(ecc_placeopt_native::initConfig({}) &&
+            ecc_placeopt_native::initTechLef(work_dir / "tech.lef") &&
+            ecc_placeopt_native::initLef({work_dir / "cells.lef"}) &&
+            ecc_placeopt_native::readDef(def_path), "SDK row-shape fixture load");
+  auto db = ecc_placeopt_native::buildPlaceDB({});
+  auto snap = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  const auto parity = MacroPlaceDB::validated_row_parity(db, snap);
+  check(parity.size() == 20 && parity[1] == 1 && parity[2] == 0 && parity[3] == 0 &&
+            parity[4] == 0 && parity[5] == 0 && parity[6] == 1 && parity[7] == 1 &&
+            parity[8] == 1, "SDK single-site, W/E/FW/FE and vertical FS rows");
+  check(snap.rows[1].num_x == 1 && snap.rows[1].num_y == 1, "single-site fixture");
+  db.site_width += 10;
+  db.rows[1][2] += 10;
+  check(MacroPlaceDB::validated_row_parity(db, snap).empty(), "stale single-site dimensions with matching origin");
+  db.site_width -= 10;
+  check(MacroPlaceDB::validated_row_parity(db, snap).empty(), "stale upper bound with correct site width");
+  db.rows[1][2] -= 10;
+  for (int invalid : {-1, 8}) {
+    snap.rows[1].orient_def = invalid;
+    check(MacroPlaceDB::validated_row_parity(db, snap).empty(), "unknown DEF orientation must disable row parity");
+  }
+  ecc_placeopt_native::resetData();
+}
+
 void test_idb_post_lg_dp_timing_and_roundtrip() {
   const fs::path work_dir =
       fs::temp_directory_path() / ("ecc_placeopt_row_parity_" + std::to_string(::getpid()));
@@ -735,6 +859,8 @@ void test_idb_post_lg_dp_timing_and_roundtrip() {
     write_text(lib_path, kLib);
     write_text(def_path, make_alternating_row_def());
     write_text(sdc_path, kSdc);
+    test_sdk_row_origins(work_dir);
+    test_sdk_row_bounds(work_dir);
 
     check(ecc_placeopt_native::initConfig({}), "initConfig failed");
     check(ecc_placeopt_native::initTechLef(tech_lef), "initTechLef failed");

@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "PlaceoptSession.h"
+#include "tiny_timing_design.hpp"
+#include "ecc_placeopt/analysis/local_cone_evaluator.hpp"
+#include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/clock/useful_skew.hpp"
@@ -5286,6 +5289,315 @@ set_output_delay 0.100 -clock clk [get_ports q_o]
   }
 }
 
+// Two same-footprint buffers in separate leakage groups. The slower buffer
+// adds a constant 20 or 40 ps to the only constrained register path.
+void testOpenStaMandatoryHoldSwap() {
+  namespace fs = std::filesystem;
+  using namespace ecc_placeopt;
+  using test_support::readText;
+  using test_support::writeText;
+  const auto root = fs::temp_directory_path() / ("p0_hold_swap_" + std::to_string(::getpid()));
+  fs::create_directories(root);
+  try {
+    test_support::writeTinyTimingDesign(root);
+    auto lef = readText(root / "cells.lef");
+    for (const std::string name : {"BUF_FAST", "BUF_SLOW"}) {
+      lef.insert(lef.find("END LIBRARY"), "MACRO " + name + R"LEF(
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.800 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.4 0.75 0.6 ; END END Y
+END )LEF" + name + "\n");
+    }
+    writeText(root / "cells.lef", lef);
+    auto def = readText(root / "design.def");
+    auto replace = [&](const std::string& from, const std::string& to) {
+      def.replace(def.find(from), from.size(), to);
+    };
+    replace("COMPONENTS 2 ;", "COMPONENTS 3 ;\n- u_buf BUF_FAST + PLACED ( 16000 1000 ) N ;");
+    replace("NETS 4 ;", "NETS 5 ;");
+    replace("( ff0 Q ) ( ff1 D )", "( ff0 Q ) ( u_buf A ) ;\n- buffered ( u_buf Y ) ( ff1 D )");
+    writeText(root / "design.def", def);
+    writeText(root / "design.sdc", "create_clock -name clk -period 0.495 [get_ports clk]\n");
+
+    const auto lib = readText(root / "cells.lib");
+    auto bufferLib = [&](const std::string& name, int leakage, int delay_ps) {
+      std::string header = lib.substr(0, lib.find("  cell(DFFX1)"));
+      header.replace(header.find("v2"), 2, name + "_lib");
+      header.insert(header.find("  lu_table_template"), "  leakage_power_unit : \"1nW\";\n");
+      const auto low = std::to_string(delay_ps * 0.001);
+      const auto high = std::to_string((delay_ps + 48) * 0.001);
+      const auto row = "\"" + low + ", " + high + "\"";
+      return header + "  cell(" + name + ") {\n"
+          "    area : 0.8; cell_leakage_power : " + std::to_string(leakage) + R"LIB(;
+    pin(A) { direction : input; capacitance : 0.004; }
+    pin(Y) {
+      direction : output; function : "A"; max_capacitance : 0.080;
+      timing() {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(d2x2) { values ()LIB" + row + ", " + row + R"LIB(); }
+        cell_fall(d2x2) { values ()LIB" + row + ", " + row + R"LIB(); }
+        rise_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
+        fall_transition(d2x2) { values ("0.015, 0.055", "0.022, 0.070"); }
+      }
+    }
+  }
+}
+)LIB";
+    };
+    writeText(root / "fast.lib", bufferLib("BUF_FAST", 100, 41));
+    for (int spend_ps : {20, 40}) {
+      writeText(root / "slow.lib", bufferLib("BUF_SLOW", 1, 41 + spend_ps));
+      ecc_placeopt_native::resetData();
+      check(ecc_placeopt_native::initConfig({root / "db.json", "", ""}) &&
+                ecc_placeopt_native::initTechLef(root / "tech.lef") &&
+                ecc_placeopt_native::initLef({root / "cells.lef"}) &&
+                ecc_placeopt_native::readDef(root / "design.def"), "hold swap fixture load");
+      ieco::EcoSession session;
+      auto& dv = session.design();
+      auto& tv = session.timing();
+      check(dv.attachFromCurrentIdm(), "hold swap design attach");
+      ieco::OpenStaAttachConfig cfg;
+      cfg.max_lib_paths = {(root / "cells.lib").string(), (root / "fast.lib").string(),
+                           (root / "slow.lib").string()};
+      cfg.min_lib_paths = cfg.max_lib_paths;
+      cfg.sdc_path = (root / "design.sdc").string();
+      cfg.top_module_name = "v2_top";
+      cfg.thread_count = 1;
+      check(tv.attachFromOpenSta(cfg), "hold swap OpenSTA attach");
+      analysis::ParasiticEstimator rc(dv, tv, nullptr);
+      rc.estimateAllPlacementRc();
+      tv.updateIncremental();
+      const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+      const auto inst = dv.findInst("u_buf");
+      check(inst != ieco::kInvalidId, "hold swap fixture buffer missing");
+      const auto fast = dv.instMaster(inst);
+      const auto slow = dv.findMaster("BUF_SLOW");
+      opt::CellCandidates candidates;
+      candidates.build(dv, tv, true);
+      const auto swaps = candidates.sameDriveVtCandidates(fast);
+      check(std::find(swaps.begin(), swaps.end(), slow) != swaps.end(),
+            "Synthetic same-drive VT swap must be available");
+      opt::RepairHoldOptions opts;
+      opts.hold_margin_s = 45e-12f;
+      analysis::LocalConeEvaluator eval(session, rc);
+      const auto before = tv.globalMetricsDetailed();
+      const float before_r2r = opt::detail::computeRawReg2RegSetupWns(dv, tv);
+      const float allowance = opt::detail::holdSafetyFloorSetupAllowance(
+          before.raw_setup_wns, opts.setup_margin_s, true);
+      check(before.valid && before.raw_setup_wns > 300e-12f &&
+                approx(before_r2r, before.raw_setup_wns, 1e-12) &&
+                before.raw_hold_wns >= 3e-12f && before.raw_hold_wns <= 20e-12f &&
+                approx(allowance, 30e-12f), "Expected mandatory positive hold with 30 ps setup budget");
+
+      // Independently measure the rejected swap too, so a missing candidate cannot pass the test.
+      const std::vector<ieco::InstId> seeds{inst};
+      const std::vector<ieco::PinId> watched{
+          dv.findInstPin(inst, "Y"), dv.findInstPin(dv.findInst("ff1"), "D")};
+      const std::vector<ieco::NetId> nets{dv.findNet("data"), dv.findNet("buffered")};
+      {
+        analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, nets);
+        check(dv.replaceMaster(inst, slow), "hold swap trial replace");
+        const auto projected = trial.evaluateTrial(watched, nets);
+        const auto full = trial.evaluateFullIncremental(watched, nets);
+        check(projected.raw_setup_wns == 0.0f && full.validFullHoldTrial() &&
+                  approx(before.raw_setup_wns - full.raw_setup_wns, spend_ps * 1e-12, 1e-12) &&
+                  approx(full.raw_hold_wns - before.raw_hold_wns, spend_ps * 1e-12, 1e-12),
+              "Full OpenSTA trial must recover unclamped setup and hold after projection");
+      }
+      tv.updateIncremental();
+      for (bool polish : {false, true}) {
+        const auto count = polish
+            ? flows::runZeroDispVtHoldPolish(session, eval, candidates, opts.hold_margin_s,
+                                              scale.d_fo4, 1, opts.setup_margin_s)
+            : opt::runZeroAreaHoldClosure(session, rc, scale, nullptr, opts).swaps;
+        const auto after = tv.globalMetricsDetailed();
+        const float after_r2r = opt::detail::computeRawReg2RegSetupWns(dv, tv);
+        const bool within = spend_ps * 1e-12 < allowance;
+        const double delta = within ? spend_ps * 1e-12 : 0.0;
+        check(count == (within ? 1u : 0u) && dv.instMaster(inst) == (within ? slow : fast) &&
+                  approx(before.raw_setup_wns - after.raw_setup_wns, delta, 1e-12) &&
+                  approx(before_r2r - after_r2r, delta, 1e-12) &&
+                  approx(after.raw_hold_wns - before.raw_hold_wns, delta, 1e-12),
+              std::string(polish ? "VT polish" : "Zero-area repair") +
+                  " must accept 20 ps and reject 40 ps setup spend");
+        if (!polish && within) {
+          check(dv.replaceMaster(inst, fast), "restore initial buffer for VT polish");
+          tv.markDirtyInst(inst);
+          tv.updateIncremental();
+        }
+      }
+      session.flushAllAndDetach();
+    }
+    ecc_placeopt_native::resetData();
+    fs::remove_all(root);
+  } catch (...) {
+    ecc_placeopt_native::resetData();
+    fs::remove_all(root);
+    throw;
+  }
+}
+
+void testHoldSafetyFloor() {
+  using namespace ecc_placeopt::opt::detail;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float safety = computeMandatoryHoldSafetyFloor(100e-12f, 0.80);
+  check(safety == 45e-12f && computeMandatoryHoldSafetyFloor(100e-12f, 0.90) == 25e-12f &&
+            computeMandatoryHoldSafetyFloor(100e-12f, 0.935) == 15e-12f &&
+            computeMandatoryHoldSafetyFloor(100e-12f, 0.94) == 15e-12f,
+        "Hold safety floor must step down at 90% and 93.5% utilization");
+  check(computeMandatoryHoldSafetyFloor(20e-12f, 0.80) == 20e-12f &&
+            computeMandatoryHoldSafetyFloor(0.0f, 0.80) == 0.0f &&
+            computeMandatoryHoldSafetyFloor(-1e-12f, 0.80) == 0.0f &&
+            computeMandatoryHoldSafetyFloor(inf, 0.80) == 0.0f &&
+            computeAchievedHoldFloor(20e-12f, inf) == 0.0f,
+        "Small, nonpositive and non-finite hold requests must be bounded");
+
+  const float raw = 350e-12f;
+  for (float invalid : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
+    check(computeMandatoryHoldSafetyFloor(100e-12f, invalid) == 0.0f,
+          "Non-finite utilization must disable the mandatory hold floor");
+    check(holdSafetyFloorSetupAllowance(raw, invalid, true) == 0.0f,
+          "Non-finite setup margin must disable setup spending");
+  }
+  const float extra = 2e-12f;
+  const float allow = holdSafetyFloorSetupAllowance(raw, 0.0f, 3e-12f < safety);
+  check(allow == 30e-12f && approx(holdSafetyFloorSetupAllowance(100e-12f, 0.0f, true), 10e-12f) &&
+            approx(holdSafetyFloorSetupAllowance(raw, 340e-12f, true), 10e-12f) &&
+            holdSafetyFloorSetupAllowance(raw, raw, true) == 0.0f && raw - allow >= 0.5f * raw,
+        "Below the hold floor, preserve setup margin and half the slack with a 10% / 30ps cap");
+  check(approx(holdCushionRawSetupFloor(0.0f, raw, true, extra, allow), 322e-12f) &&
+            approx(holdCushionPinSetupFloor(0.0f, raw, raw, raw, true, extra, allow), 322e-12f) &&
+            approx(holdCushionPinSetupFloor(0.0f, raw, raw, raw, true, extra, allow, 10e-12f),
+                   342e-12f),
+        "Global and reg2reg pin guards must honor their own setup allowances");
+  const auto violates = [](float before, float after, float budget) {
+    return physHoldReg2RegViolated(before, before, after, 0.0f, false, true, 0.0f, 1.5e-12f, budget);
+  };
+  check(!violates(raw, 330e-12f, allow) && violates(raw, 310e-12f, allow),
+        "With 3ps hold, a 30ps setup allowance must accept 20ps and reject 40ps of spend");
+  const HoldCushionSetupFloor mandatory{raw - allow, raw - allow};
+  const auto optional = mandatory.withLiveBaseline(340e-12f, 345e-12f);
+  check(mandatory.preserved(330e-12f, 335e-12f) &&
+            !optional.preserved(330e-12f, 345e-12f) &&
+            !optional.preserved(340e-12f, 335e-12f) &&
+            optional.preserved(339.5e-12f, 343.75e-12f) &&
+            !optional.preserved(338e-12f, 345e-12f, 1.5e-12f),
+        "Optional trials and chunks must preserve live global and reg2reg setup WNS");
+
+  const float neg = -50e-12f;
+  const float neg_allow = holdSafetyFloorSetupAllowance(neg, 0.0f, true);
+  check(neg_allow == 0.0f && holdCushionRawSetupFloor(8e-12f, neg, true, extra, neg_allow) == 8e-12f &&
+            !violates(neg, neg, neg_allow) && violates(neg, -55e-12f, neg_allow),
+        "Negative setup has no extra budget even when hold is below the floor");
+
+  const float met_allow = holdSafetyFloorSetupAllowance(raw, 0.0f, 50e-12f < safety);
+  check(met_allow == 0.0f &&
+            approx(holdCushionRawSetupFloor(0.0f, raw, true, extra, met_allow), 352e-12f) &&
+            violates(raw, 340e-12f, met_allow),
+        "At 50ps hold, optional cushion must preserve the full 350ps setup WNS");
+}
+
+void testHoldChunkReplay() {
+  using namespace ecc_placeopt::opt::detail;
+  const HoldCushionSetupFloor mandatory{320e-12f, 320e-12f};
+  HoldReplayBaseline live{5e-12f, 5e-12f, 350e-12f, 350e-12f};
+  // The first edit crosses the safety floor. Both following edits fit the
+  // mandatory budget, but each spends one of the now-protected live slacks.
+  const std::vector<HoldReplayBaseline> edits{
+      {46e-12f, 46e-12f, 335e-12f, 340e-12f},
+      {55e-12f, 55e-12f, 330e-12f, 340e-12f},
+      {60e-12f, 60e-12f, 335e-12f, 330e-12f},
+      {80e-12f, 80e-12f, 335e-12f, 340e-12f},
+      {90e-12f, 90e-12f, 350e-12f, 350e-12f}};
+  std::vector<SwapTier> tiers;
+  auto replay = [&](SwapTier original) {
+    return replayHoldEdits(edits, original, 80e-12f, 45e-12f, mandatory, mandatory,
+        [&](const auto&) { return live; },
+        [&](const auto& edit, const auto&, SwapTier tier, const auto& floor) {
+          tiers.push_back(tier);
+          if (!floor.preserved(edit.setup, edit.r2r)) return false;
+          live = edit;
+          return true;
+        });
+  };
+  check(replay(SwapTier::kMandatory) == 2 && live.endpoint_hold == 80e-12f &&
+            tiers == std::vector<SwapTier>{SwapTier::kMandatory, SwapTier::kOptional,
+                                          SwapTier::kOptional, SwapTier::kOptional},
+        "Replay must reclassify after each commit, reject optional spend and skip met endpoints");
+  live = {5e-12f, 5e-12f, 350e-12f, 350e-12f};
+  tiers.clear();
+  check(replay(SwapTier::kOptional) == 0 && tiers.empty(),
+        "An originally optional replay must never promote itself to mandatory");
+
+  auto replayEndpointGain = [&](float global_before, float global_after) {
+    const HoldReplayBaseline before{10e-12f, global_before, 350e-12f, 350e-12f};
+    const std::vector<HoldReplayBaseline> trial{{30e-12f, global_after, before.setup, before.r2r}};
+    return replayHoldEdits(trial, SwapTier::kMandatory, 80e-12f, 45e-12f, mandatory, mandatory,
+        [&](const auto&) { return before; },
+        [](const auto& edit, const auto& baseline, SwapTier, const auto& floor) {
+          return floor.preserved(edit.setup, edit.r2r) &&
+                 holdReplayEditAccepted(baseline, edit.endpoint_hold, edit.global_hold);
+        });
+  };
+  check(replayEndpointGain(10e-12f, -5e-12f) == 0,
+        "A 10 to 30 ps endpoint gain must not introduce a hold violation elsewhere");
+  check(replayEndpointGain(5e-12f, 5e-12f) == 1,
+        "A 10 to 30 ps endpoint gain is safe with unchanged global hold");
+}
+
+void testAdditionalSetupCornerPolish() {
+  using ecc_placeopt::flows::additionalSetupDrvPasses;
+  using ecc_placeopt::flows::nextAdditionalSetupRetryPasses;
+  using ecc_placeopt::flows::preservesAdditionalSetupHold;
+  using ecc_placeopt::flows::additionalSetupCornerImproved;
+  using ecc_placeopt::flows::needsAdditionalSetupCornerPolish;
+  ieco::TrialTimingResult initial{}, improved{};
+  initial.metrics.hold_wns = improved.metrics.hold_wns = 0.0f;
+  initial.metrics.hold_tns = improved.metrics.hold_tns = 0.0f;
+  initial.raw_hold_wns = 2e-12f;
+  improved.raw_hold_wns = 45e-12f;
+  check(preservesAdditionalSetupHold(improved, initial, initial, 100e-12f) &&
+            !preservesAdditionalSetupHold(initial, initial, improved, 100e-12f) &&
+            !preservesAdditionalSetupHold(initial, improved, initial, 100e-12f),
+        "A later checkpoint cannot erase the original or newly achieved hold cushion");
+  auto capped = improved;
+  capped.raw_hold_wns = 30e-12f;
+  check(preservesAdditionalSetupHold(capped, initial, improved, 30e-12f),
+        "Checkpoint hold protection must stop at the requested margin");
+
+  check(additionalSetupDrvPasses(4) == 2 && nextAdditionalSetupRetryPasses(4, true) == 1 &&
+            nextAdditionalSetupRetryPasses(2, true) == 1 && nextAdditionalSetupRetryPasses(1, true) == 0 &&
+            nextAdditionalSetupRetryPasses(4, false) == 2 && nextAdditionalSetupRetryPasses(2, false) == 1,
+        "Only DRV-only retries must skip the duplicate two-pass budget");
+  std::vector<uint32_t> attempted;
+  bool kept = false;
+  for (uint32_t n = 4; !kept && n > 0; n = nextAdditionalSetupRetryPasses(n, true)) {
+    const auto passes = additionalSetupDrvPasses(n);
+    attempted.push_back(passes);
+    // Both reduce DRVs, but the second pass consumes the checkpoint's hold cushion.
+    const auto& trial = passes == 2 ? initial : improved;
+    kept = additionalSetupCornerImproved(0.0f, 3, 0.0f, 3 - passes) &&
+           preservesAdditionalSetupHold(trial, initial, improved, 100e-12f);
+  }
+  check(kept && attempted == std::vector<uint32_t>{2, 1},
+        "Rejected two-pass DRV repair must recover with one guarded pass");
+
+  check(needsAdditionalSetupCornerPolish(-1e-12f, 0, 0) &&
+            needsAdditionalSetupCornerPolish(0.0f, 1, 0) &&
+            needsAdditionalSetupCornerPolish(0.0f, 0, 1) &&
+            !needsAdditionalSetupCornerPolish(0.0f, 0, 0),
+        "Additional corner polish must run for negative TNS or either DRV type");
+  check(additionalSetupCornerImproved(-10e-12f, 2, -5e-12f, 2) &&
+            additionalSetupCornerImproved(0.0f, 2, 0.0f, 1) &&
+            additionalSetupCornerImproved(0.0f, 2, -0.5e-12f, 1),
+        "Accept TNS gains beyond noise or DRV reduction within the TNS noise band");
+  check(!additionalSetupCornerImproved(0.0f, 2, -2e-12f, 1) &&
+            !additionalSetupCornerImproved(0.0f, 2, 0.0f, 2) &&
+            !additionalSetupCornerImproved(-0.5e-12f, 2, 0.0f, 2) &&
+            !additionalSetupCornerImproved(0.0f, 1, std::numeric_limits<float>::quiet_NaN(), 0),
+        "Reject TNS regressions, no change, noise-only gains and invalid metrics");
+}
+
 void testHoldMarginFloorAndColdVtReserve() {
   using ecc_placeopt::opt::detail::computeAchievedHoldFloor;
   using ecc_placeopt::opt::detail::computeAreaRecoveryColdVtReserveS;
@@ -5313,12 +5625,14 @@ void testHoldMarginFloorAndColdVtReserve() {
         "speculative DRV/risk edit above positive hold floor must be allowed");
 
   // 3. Scale-invariant cold-corner VT downgrade reserve (WCL_m40 HVT inversion protection).
-  check(std::abs(computeAreaRecoveryColdVtReserveS(10.0e-9f) - 500.0e-12f) < 1e-15f,
-        "10ns clock must reserve 500ps before allowing VT downgrade");
-  check(std::abs(computeAreaRecoveryColdVtReserveS(20.0e-9f) - 500.0e-12f) < 1e-15f,
-        "20ns clock must cap cold-corner VT reserve at 500ps");
-  check(std::abs(computeAreaRecoveryColdVtReserveS(250.0e-12f) - 12.5e-12f) < 1e-15f,
-        "250ps clock must scale cold-corner VT reserve smoothly to 5% (12.5ps)");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(10.0e-9f) - 750.0e-12f) < 1e-15f,
+        "10ns clock must reserve 750ps before allowing VT downgrade");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(20.0e-9f) - 750.0e-12f) < 1e-15f,
+        "20ns clock must cap cold-corner VT reserve at 750ps");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(5.0e-9f) - 400.0e-12f) < 1e-15f,
+        "5ns clock must reserve 400ps before allowing VT downgrade");
+  check(std::abs(computeAreaRecoveryColdVtReserveS(250.0e-12f) - 20.0e-12f) < 1e-15f,
+        "250ps clock must scale cold-corner VT reserve smoothly to 8% (20ps)");
   check(std::abs(computeAreaRecoveryColdVtReserveS(0.0f) - 0.0f) < 1e-15f,
         "zero/unclocked period must have 0 cold-corner VT reserve");
   std::cout << "[PASS] achieved hold-margin floor, speculative RISK77C hold guard & cold-corner VT reserve\n";
@@ -5342,9 +5656,13 @@ int main() {
     testPostGrPassTolerance();
     testHoldUpstreamEdgeAndCushion();
     testHoldMarginFloorAndColdVtReserve();
+    testHoldSafetyFloor();
+    testHoldChunkReplay();
+    testAdditionalSetupCornerPolish();
     if (ieco::TimingView::isOpenStaAvailable()) {
       testV13Track4HfnClockAndAreaReserve();
       testMacroHoldEndpointAndWideHaloDisp();
+      testOpenStaMandatoryHoldSwap();
       testHighFanoutSiblingHoldAndPassR2rTol();
       testSharedUpstreamHoldMetEdgeNoDeadlock();
       testPerTreeGrRtoIncrementalRcAndRollbackParity();

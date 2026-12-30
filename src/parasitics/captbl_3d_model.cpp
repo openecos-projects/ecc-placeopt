@@ -1183,15 +1183,15 @@ double CapTable3DModel::evalLayerCapFf(int32_t layer, double u_self, double s_be
   if (layer < 0 || layer >= static_cast<int32_t>(bound_layers_.size())) return 0.0;
   const auto& bl = bound_layers_[static_cast<size_t>(layer)];
   const double u_raw = std::clamp(u_self, 0.0, 1.0);
-  const double u_eff = is_clock ? (u_raw * u_raw)
-                                : ((u_raw > 0.0) ? std::pow(u_raw, params_.signal_cluster_gamma)
-                                                 : 0.0);
-  const double om = 1.0 - u_eff;
-  const double om2 = om * om;
-  const std::array<double, 5> p = {u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
-
   // Exact 4-plate bilinear electrostatic evaluation when loaded from OPEN_CAPTAB 1.0.
   if (bl.has_plate_tiers) {
+    const double u_pow = (u_raw > 0.0) ? std::pow(u_raw, params_.open_signal_cluster_gamma) : 0.0;
+    const double u_floor = std::clamp(params_.signal_local_cluster_floor, 0.0, 1.0);
+    const double u_eff = is_clock ? (u_raw * u_raw) : (u_floor + (1.0 - u_floor) * u_pow);
+    const double om = 1.0 - u_eff;
+    const double om2 = om * om;
+    const std::array<double, 5> p = {
+        u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
     std::array<double, 4> c_plate{};
     for (size_t q = 0; q < 4; ++q) {
       if (!bl.has_plate[q]) continue;
@@ -1217,12 +1217,24 @@ double CapTable3DModel::evalLayerCapFf(int32_t layer, double u_self, double s_be
         bl.has_plate[kBoth] ? c_plate[kBoth]
                             : (bl.has_plate[kBelow] ? c_below : (bl.has_plate[kAbove] ? c_above : c_open));
 
-    const double sb = std::clamp(s_below, 0.0, 1.0);
+    // Combine routed and background coverage without double counting their overlap.
+    const double sb_raw = std::clamp(s_below, 0.0, 1.0);
+    const double bg_below = std::clamp(params_.open_bg_shield_below, 0.0, 1.0);
+    const double sb = 1.0 - (1.0 - sb_raw) * (1.0 - bg_below);
     const bool can_shield_above = bl.has_plate[kAbove] || bl.has_plate[kBoth];
-    const double sa = can_shield_above ? std::clamp(s_above, 0.0, 1.0) : 0.0;
+    const double sa_raw = can_shield_above ? std::clamp(s_above, 0.0, 1.0) : 0.0;
+    const double bg_above = std::clamp(params_.open_bg_shield_above, 0.0, 1.0);
+    const double sa = can_shield_above ? (1.0 - (1.0 - sa_raw) * (1.0 - bg_above)) : 0.0;
     return (1.0 - sb) * (1.0 - sa) * c_open + sb * (1.0 - sa) * c_below +
            (1.0 - sb) * sa * c_above + sb * sa * c_both;
   }
+
+  const double u_eff = is_clock ? (u_raw * u_raw)
+                                : ((u_raw > 0.0) ? std::pow(u_raw, params_.signal_cluster_gamma)
+                                                 : 0.0);
+  const double om = 1.0 - u_eff;
+  const double om2 = om * om;
+  const std::array<double, 5> p = {u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
 
   double c_frg = 0.0;
   double c_cc = 0.0;

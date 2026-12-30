@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -144,6 +145,7 @@ struct UnifiedFlowConfig {
   // Optional additional late setup timing context for a bounded Post-GR pass.
   std::filesystem::path post_gr_setup_sdc_file;
   std::vector<std::string> post_gr_setup_lib_paths;
+  double post_gr_setup_temp_c = std::numeric_limits<double>::quiet_NaN();
   bool post_gr_setup_use_hold_rc = false;
   bool post_gr_setup_only = false;
   // Select once from measurements on the same routed design. Ties keep the extra view.

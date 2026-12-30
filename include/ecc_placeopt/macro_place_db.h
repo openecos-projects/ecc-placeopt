@@ -32,6 +32,8 @@ struct PlaceDB;
 struct PlaceDBTiming;
 }
 
+namespace ecc_placeopt_native { struct RoutingResourceSnapshot; }
+
 namespace ecc_placeopt {
 
 namespace ops {
@@ -145,6 +147,10 @@ class MacroPlaceDB {
   /// Returns true for orientations that vertically flip a cell (`y -> H - y`),
   /// i.e. `FS`/`FS_MX`/`MX` and `S`/`S_R180`/`R180`.
   static bool is_vertical_flip_orient(std::string_view orient);
+
+  /// Return no parity when the SDK cannot confirm the supplied row geometry.
+  static std::vector<uint8_t> validated_row_parity(
+      const python_interface::PlaceDB& db, const ecc_placeopt_native::RoutingResourceSnapshot& snap);
 
   // counts
   int32_t num_physical_nodes = 0;

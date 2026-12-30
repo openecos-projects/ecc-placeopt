@@ -59,11 +59,11 @@ namespace detail {
 
 /// Continuous scale-invariant cold-corner VT reserve (`WCL_m40` / `-40C` HVT temperature
 /// inversion protection): forbids downgrading VT (e.g. RVT/LVT -> HVT) on paths with less
-/// than `min(5% * clk_period, 500 ps)` of hot-corner slack headroom, even on setup-clean
+/// than `min(8% * clk_period, 750 ps)` of hot-corner slack headroom, even on setup-clean
 /// designs (`WNS >= 0`) where `failing_design == false`.
 inline float computeAreaRecoveryColdVtReserveS(float eff_clk_period_s) {
   if (!std::isfinite(eff_clk_period_s) || eff_clk_period_s <= 0.0f) return 0.0f;
-  return std::min(0.05f * eff_clk_period_s, 500.0e-12f);
+  return std::min(0.08f * eff_clk_period_s, 750.0e-12f);
 }
 
 /// Align AreaRecovery's slack floor to live unclamped `raw_setup_wns` (and non-ICG `reg2reg`

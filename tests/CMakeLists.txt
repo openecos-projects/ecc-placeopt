@@ -565,3 +565,11 @@ add_test(NAME gp_p0_fixes COMMAND test_gp_p0_fixes)
 add_test(NAME no_python_runtime_gp_p0_fixes
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_gp_p0_fixes>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_hfn_4096_rc_egr test_hfn_4096_rc_egr.cpp)
+target_link_libraries(test_hfn_4096_rc_egr PRIVATE ecc_placeopt_core)
+set_target_properties(test_hfn_4096_rc_egr PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME hfn_4096_rc_egr COMMAND test_hfn_4096_rc_egr)
+add_test(NAME no_python_runtime_hfn_4096_rc_egr
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_hfn_4096_rc_egr>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

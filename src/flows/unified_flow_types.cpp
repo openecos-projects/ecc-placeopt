@@ -673,6 +673,7 @@ EarlyExactEgrScope::EarlyExactEgrScope(ieco::EcoSession& session,
   rcfg.top_layer = cfg.max_route_layer;
   rcfg.route_clock_nets = route_clock_nets;
   rcfg.max_overflow_iters = std::min<uint32_t>(cfg.gr_max_overflow_iters, 3u);
+  rcfg.max_routable_signal_fanout = parasitics_.options().max_detailed_rc_fanout;
   if (cfg.gr_setup_use_lef_rc || !cfg.setup_layer_rc.empty() || !cfg.hold_layer_rc.empty()) {
     parasitics_.configureRoutingRc(rcfg);
   }

@@ -1306,9 +1306,171 @@ ieco::NetRcTree ParasiticEstimator::computeScaledPlacementRc(
   return rc;
 }
 
+bool ParasiticEstimator::isUltraHighFanoutNet(ieco::NetId net) const {
+  if (opts_.max_detailed_rc_fanout == 0) return false;
+  if (!design_.isAttached() || !design_.isNetAlive(net)) return false;
+  const auto pins = design_.netPins(net);
+  if (pins.size() <= opts_.max_detailed_rc_fanout) return false;
+  uint32_t alive = 0;
+  for (ieco::PinId pid : pins) {
+    if (design_.isPinAlive(pid) && ++alive > opts_.max_detailed_rc_fanout) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ieco::NetRcTree ParasiticEstimator::buildBoundedStarRcTree(ieco::NetId net,
+                                                           ieco::CornerMode corner,
+                                                           bool apply_spef_scale) const {
+  ieco::NetRcTree rc;
+  rc.net = net;
+  if (!design_.isAttached() || !design_.isNetAlive(net)) return rc;
+
+  const auto pins = design_.netPins(net);
+  if (pins.size() < 2) return rc;
+
+  ieco::PinId drv = design_.netDriverPin(net);
+  if (drv != ieco::kInvalidId && !design_.isPinAlive(drv)) {
+    drv = ieco::kInvalidId;
+  }
+
+  std::vector<std::pair<ieco::PinId, ieco::PointDbu>> sinks;
+  sinks.reserve(pins.size());
+  ieco::PointDbu drv_loc{0, 0};
+  int32_t min_x = std::numeric_limits<int32_t>::max();
+  int32_t min_y = std::numeric_limits<int32_t>::max();
+  int32_t max_x = std::numeric_limits<int32_t>::min();
+  int32_t max_y = std::numeric_limits<int32_t>::min();
+
+  for (ieco::PinId pid : pins) {
+    if (!design_.isPinAlive(pid)) continue;
+    const ieco::PointDbu loc = design_.pinLocation(pid);
+    min_x = std::min(min_x, loc.x);
+    min_y = std::min(min_y, loc.y);
+    max_x = std::max(max_x, loc.x);
+    max_y = std::max(max_y, loc.y);
+    if (drv == ieco::kInvalidId) {
+      drv = pid;
+      drv_loc = loc;
+    } else if (pid == drv) {
+      drv_loc = loc;
+    } else {
+      sinks.emplace_back(pid, loc);
+    }
+  }
+  if (drv == ieco::kInvalidId || sinks.empty()) return rc;
+
+  const double dbu = std::max(1.0, static_cast<double>(design_.dbuPerMicron()));
+  const double dbu_to_m = 1e-6 / dbu;
+  const double dx_m =
+      static_cast<double>(static_cast<int64_t>(max_x) - static_cast<int64_t>(min_x)) * dbu_to_m;
+  const double dy_m =
+      static_cast<double>(static_cast<int64_t>(max_y) - static_cast<int64_t>(min_y)) * dbu_to_m;
+  const double hpwl_m = std::max(0.0, dx_m + dy_m);
+  const double hub_x = 0.5 * (static_cast<double>(min_x) + static_cast<double>(max_x));
+  const double hub_y = 0.5 * (static_cast<double>(min_y) + static_cast<double>(max_y));
+
+  double r_per_m = 0.0;
+  double c_per_m = 0.0;
+  if (design_.isClockNet(net) && opts_.clock_res_ohm_per_m > 0.0 &&
+      opts_.clock_cap_f_per_m > 0.0) {
+    r_per_m = opts_.clock_res_ohm_per_m;
+    c_per_m = opts_.clock_cap_f_per_m;
+  } else if (corner == ieco::CornerMode::kEarly) {
+    r_per_m = effectiveEarlySignalResOhmPerM();
+    c_per_m = effectiveEarlySignalCapFPerM();
+  } else {
+    r_per_m = eff_sig_r_per_m_;
+    c_per_m = eff_sig_c_per_m_;
+  }
+  r_per_m = std::max(1e-6, r_per_m);
+  c_per_m = std::max(0.0, c_per_m);
+
+  if (apply_spef_scale) {
+    const auto scale = spefScaleForNet(net, corner);
+    if (scale.valid) {
+      r_per_m *= scale.r_scale;
+      c_per_m *= scale.c_scale;
+    }
+  }
+
+  // Depth-2 bounded star RC (driver -> hub -> sink_i): preserves physically accurate
+  // 2D rectilinear Steiner wire capacitance (HPWL + 0.76 * sqrt(S * dx * dy)) and
+  // realistic effective wire resistance in O(P) time with max RC depth = 2.
+  const double steiner_len_m =
+      hpwl_m + 0.76 * std::sqrt(static_cast<double>(sinks.size()) * dx_m * dy_m);
+  const double c_total = steiner_len_m * c_per_m;
+  const double drv_hub_m =
+      (std::abs(static_cast<double>(drv_loc.x) - hub_x) +
+       std::abs(static_cast<double>(drv_loc.y) - hub_y)) * dbu_to_m;
+  const double trunk_len_m =
+      (hpwl_m > 0.0) ? std::clamp(drv_hub_m, 0.25 * hpwl_m, 0.5 * hpwl_m) : 0.0;
+  const double r_trunk = std::max(1e-3, trunk_len_m * r_per_m);
+  const double c_trunk = 0.5 * c_total;
+  const double c_branch = (0.5 * c_total) / static_cast<double>(sinks.size());
+
+  const size_t n_nodes = 2u + sinks.size();
+  rc.node_pins.resize(n_nodes, ieco::kInvalidId);
+  rc.node_cap_f.assign(n_nodes, 0.0);
+  rc.node_pins[0] = drv;
+  rc.node_pins[1] = ieco::kInvalidId;
+
+  rc.segments.reserve(1u + sinks.size());
+  rc.segments.push_back({0u, 1u, r_trunk, c_trunk});
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    const uint32_t sink_node = static_cast<uint32_t>(2u + i);
+    rc.node_pins[sink_node] = sinks[i].first;
+    const double branch_len_m =
+        (std::abs(static_cast<double>(sinks[i].second.x) - hub_x) +
+         std::abs(static_cast<double>(sinks[i].second.y) - hub_y)) * dbu_to_m;
+    const double r_branch = std::max(1e-3, branch_len_m * r_per_m);
+    rc.segments.push_back({1u, sink_node, r_branch, c_branch});
+  }
+  return rc;
+}
+
+bool ParasiticEstimator::applyBoundedStarRc(ieco::NetId net, bool apply_spef_scale,
+                                            bool update_gr_source) {
+  ieco::NetRcTree rc_late =
+      buildBoundedStarRcTree(net, ieco::CornerMode::kLate, apply_spef_scale);
+  if (rc_late.segments.empty()) {
+    timing_.clearNetParasitics(net);
+    cached_net_rc_.erase(net);
+    cached_early_net_rc_.erase(net);
+    return false;
+  }
+  const auto scale = spef_scales_.find(net);
+  const bool split_spef =
+      apply_spef_scale && scale != spef_scales_.end() && scale->second.early.valid;
+  const bool need_split_early =
+      has_split_early_rc_ || has_split_early_gr_rc_ || split_spef || timing_.hasDualCorner();
+  if (need_split_early) {
+    ieco::NetRcTree rc_early =
+        buildBoundedStarRcTree(net, ieco::CornerMode::kEarly, apply_spef_scale);
+    const ieco::NetRcTree& eff_early = rc_early.segments.empty() ? rc_late : rc_early;
+    timing_.setNetRcTreeForCorner(ieco::CornerMode::kLate, rc_late);
+    timing_.setNetRcTreeForCorner(ieco::CornerMode::kEarly, eff_early);
+    cached_early_net_rc_[net] = eff_early;
+  } else {
+    timing_.setNetRcTree(rc_late);
+    cached_early_net_rc_.erase(net);
+  }
+  cached_net_rc_[net] = std::move(rc_late);
+  if (update_gr_source) {
+    src_ = ParasiticsSrc::kGlobalRouting;
+  } else if (src_ == ParasiticsSrc::kNone) {
+    src_ = ParasiticsSrc::kPlacement;
+  }
+  return true;
+}
+
 bool ParasiticEstimator::estimateNetPlacementRc(ieco::NetId net, bool apply_spef_scale) {
   if (!design_.isAttached() || !timing_.isAttached() || !design_.isNetAlive(net)) {
     return false;
+  }
+  if (!isSpefNet(net) && isUltraHighFanoutNet(net)) {
+    return applyBoundedStarRc(net, apply_spef_scale, /*update_gr_source=*/false);
   }
   const ieco::RouteTree3D rt = buildSteinerRoute(net);
   if (!rt.valid()) {
@@ -1406,6 +1568,9 @@ ieco::NetRcTree ParasiticEstimator::extractRouteTreeRc(const ieco::RouteTree3D& 
 bool ParasiticEstimator::applyGlobalRouteTreeRc(ieco::NetId net,
                                                 const ieco::RouteTree3D& gr_tree,
                                                 bool update_source) {
+  if (!isSpefNet(net) && isUltraHighFanoutNet(net)) {
+    return applyBoundedStarRc(net, /*apply_spef_scale=*/false, update_source);
+  }
   if (!gr_tree.valid()) return false;
   const auto& base_late_tbl =
       resolved_gr_layer_rc_.empty() ? resolved_layer_rc_ : resolved_gr_layer_rc_;
@@ -1545,6 +1710,9 @@ bool ParasiticEstimator::estimateNetGlobalRouteRc(ieco::NetId net) {
   if (resolved_gr_layer_rc_.empty()) {
     refreshTechnologyAndObstacles();
   }
+  if (!isSpefNet(net) && isUltraHighFanoutNet(net)) {
+    return applyBoundedStarRc(net, /*apply_spef_scale=*/false, /*update_gr_source=*/true);
+  }
   if (routing_ && routing_->isAttached()) {
     const ieco::RouteTree3D gr_tree = routing_->netRouteTree(net);
     if (gr_tree.valid()) {
@@ -1646,6 +1814,9 @@ bool ParasiticEstimator::estimateNetTrialGlobalRouteRc(ieco::NetId net) {
   }
   if (resolved_gr_layer_rc_.empty()) {
     refreshTechnologyAndObstacles();
+  }
+  if (!isSpefNet(net) && isUltraHighFanoutNet(net)) {
+    return applyBoundedStarRc(net, /*apply_spef_scale=*/true, /*update_gr_source=*/false);
   }
   if (routing_ && routing_->isAttached() && routing_->isUsingExactEgr()) {
     ieco::PinId cur_drv = ieco::kInvalidId;
@@ -1764,9 +1935,12 @@ void ParasiticEstimator::importSpefNetRc(ieco::NetId net, const ieco::NetRcTree&
 
   // Calibrate against the same unscaled placement model that an edited
   // net will use. Keep the two calibrations together through ECO rollback.
-  const auto route = buildSteinerRoute(net);
-  auto calibrate = [&](const ieco::NetRcTree& tree, const auto& table) {
-    const auto [base_r, base_c] = sumTreeRc(computeScaledPlacementRc(route, table, false));
+  const bool ultra_hfn = isUltraHighFanoutNet(net);
+  const auto route = ultra_hfn ? ieco::RouteTree3D{} : buildSteinerRoute(net);
+  auto calibrate = [&](const ieco::NetRcTree& tree, const auto& table, ieco::CornerMode corner) {
+    const auto base_tree = ultra_hfn ? buildBoundedStarRcTree(net, corner, false)
+                                     : computeScaledPlacementRc(route, table, false);
+    const auto [base_r, base_c] = sumTreeRc(base_tree);
     const auto [spef_r, spef_c] = sumTreeRc(tree);
     NetRcScaleFactor sf;
     sf.valid = true;
@@ -1779,13 +1953,14 @@ void ParasiticEstimator::importSpefNetRc(ieco::NetId net, const ieco::NetRcTree&
     return sf;
   };
   SpefScales scales;
-  scales.late = calibrate(spef_rc, resolved_layer_rc_);
+  scales.late = calibrate(spef_rc, resolved_layer_rc_, ieco::CornerMode::kLate);
   auto& late = cached_net_rc_[net];
   late = spef_rc;
   late.net = net;
   if (early_rc) {
     scales.early = calibrate(*early_rc, has_split_early_rc_ ? resolved_early_layer_rc_
-                                                            : resolved_layer_rc_);
+                                                            : resolved_layer_rc_,
+                             ieco::CornerMode::kEarly);
     auto& early = cached_early_net_rc_[net];
     early = *early_rc;
     early.net = net;
@@ -1961,12 +2136,16 @@ uint32_t ParasiticEstimator::loadSpefFile(const std::filesystem::path& spef_path
     // and preserve every measured tree, including a zero-wire net.
     if (late[i].net == ieco::kInvalidId) {
       ++late_missing;
-      late[i] = computeScaledPlacementRc(buildSteinerRoute(net), resolved_layer_rc_, false);
+      late[i] = isUltraHighFanoutNet(net)
+                    ? buildBoundedStarRcTree(net, ieco::CornerMode::kLate, false)
+                    : computeScaledPlacementRc(buildSteinerRoute(net), resolved_layer_rc_, false);
     }
     if (early[i].net == ieco::kInvalidId) {
       ++early_missing;
       const auto& table = has_split_early_rc_ ? resolved_early_layer_rc_ : resolved_layer_rc_;
-      early[i] = computeScaledPlacementRc(buildSteinerRoute(net), table, false);
+      early[i] = isUltraHighFanoutNet(net)
+                     ? buildBoundedStarRcTree(net, ieco::CornerMode::kEarly, false)
+                     : computeScaledPlacementRc(buildSteinerRoute(net), table, false);
     }
     importSpefNetRc(net, late[i], &early[i]);
     ++imported;

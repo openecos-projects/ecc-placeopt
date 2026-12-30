@@ -248,6 +248,10 @@ struct ParasiticEstimatorOptions {
   // Set both clock values to override the placement RC of clock nets.
   double clock_res_ohm_per_m = 0.0;
   double clock_cap_f_per_m = 0.0;
+  // Nets with alive pin count strictly greater than this threshold (and not SPEF-sourced)
+  // use an O(P) depth-2 bounded star/lumped RC network instead of deep Steiner/GR chains
+  // (0 = disabled). Nets at or below the threshold take the untouched original path.
+  uint32_t max_detailed_rc_fanout = 4096;
 };
 
 /// Pure geometry/track-occupancy lateral coupling capacitance multiplier for raw Tech LEF 3D GR
@@ -408,6 +412,10 @@ class ParasiticEstimator {
                                         std::vector<double>& pin_access_len) const;
   bool applyGlobalRouteTreeRc(ieco::NetId net, const ieco::RouteTree3D& gr_tree,
                               bool update_source);
+  bool isUltraHighFanoutNet(ieco::NetId net) const;
+  ieco::NetRcTree buildBoundedStarRcTree(ieco::NetId net, ieco::CornerMode corner,
+                                         bool apply_spef_scale) const;
+  bool applyBoundedStarRc(ieco::NetId net, bool apply_spef_scale, bool update_gr_source);
   ieco::NetRcTree computeScaledPlacementRc(const ieco::RouteTree3D& rt,
                                             std::span<const ieco::LayerRcEntry> base_table,
                                           bool apply_spef_scale,

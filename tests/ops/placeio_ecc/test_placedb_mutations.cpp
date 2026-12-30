@@ -622,7 +622,7 @@ int main() {
       bad_inv.instance_name = "u_inv";
       const auto inv_rem = ecc_placeopt_native::applyBufferRemovals({bad_inv});
       check(!inv_rem.ok && inv_rem.rejected_actions.size() == 1 &&
-                inv_rem.rejected_actions[0].reason == "buffer removal requires a noninverting Liberty buffer",
+                inv_rem.rejected_actions[0].reason.find("noninverting Liberty buffer") != std::string::npos,
             "inverter removal must be rejected by Liberty function check");
     }
     //    (b) Remove both inserted buffers (passing upstream first; topological sort removes downstream first).

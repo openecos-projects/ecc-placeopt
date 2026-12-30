@@ -597,3 +597,11 @@ add_test(NAME dp_mig_07_12 COMMAND test_dp_mig_07_12)
 add_test(NAME no_python_runtime_dp_mig_07_12
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_dp_mig_07_12>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
+add_executable(test_dp_mig_06 flows/test_dp_mig_06.cpp)
+target_link_libraries(test_dp_mig_06 PRIVATE ecc_placeopt_core)
+set_target_properties(test_dp_mig_06 PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME dp_mig_06 COMMAND test_dp_mig_06)
+add_test(NAME no_python_runtime_dp_mig_06
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_dp_mig_06>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)

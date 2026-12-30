@@ -3,11 +3,13 @@
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/ops/abacus_legalize/abacus_legalize.h>
 #include <ecc_placeopt/ops/detailed_place/detailed_place_op.h>
+#include <ecc_placeopt/ops/gpugr/gpugr.h>
 #include <ecc_placeopt/ops/greedy_legalize/greedy_legalize.h>
 #include <ecc_placeopt/ops/legality_check/legality_check.h>
 #include <ecc_placeopt/ops/macro_legalize/macro_legalize.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
 #include <ecc_placeopt/ops/macro_exclusion/row_gap_blockage.h>
+#include <ecc_placeopt/ops/routability/fast_egr_adapter.h>
 #include <ecc_placeopt/place_obj.h>
 #include <ecc_placeopt/runtime_profile.h>
 
@@ -3533,6 +3535,13 @@ PlacementLegalizer::Result PlacementLegalizer::run(PlaceOptConfig& cfg, MacroPla
       auto result = ml(pos.detach().clone(), pos);
       torch::NoGradGuard no_grad;
       pos.detach().copy_(result);
+    }
+    if ((cfg.routability.fast_egr_l_shape_flag && cfg.l_shape.l_shape_routability_flag)
+        || (cfg.routability.fast_egr_area_adjust_flag && cfg.routability.routability_opt_flag)) {
+      if (ops::has_active_idb_design()) {
+        ops::write_back_movable_lpos(pos, cfg, placedb);
+      }
+      ops::invalidate_fast_egr_sessions(placedb);
     }
     std::clog << "Macro legalization takes " << elapsed(tt) << " seconds\n";
     EvalMetrics metric(step++);

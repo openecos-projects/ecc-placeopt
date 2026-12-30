@@ -575,7 +575,8 @@ torch::Tensor track_overflow_source(const torch::Tensor& density_seg_area, const
 TrackRhoComponents compute_track_rho_components(
     const torch::Tensor& density_seg_area, const torch::Tensor& supply_original,
     const torch::Tensor& fix_usage, double bin_area,
-    const torch::Tensor& macro_source_map, bool physical_calibration_flag) {
+    const torch::Tensor& macro_source_map, bool physical_calibration_flag,
+    bool clamp_initial_density_to_capacity) {
   TrackRhoComponents out;
   auto seg_f32 = density_seg_area.to(torch::kFloat32);
   auto cap = supply_original.to(seg_f32.options()).clamp_min(0.0);
@@ -585,6 +586,9 @@ TrackRhoComponents compute_track_rho_components(
   torch::Tensor init_tracks, occ, residual, overflow, util;
   if (physical_calibration_flag) {
     init_tracks = torch::maximum(base_fix, macro_u);
+    if (clamp_initial_density_to_capacity) {
+      init_tracks = torch::minimum(init_tracks, cap);
+    }
     occ = init_tracks + seg_tracks;
     auto valid_cap = cap > 1.0e-3;
     auto safe_inv = torch::where(valid_cap, 1.0 / cap.clamp_min(1.0e-3), torch::zeros_like(cap));
@@ -593,6 +597,9 @@ TrackRhoComponents compute_track_rho_components(
     util = occ * safe_inv;
   } else {
     init_tracks = base_fix + macro_u;
+    if (clamp_initial_density_to_capacity) {
+      init_tracks = torch::minimum(init_tracks, cap);
+    }
     occ = init_tracks + seg_tracks;
     auto safe_cap = cap.clamp_min(1e-6);
     residual = (occ - cap) / safe_cap;

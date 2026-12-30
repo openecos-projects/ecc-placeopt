@@ -31,7 +31,15 @@ struct PlaceDataCollection;
 struct PlaceOpCollection;
 struct EvalMetrics;
 
+namespace ops { class LShapeElectricPotential; }
+
 namespace flows {
+
+/// Compute L-shape track overflow ratio from H/V segment density maps and
+/// density_op targets, clamping fixed initial usage to capacity when enabled.
+double compute_l_shape_overflow_ratio(const ops::LShapeElectricPotential& density_op,
+                                      const torch::Tensor& density_map_h,
+                                      const torch::Tensor& density_map_v);
 
 /// The L-shape state NonLinearPlace keeps across iterations.
 struct LShapeIterationContext {

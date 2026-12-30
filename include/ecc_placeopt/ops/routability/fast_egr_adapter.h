@@ -71,6 +71,20 @@ torch::Tensor project_xy_map(const torch::Tensor& map_xy,
 /// Sync route_num_bins_x/y for FastEGR area adjustment (returns true if changed).
 bool sync_route_grid_for_fast_egr(PlaceOptConfig& cfg, MacroPlaceDB& placedb);
 
+/// Collect sorted unique net IDs ignored by FastEGR (clock nets plus, when
+/// `max_net_degree > 0`, any net whose pin degree strictly exceeds `max_net_degree`).
+std::vector<int32_t> collect_fast_egr_ignored_net_ids(const MacroPlaceDB& placedb,
+                                                      int32_t max_net_degree = 0);
+
+/// Build per-pin mobility flags (1 for movable standard-cell pins, 0 for fixed
+/// macro / IO pins) for FastEGR external Steiner and pin-netlist refreshes.
+std::vector<uint8_t> build_fast_egr_pin_movable_mask(const MacroPlaceDB& placedb,
+                                                     int32_t num_pins);
+
+/// Invalidate cached FastEGR / ExactEGR sessions and congestion snapshots on
+/// `placedb` (e.g. after MacroLegalize updates movable macro coordinates).
+void invalidate_fast_egr_sessions(const MacroPlaceDB& placedb);
+
 /// Scenario 1: refresh Core-BBox persistent irt::FastEgrSession from live
 /// DreamPlace FLUTE Steiner edges and populate directional L-shape targets +
 /// hard L-directions.

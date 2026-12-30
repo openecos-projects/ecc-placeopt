@@ -419,7 +419,9 @@ void prepare_flute_topology(LShapeIterationContext& context, const torch::Tensor
   torch::NoGradGuard no_grad;
   auto pin_pos = (*context.op_collections.pin_pos_op)(pos).detach().cpu().contiguous();
   if (topo.topology_frozen()) {
-    topo(pin_pos);
+    auto [nx, ny] = topo(pin_pos);
+    topo.newx = std::move(nx);
+    topo.newy = std::move(ny);
   } else {
     topo.rebuild_tree(pin_pos, /*resolve_l_directions=*/false);
   }
@@ -588,20 +590,33 @@ void update_overflow(const PlaceOptConfig& cfg, PlaceObj& model, const torch::Te
   auto [density_map, density_map_h, density_map_v] =
       op.get_density_map(pos, *model.op_collections().steiner_topo_op, *model.op_collections().pin_pos_op);
   if (!density_map_h.defined() || !density_map_v.defined()) unsupported("L-shape overflow without H/V density maps");
-  const auto& t = op.density_op->targets;
-  const double bin_area = op.density_op->bin_size_x * op.density_op->bin_size_y;
-  auto occupancy_h = density_map_h / bin_area + t.fix_usage_map_h.clamp_min(0.0);
-  auto occupancy_v = density_map_v / bin_area + t.fix_usage_map_v.clamp_min(0.0);
-  auto overflow_h = (occupancy_h - t.supply_original_h).clamp_min(0.0);
-  auto overflow_v = (occupancy_v - t.supply_original_v).clamp_min(0.0);
-  const double overflow_ratio =
-      ((overflow_h.sum() + overflow_v.sum()) / (t.supply_original_h.sum() + t.supply_original_v.sum()).clamp_min(1e-12))
-          .item<double>();
+  const double overflow_ratio = compute_l_shape_overflow_ratio(*op.density_op, density_map_h, density_map_v);
   (void)cur_metric;
   update_overflow_target(cfg, model, overflow_ratio, ratio_max_override);
 }
 
 }  // namespace
+
+double compute_l_shape_overflow_ratio(const ops::LShapeElectricPotential& density_op,
+                                      const torch::Tensor& density_map_h,
+                                      const torch::Tensor& density_map_v) {
+  torch::NoGradGuard no_grad;
+  const auto& t = density_op.targets;
+  const double bin_area = density_op.bin_size_x * density_op.bin_size_y;
+  auto fix_h = t.fix_usage_map_h.clamp_min(0.0);
+  auto fix_v = t.fix_usage_map_v.clamp_min(0.0);
+  if (density_op.clamp_initial_density_to_capacity) {
+    fix_h = torch::minimum(fix_h, t.supply_original_h.clamp_min(0.0));
+    fix_v = torch::minimum(fix_v, t.supply_original_v.clamp_min(0.0));
+  }
+  auto occupancy_h = density_map_h / bin_area + fix_h;
+  auto occupancy_v = density_map_v / bin_area + fix_v;
+  auto overflow_h = (occupancy_h - t.supply_original_h).clamp_min(0.0);
+  auto overflow_v = (occupancy_v - t.supply_original_v).clamp_min(0.0);
+  return ((overflow_h.sum() + overflow_v.sum()) /
+          (t.supply_original_h.sum() + t.supply_original_v.sum()).clamp_min(1e-12))
+      .item<double>();
+}
 
 void record_l_shape_ggr_reference_state(PlaceObj& model, const MacroPlaceDB& placedb,
                                         const PlaceDataCollection& data, const torch::Tensor& pos,

@@ -17,9 +17,11 @@
 #include <ecc_placeopt/flows/star_tdp.h>
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/non_linear_place.h>
+#include <ecc_placeopt/ops/gpugr/gpugr.h>
 #include <ecc_placeopt/ops/legality_check/legality_check.h>
 #include <ecc_placeopt/ops/macro_legalize/macro_legalize.h>
 #include <ecc_placeopt/ops/pin_pos/pin_pos.h>
+#include <ecc_placeopt/ops/routability/fast_egr_adapter.h>
 
 #include <chrono>
 #include <iostream>
@@ -78,6 +80,13 @@ void NonLinearPlace::legalize_and_detailed_place(PlaceOptConfig& cfg, MacroPlace
       auto result = ml(pos.detach().clone(), pos);
       torch::NoGradGuard no_grad;
       pos.detach().copy_(result);
+    }
+    if ((cfg.routability.fast_egr_l_shape_flag && cfg.l_shape.l_shape_routability_flag)
+        || (cfg.routability.fast_egr_area_adjust_flag && cfg.routability.routability_opt_flag)) {
+      if (ops::has_active_idb_design()) {
+        ops::write_back_movable_lpos(pos, cfg, db);
+      }
+      ops::invalidate_fast_egr_sessions(db);
     }
     std::clog << "Macro legalization takes " << elapsed(tt) << " seconds\n";
     auto cur_metric = std::make_shared<EvalMetrics>(iteration);

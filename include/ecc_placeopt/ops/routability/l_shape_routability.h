@@ -55,7 +55,8 @@ struct TrackRhoComponents {
 TrackRhoComponents compute_track_rho_components(
     const torch::Tensor& density_seg_area, const torch::Tensor& supply_original,
     const torch::Tensor& fix_usage, double bin_area,
-    const torch::Tensor& macro_source_map = {}, bool physical_calibration_flag = false);
+    const torch::Tensor& macro_source_map = {}, bool physical_calibration_flag = false,
+    bool clamp_initial_density_to_capacity = false);
 
 /// LShapeSegmentOp: rectangles of the L-shaped Steiner edges.
 class LShapeSegmentOp {

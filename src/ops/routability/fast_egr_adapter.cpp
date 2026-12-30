@@ -223,63 +223,7 @@ std::string resolve_top_layer(const PlaceOptConfig& cfg) {
 }
 
 std::vector<int32_t> ignored_clock_net_ids(const MacroPlaceDB& placedb) {
-  std::set<int32_t> excluded;
-  if (!placedb.clock_net_names.empty()) {
-    const std::set<std::string> names(placedb.clock_net_names.begin(), placedb.clock_net_names.end());
-    for (int32_t net = 0; net < static_cast<int32_t>(placedb.net_names.size()); ++net) {
-      if (names.count(placedb.net_names[net])) excluded.insert(net);
-    }
-  }
-  if (placedb.timing) {
-    for (int32_t pin : placedb.timing->clock_pins.data) {
-      if (pin >= 0 && static_cast<size_t>(pin) < placedb.pin2net_map.size()) {
-        const int32_t net = placedb.pin2net_map[static_cast<size_t>(pin)];
-        if (net >= 0) excluded.insert(net);
-      }
-    }
-  }
-  return {excluded.begin(), excluded.end()};
-}
-
-void extract_movable_lpos_dbu(const torch::Tensor& pos, const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-                              std::vector<float>& out_x, std::vector<float>& out_y) {
-  const int64_t nm = placedb.num_movable_nodes();
-  const int64_t num_nodes = placedb.num_nodes();
-  auto p = pos.detach().to(torch::kCPU, torch::kFloat32).contiguous();
-  const float* data = p.data_ptr<float>();
-  const double left_pad = left_cell_padding_offset(cfg);
-  const auto [unscale, shift] = coordinate_transform(cfg);
-  const float unscale_f = static_cast<float>(unscale);
-  const float sx = static_cast<float>(shift[0]);
-  const float sy = static_cast<float>(shift[1]);
-
-  out_x.resize(static_cast<size_t>(nm));
-  out_y.resize(static_cast<size_t>(nm));
-  torch::Tensor dx, dy;
-  if (placedb.cooptimization_geometry) {
-    const auto& g = *placedb.cooptimization_geometry;
-    dx = ((g.geom.node_size_x.slice(0, 0, nm) - g.geom.original_node_size_x.slice(0, 0, nm)) * 0.5)
-             .detach()
-             .to(torch::kCPU, torch::kFloat32)
-             .contiguous();
-    dy = ((g.geom.node_size_y.slice(0, 0, nm) - g.geom.original_node_size_y.slice(0, 0, nm)) * 0.5)
-             .detach()
-             .to(torch::kCPU, torch::kFloat32)
-             .contiguous();
-  }
-  const float* dx_p = dx.defined() ? dx.data_ptr<float>() : nullptr;
-  const float* dy_p = dy.defined() ? dy.data_ptr<float>() : nullptr;
-  for (int64_t i = 0; i < nm; ++i) {
-    float xi = data[i];
-    float yi = data[num_nodes + i];
-    if (dx_p) {
-      xi += dx_p[i];
-      yi += dy_p[i];
-    }
-    if (left_pad > 0.0) xi += static_cast<float>(left_pad);
-    out_x[static_cast<size_t>(i)] = xi * unscale_f + sx;
-    out_y[static_cast<size_t>(i)] = yi * unscale_f + sy;
-  }
+  return collect_fast_egr_ignored_net_ids(placedb, /*max_net_degree=*/0);
 }
 
 uint64_t compute_node_size_hash(const MacroPlaceDB& placedb, const torch::Tensor& live_sx,
@@ -549,6 +493,64 @@ bool sync_route_grid_for_fast_egr(PlaceOptConfig& cfg, MacroPlaceDB& placedb) {
   return changed;
 }
 
+std::vector<int32_t> collect_fast_egr_ignored_net_ids(const MacroPlaceDB& placedb,
+                                                      int32_t max_net_degree) {
+  std::set<int32_t> excluded;
+  if (!placedb.clock_net_names.empty()) {
+    const std::set<std::string> names(placedb.clock_net_names.begin(), placedb.clock_net_names.end());
+    for (int32_t net = 0; net < static_cast<int32_t>(placedb.net_names.size()); ++net) {
+      if (names.count(placedb.net_names[static_cast<size_t>(net)])) excluded.insert(net);
+    }
+  }
+  if (placedb.timing) {
+    for (int32_t pin : placedb.timing->clock_pins.data) {
+      if (pin >= 0 && static_cast<size_t>(pin) < placedb.pin2net_map.size()) {
+        const int32_t net = placedb.pin2net_map[static_cast<size_t>(pin)];
+        if (net >= 0) excluded.insert(net);
+      }
+    }
+  }
+  if (max_net_degree > 0 && placedb.flat_net2pin_start_map.size() > 1) {
+    const int32_t num_nets = static_cast<int32_t>(placedb.flat_net2pin_start_map.size() - 1);
+    for (int32_t net = 0; net < num_nets; ++net) {
+      const int32_t deg = placedb.flat_net2pin_start_map[static_cast<size_t>(net + 1)] -
+                          placedb.flat_net2pin_start_map[static_cast<size_t>(net)];
+      if (deg > max_net_degree) excluded.insert(net);
+    }
+  }
+  return {excluded.begin(), excluded.end()};
+}
+
+std::vector<uint8_t> build_fast_egr_pin_movable_mask(const MacroPlaceDB& placedb,
+                                                     int32_t num_pins) {
+  std::vector<uint8_t> pin_movable;
+  if (num_pins <= 0 || static_cast<int32_t>(placedb.pin2node_map.size()) < num_pins) {
+    return pin_movable;
+  }
+  const int32_t nm = std::max<int32_t>(0, placedb.num_movable_nodes());
+  pin_movable.resize(static_cast<size_t>(num_pins));
+  for (int32_t i = 0; i < num_pins; ++i) {
+    const int32_t node = placedb.pin2node_map[static_cast<size_t>(i)];
+    pin_movable[static_cast<size_t>(i)] = (node >= 0 && node < nm) ? 1 : 0;
+  }
+  return pin_movable;
+}
+
+void invalidate_fast_egr_sessions(const MacroPlaceDB& placedb) {
+  if (!placedb.fast_egr_state) return;
+  auto& st = *placedb.fast_egr_state;
+  st.l_shape_session.reset();
+  st.has_l_shape_key = false;
+  st.area_adjust_session.reset();
+  st.has_area_adjust_key = false;
+  st.has_node_size_sig = false;
+  st.node_size_sig = 0;
+  st.last_pos = torch::Tensor();
+  st.star_egr_cache.initialized = false;
+  st.star_egr_cache.available = false;
+  st.last_exact_egr_congestion = ExactEgrCongestionSnapshot{};
+}
+
 FastEgrLShapeOutput prepare_fast_egr_l_shape_inputs(
     const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
     const torch::Tensor& live_node_size_x, const torch::Tensor& live_node_size_y,
@@ -559,10 +561,9 @@ FastEgrLShapeOutput prepare_fast_egr_l_shape_inputs(
   auto& session = get_or_create_l_shape_session(cfg, placedb, nx, ny);
   auto& st = get_adapter_state(placedb);
 
-  std::vector<float> node_x, node_y;
-  extract_movable_lpos_dbu(pos, cfg, placedb, node_x, node_y);
   auto ext = extract_steiner_topology(cfg, placedb, steiner_topo_op);
-  auto ignored = ignored_clock_net_ids(placedb);
+  auto ignored = collect_fast_egr_ignored_net_ids(placedb, /*max_net_degree=*/0);
+  auto pin_movable = build_fast_egr_pin_movable_mask(placedb, ext.num_real_pins);
 
   const uint64_t sig = compute_node_size_hash(placedb, live_node_size_x, live_node_size_y);
   const bool size_changed = st.has_node_size_sig && (sig != st.node_size_sig);
@@ -579,8 +580,9 @@ FastEgrLShapeOutput prepare_fast_egr_l_shape_inputs(
   ext_in.num_real_pins = ext.num_real_pins;
   ext_in.ignored_net_ids = ignored.empty() ? nullptr : ignored.data();
   ext_in.num_ignored_nets = static_cast<int32_t>(ignored.size());
+  ext_in.pin_movable = pin_movable.empty() ? nullptr : pin_movable.data();
 
-  const auto res = session.refresh(node_x.data(), node_y.data(), static_cast<int32_t>(node_x.size()), &ext_in, rcfg);
+  const auto res = session.refresh(nullptr, nullptr, 0, &ext_in, rcfg);
   st.node_size_sig = sig;
   st.has_node_size_sig = true;
   st.last_pos = pos.detach();
@@ -668,22 +670,11 @@ torch::Tensor resolve_fast_egr_l_directions(
   const int32_t nx = static_cast<int32_t>(cfg.geometry.num_bins_x > 0 ? cfg.geometry.num_bins_x : placedb.num_bins_x);
   const int32_t ny = static_cast<int32_t>(cfg.geometry.num_bins_y > 0 ? cfg.geometry.num_bins_y : placedb.num_bins_y);
   auto& session = get_or_create_l_shape_session(cfg, placedb, nx, ny);
-  auto& st = get_adapter_state(placedb);
 
   auto ext = extract_steiner_topology(cfg, placedb, steiner_topo_op);
-  auto ignored = ignored_clock_net_ids(placedb);
+  auto ignored = collect_fast_egr_ignored_net_ids(placedb, /*max_net_degree=*/0);
+  auto pin_movable = build_fast_egr_pin_movable_mask(placedb, ext.num_real_pins);
   const auto rcfg = make_l_shape_refresh_config(/*reset_history=*/false, /*update_history=*/false);
-
-  std::vector<float> node_x, node_y;
-  const float* nxp = nullptr;
-  const float* nyp = nullptr;
-  int32_t nmov = 0;
-  if (st.last_pos.defined() && st.last_pos.numel() > 0) {
-    extract_movable_lpos_dbu(st.last_pos, cfg, placedb, node_x, node_y);
-    nxp = node_x.data();
-    nyp = node_y.data();
-    nmov = static_cast<int32_t>(node_x.size());
-  }
 
   irt::FastEgrExternalSteinerInput ext_in;
   ext_in.newx = ext.sx.data();
@@ -696,8 +687,9 @@ torch::Tensor resolve_fast_egr_l_directions(
   ext_in.num_real_pins = ext.num_real_pins;
   ext_in.ignored_net_ids = ignored.empty() ? nullptr : ignored.data();
   ext_in.num_ignored_nets = static_cast<int32_t>(ignored.size());
+  ext_in.pin_movable = pin_movable.empty() ? nullptr : pin_movable.data();
 
-  const auto res = session.refresh(nxp, nyp, nmov, &ext_in, rcfg);
+  const auto res = session.refresh(nullptr, nullptr, 0, &ext_in, rcfg);
   auto dirs = torch::empty({static_cast<int64_t>(res.hard_l_dir.size())}, torch::kInt32);
   if (!res.hard_l_dir.empty()) {
     int32_t* dst = dirs.data_ptr<int32_t>();
@@ -749,17 +741,12 @@ torch::Tensor forward_fast_egr_area_adjust(
     pin_y[static_cast<size_t>(i)] = pp[num_pins + i] * unscale_f + shy;
   }
 
-  std::vector<uint8_t> pin_movable;
-  const int32_t nm = static_cast<int32_t>(placedb.num_movable_nodes());
-  if (static_cast<int32_t>(placedb.pin2node_map.size()) >= num_pins) {
-    pin_movable.resize(static_cast<size_t>(num_pins));
-    for (int32_t i = 0; i < num_pins; ++i) {
-      pin_movable[static_cast<size_t>(i)] = (placedb.pin2node_map[static_cast<size_t>(i)] < nm) ? 1 : 0;
-    }
-  }
+  auto pin_movable = build_fast_egr_pin_movable_mask(placedb, num_pins);
 
-  // Keep high-fanout signals for FastEGR's large-net MST. Only exclude clocks.
-  auto ignored = ignored_clock_net_ids(placedb);
+  // Filter clock nets and high-degree (>100 pin) non-clock nets from 2D FastEGR
+  // area adjustment so giant unbuffered nets do not dominate inflation maps.
+  constexpr int32_t kFastEgrAreaAdjustIgnoreNetDegree = 100;
+  auto ignored = collect_fast_egr_ignored_net_ids(placedb, kFastEgrAreaAdjustIgnoreNetDegree);
   irt::FastEgrExternalPinNetlistInput pin_in;
   pin_in.pin_x = pin_x.data();
   pin_in.pin_y = pin_y.data();
@@ -774,12 +761,15 @@ torch::Tensor forward_fast_egr_area_adjust(
   pin_in.num_ignored_nets = static_cast<int32_t>(ignored.size());
   pin_in.pin_movable = pin_movable.empty() ? nullptr : pin_movable.data();
 
-  irt::FastEgrRefreshConfig rc = make_l_shape_refresh_config(/*reset_history=*/true, /*update_history=*/false);
+  irt::FastEgrRefreshConfig rc;
   rc.enable_soft_z = true;
-  rc.compute_inflation_map = true;
+  rc.reset_history = true;
+  rc.update_history = false;
+  rc.return_topology = false;
   rc.return_soft_l_prob = false;
   rc.return_hard_l_dir = false;
-  rc.num_iters = 3;
+  rc.compute_inflation_map = true;
+  // Leave rc.num_iters unset so FastEgrRefreshConfig resolves to kFastEgrDefaultSoftZIters (5).
 
   const auto res = session.refresh(nullptr, nullptr, 0, nullptr, rc, &pin_in);
   const auto& sgrid = session.get_grid();
@@ -811,7 +801,8 @@ torch::Tensor forward_fast_egr_area_adjust(
             << " v_util_max/top1=" << res.v_util_max << "/" << res.v_util_top1pct
             << " overflow_nets=" << res.num_overflow_nets
             << " est_shorts=" << res.est_shorts
-            << " macro_detours=" << res.macro_detour_edge_count
+            << " soft_z=" << res.soft_z_edge_count
+            << " macro_z=" << res.macro_detour_edge_count
             << " elapsed_ms=" << res.elapsed_ms << "\n";
   return utilization;
 }

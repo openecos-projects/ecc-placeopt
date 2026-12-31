@@ -14,6 +14,7 @@
 #include "ecc_placeopt/analysis/critical_cone_graph.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
@@ -107,24 +108,6 @@ void recordWaveCapLedger(const std::vector<std::pair<ieco::NetId, float>>& cap_d
       wave.pending_net_cap_delta[nid] += dcap;
     }
   }
-}
-
-bool isProtectedClockComb(const ieco::DesignView& design, const ieco::TimingView& timing,
-                          ieco::InstId inst) {
-  if (design.isInstSequential(inst)) return false;
-  const std::string_view iname = design.instName(inst);
-  if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
-  if (timing.isMasterClockGating(design.instMaster(inst))) return false;
-  for (ieco::PinId p : design.instPins(inst)) {
-    if (!design.isPinAlive(p)) continue;
-    if (timing.isClockPin(p)) return true;
-    const ieco::NetId n = design.pinNet(p);
-    if (n != ieco::kInvalidId && design.isNetAlive(n) &&
-        (design.isClockNet(n) || timing.isClockNet(n))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 bool isInstNetDisjointFromWave(const ieco::DesignView& design, const ieco::TimingView& timing,
@@ -271,7 +254,7 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
       if (perm.empty() && e.pin_a != ieco::kInvalidId && e.pin_b != ieco::kInvalidId) {
         perm.setSingle(e.pin_a, e.pin_b);
       }
-      if (perm.empty()) continue;
+      if (perm.empty() || perm.pair_count > perm.pairs.size()) continue;
       for (uint8_t pi = 0; pi < perm.pair_count; ++pi) {
         const ieco::PinId pa = perm.pairs[pi].first;
         const ieco::PinId pb = perm.pairs[pi].second;
@@ -279,7 +262,7 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
         if (pb != ieco::kInvalidId && design.isPinAlive(pb)) snapshotNetOnce(design.pinNet(pb));
       }
       std::vector<ieco::NetId> perm_swapped;
-      if (detail::applyPinPermutationAtomic(design, e.inst, perm, &perm_swapped)) {
+      if (detail::applyPinPermutationAtomic(design, timing, e.inst, perm, &perm_swapped)) {
         for (ieco::NetId sn : perm_swapped) swapped_nets.insert(sn);
         drv_tracker.bindInstConeToEdit(design, timing, e.inst, edit_idx,
                                        /*include_one_hop_ripple=*/true);
@@ -289,11 +272,21 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
     }
 
     const ieco::MasterId cur_m = design.instMaster(e.inst);
-    if (e.target_master == ieco::kInvalidId || e.target_master == cur_m) continue;
+    // Recheck the live family on every retry, including equivalent endpoint FFs.
+    if (e.target_master == ieco::kInvalidId || e.target_master >= design.numMasters() ||
+        e.target_master == cur_m || design.isInstFixed(e.inst) || design.isInstDontTouch(e.inst) ||
+        detail::isProtectedClockComb(design, timing, e.inst) ||
+        design.isDontUseMaster(e.target_master) || timing.isMasterMacro(cur_m) ||
+        timing.isMasterMacro(e.target_master) || timing.isMasterThreeState(cur_m) ||
+        timing.isMasterThreeState(e.target_master) || timing.isMasterClockGating(cur_m) ||
+        timing.isMasterClockGating(e.target_master)) continue;
     const auto cs = design.masterSize(cur_m);
     const auto ns = design.masterSize(e.target_master);
+    if (ns.h != cs.h) continue;
+    const auto equiv = timing.equivMasters(cur_m);
+    if (std::find(equiv.begin(), equiv.end(), e.target_master) == equiv.end()) continue;
     if (zero_displacement_only) {
-      if (ns.w > cs.w || ns.h != cs.h) continue;
+      if (ns.w > cs.w) continue;
     } else if (abacus && ns.w > cs.w && abacus->averageSubrowUtilization() >= max_utilization) {
       continue;
     }
@@ -622,7 +615,7 @@ std::vector<detail::VgDriver> buildVgDriverQueue(
   const float width = std::max({scale.noiseFloor(), 2.0f * scale.d_fo4, 1e-15f});
   for (const auto& ci : cone.insts()) {
     if (ci.slack_bucket > 1 || !design.isInstAlive(ci.inst) ||
-        design.isInstProtected(ci.inst) || isProtectedClockComb(design, timing, ci.inst))
+        design.isInstProtected(ci.inst) || detail::isProtectedClockComb(design, timing, ci.inst))
       continue;
     for (uint32_t idx : ci.out_pin_indices) {
       const auto& nd = cone.nodes()[idx];
@@ -963,7 +956,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           for (const auto* ci : p0_order) {
             const ieco::InstId inst = ci->inst;
             if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-                isProtectedClockComb(design, timing, inst)) {
+                detail::isProtectedClockComb(design, timing, inst)) {
               continue;
             }
             if (timing.isMasterBuffer(design.instMaster(inst))) {
@@ -1019,7 +1012,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               const auto* ci = unbuf_queue[qi];
               const ieco::InstId inst = ci->inst;
               if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-                  isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0 ||
+                  detail::isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0 ||
                   !timing.isMasterBuffer(design.instMaster(inst))) {
                 continue;
               }
@@ -1113,7 +1106,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           if (total_commits >= opts.max_commits) break;
           const ieco::InstId inst = ci->inst;
           if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-              isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
+              detail::isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
             continue;
           }
 
@@ -1357,7 +1350,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           for (const auto& ci : cone.insts()) {
             if (skip_set.count(ci.inst) == 0 && verify_seen.count(ci.inst) == 0 &&
                 design.isInstAlive(ci.inst) && !design.isInstProtected(ci.inst) &&
-                !isProtectedClockComb(design, timing, ci.inst)) {
+                !detail::isProtectedClockComb(design, timing, ci.inst)) {
               backfill.push_back(&ci);
             }
           }
@@ -1796,7 +1789,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               if (ci.slack_bucket > 1u) continue;
               const ieco::InstId inst = ci.inst;
               if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-                  isProtectedClockComb(design, timing, inst)) {
+                  detail::isProtectedClockComb(design, timing, inst)) {
                 continue;
               }
               if (ci.worst_out_pin == ieco::kInvalidId || !design.isPinAlive(ci.worst_out_pin)) {
@@ -1991,7 +1984,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             const auto& ci = *bi.info;
             const ieco::InstId inst = ci.inst;
             if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-                isProtectedClockComb(design, timing, inst)) {
+                detail::isProtectedClockComb(design, timing, inst)) {
               continue;
             }
             if (design.isInstSequential(inst)) continue;
@@ -2637,6 +2630,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           const ieco::InstId ep_ff = design.pinInst(pe.endpoint_pin);
           if (ep_ff != ieco::kInvalidId && design.isInstAlive(ep_ff) &&
               !design.isInstProtected(ep_ff) && design.isInstSequential(ep_ff) &&
+              !timing.isMasterClockGating(design.instMaster(ep_ff)) &&
               seen_ep_ffs.insert(ep_ff).second) {
             ep_ff_queue.emplace_back(ep_ff, pe.endpoint_pin);
           }
@@ -2645,7 +2639,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           if (!design.isPinAlive(p)) continue;
           const ieco::InstId inst = design.pinInst(p);
           if (inst == ieco::kInvalidId || !design.isInstAlive(inst) ||
-              design.isInstProtected(inst) || isProtectedClockComb(design, timing, inst) ||
+              design.isInstProtected(inst) || detail::isProtectedClockComb(design, timing, inst) ||
               !seen_path_insts.insert(inst).second) {
             continue;
           }
@@ -2799,7 +2793,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
           if (inst != ieco::kInvalidId && visited_insts.insert(inst).second &&
               design.isInstAlive(inst) && !design.isInstProtected(inst) &&
-              !isProtectedClockComb(design, timing, inst)) {
+              !detail::isProtectedClockComb(design, timing, inst)) {
             const ieco::MasterId mid = design.instMaster(inst);
             // 1a. Fast in-cone buffer dissolve (unbuf) BEFORE upsizing redundant buffers!
             if (opts.allow_unbuffer && timing.isMasterBuffer(mid)) {
@@ -3122,7 +3116,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     for (ieco::PinId p : pe.path_pins) {
       if (!design.isPinAlive(p)) continue;
       const ieco::InstId inst = design.pinInst(p);
-      if (inst != ieco::kInvalidId && !isProtectedClockComb(design, timing, inst) &&
+      if (inst != ieco::kInvalidId && !detail::isProtectedClockComb(design, timing, inst) &&
           tried.insert(inst).second) {
         if (is_r2r_path) queue.push_back(inst);
         else non_r2r_queue.push_back(inst);
@@ -3141,7 +3135,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
                                 timing.pinSlew(dp, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
     if ((max_cap > 0.0f && cap > max_cap) || (max_slew > 0.0f && slew > max_slew)) {
       const ieco::InstId di = design.pinInst(dp);
-      if (di != ieco::kInvalidId && !isProtectedClockComb(design, timing, di) &&
+      if (di != ieco::kInvalidId && !detail::isProtectedClockComb(design, timing, di) &&
           tried.insert(di).second) {
         queue.push_back(di);
       }
@@ -3479,7 +3473,7 @@ ForwardSlewResult runForwardSlewPass(analysis::LocalConeEvaluator& eval,
         }
         if (!design.isInstAlive(drv_inst) || design.isInstFixed(drv_inst) ||
             design.isInstProtected(drv_inst) || design.isInstDontTouch(drv_inst) ||
-            isProtectedClockComb(design, timing, drv_inst)) {
+            detail::isProtectedClockComb(design, timing, drv_inst)) {
           continue;
         }
         const ieco::MasterId cur_mid = design.instMaster(drv_inst);
@@ -3574,7 +3568,7 @@ ForwardSlewResult runForwardSlewPass(analysis::LocalConeEvaluator& eval,
             if (ld_inst == ieco::kInvalidId || ld_inst == drv_inst || !design.isInstAlive(ld_inst) ||
                 design.isInstFixed(ld_inst) || design.isInstProtected(ld_inst) ||
                 design.isInstDontTouch(ld_inst) || design.isInstSequential(ld_inst) ||
-                isProtectedClockComb(design, timing, ld_inst)) {
+                detail::isProtectedClockComb(design, timing, ld_inst)) {
               continue;
             }
             if (!isInstNetDisjointFromWave(design, timing, ld_inst, false, true, wave)) continue;

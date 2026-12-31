@@ -362,6 +362,10 @@ bool buildPhyAigFromCone(const ieco::DesignView& design, const ieco::TimingView&
       return false;
     }
     const ieco::MasterId mid = design.instMaster(iid);
+    if (timing.isMasterMacro(mid)) {
+      if (err_out) *err_out = "Liberty macro in ExtractedCone";
+      return false;
+    }
     if (timing.isMasterThreeState(mid)) {
       if (err_out) *err_out = "tri-state master in ExtractedCone";
       return false;
@@ -624,6 +628,10 @@ bool buildPhyAigFromMappedCone(const ieco::DesignView& design, const ieco::Timin
 
   for (size_t idx = 0; idx < seed_mapped.nodes.size(); ++idx) {
     const auto& mn = seed_mapped.nodes[idx];
+    if (timing.isMasterMacro(mn.master)) {
+      if (err_out) *err_out = "Liberty macro in seed MappedCone";
+      return false;
+    }
     const float gx = static_cast<float>(mn.location.x * inv_dbu);
     const float gy = static_cast<float>(mn.location.y * inv_dbu);
     const auto rpn = timing.masterOutputFunction(mn.master, mn.output_port_name);

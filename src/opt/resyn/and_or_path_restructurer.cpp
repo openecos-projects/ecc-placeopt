@@ -543,10 +543,7 @@ bool isSingleOutputCombGate(const ieco::DesignView& design, const ieco::TimingVi
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
   const ieco::MasterId mid = design.instMaster(inst);
   if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) return false;
-  if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-      timing.isMasterThreeState(mid)) {
-    return false;
-  }
+  if (!abc_bridge::isResynthesisMaster(timing, mid)) return false;
   if (abc_bridge::isProtectedHfnRepeater(design, timing, inst, /*protect_inv=*/true,
                                          /*protect_buf=*/true)) {
     return false;
@@ -601,10 +598,7 @@ bool isSingleOutputCombOrRepeaterDriver(const ieco::DesignView& design,
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
   const ieco::MasterId mid = design.instMaster(inst);
   if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) return false;
-  if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-      timing.isMasterThreeState(mid)) {
-    return false;
-  }
+  if (!abc_bridge::isResynthesisMaster(timing, mid)) return false;
   out_is_hfn_repeater = abc_bridge::isProtectedHfnRepeater(design, timing, inst,
                                                            /*protect_inv=*/true,
                                                            /*protect_buf=*/true);
@@ -1101,10 +1095,7 @@ struct TreeMapperLibrary {
     const uint32_t nm = design.numMasters();
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid) || design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
       const auto* ci = candidates.info(mid);
       if (!ci || ci->is_delay_cell || !ci->has_truth_table || ci->output_term.empty()) continue;
       if (ci->num_inputs < 1 || ci->num_inputs > 4) continue;
@@ -4658,10 +4649,7 @@ struct Xor2DriveCatalog {
     const uint32_t nm = design.numMasters();
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid) || design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
       const auto* ci = candidates.info(mid);
       if (!ci || !ci->has_truth_table || ci->is_delay_cell || ci->num_inputs != 2u ||
           ci->sorted_input_terms.size() != 2u || ci->output_term.empty()) {
@@ -5094,10 +5082,7 @@ struct MuxInvCatalog {
     const uint32_t nm = design.numMasters();
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid) || design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
       const auto* ci = candidates.info(mid);
       if (!ci || !ci->has_truth_table || ci->is_delay_cell || ci->output_term.empty()) continue;
 
@@ -6273,7 +6258,8 @@ BatchedLowStackResult runBatchedLowStackDecomposer(analysis::LocalConeEvaluator&
               break;
             }
           } else if (c.kind == BatchOpKind::kClone) {
-            bool loads_ok = !c.clone_loads.empty();
+            bool loads_ok = !c.clone_loads.empty() && design.isInstAlive(c.inst) &&
+                            !timing.isMasterMacro(design.instMaster(c.inst));
             for (ieco::PinId lp : c.clone_loads) {
               if (!design.isPinAlive(lp) || design.pinNet(lp) != c.out_net) {
                 loads_ok = false;

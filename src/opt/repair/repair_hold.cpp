@@ -38,6 +38,37 @@ float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
 
 namespace {
 
+// A representative net driver is insufficient for deciding whether a split is safe.
+bool isSafeHoldBufferNet(const ieco::DesignView& dv, const ieco::TimingView& tv,
+                         ieco::NetId nid, ieco::PinId* out_drv = nullptr) {
+  if (nid == ieco::kInvalidId || !dv.isNetAlive(nid) || dv.isClockNet(nid) ||
+      tv.isClockNet(nid)) {
+    return false;
+  }
+  ieco::PinId drv = ieco::kInvalidId;
+  for (ieco::PinId p : dv.netPins(nid)) {
+    if (!dv.isPinAlive(p)) continue;
+    const auto dir = dv.pinDir(p);
+    if (dir == ieco::PinDir::kInout || tv.isPinThreeState(p)) return false;
+    const bool is_drv = dv.pinIsIoPort(p) ? dir == ieco::PinDir::kInput
+                                         : dir == ieco::PinDir::kOutput;
+    if (!is_drv) continue;
+    if (drv != ieco::kInvalidId) return false;
+    drv = p;
+  }
+  if (drv == ieco::kInvalidId) return false;
+  if (out_drv) *out_drv = drv;
+  return true;
+}
+
+bool isSafeHoldBufferSink(const ieco::DesignView& dv, const ieco::TimingView& tv,
+                          ieco::NetId nid, ieco::PinId pin) {
+  if (pin == ieco::kInvalidId || !dv.isPinAlive(pin) || dv.pinNet(pin) != nid) return false;
+  const auto dir = dv.pinDir(pin);
+  if (dir == ieco::PinDir::kInout || tv.isPinThreeState(pin) || tv.isClockPin(pin)) return false;
+  return dv.pinIsIoPort(pin) ? dir == ieco::PinDir::kOutput : dir == ieco::PinDir::kInput;
+}
+
 struct BufferChar {
   ieco::MasterId mid = ieco::kInvalidId;
   std::string in_term;
@@ -473,7 +504,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
       tv.updateIncremental();
 
       auto measureReplay = [&](const ZaChunkEdit& e) {
-        const float hold = tv.pinWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
+        const float hold = tv.endpointWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
         const auto md = tv.globalMetricsDetailed();
         return detail::HoldReplayBaseline{
             hold, std::isfinite(md.raw_hold_wns) ? md.raw_hold_wns : md.metrics.hold_wns,
@@ -499,7 +530,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         if (!sub_eval.validFullHoldTrial() || !checkGlobalGuard(cur_tier, cur_floor, 1.0e-12f)) {
           return reject();
         }
-        const float after_hold = tv.pinWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
+        const float after_hold = tv.endpointWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
         if (!detail::holdReplayEditAccepted(live, after_hold, sub_eval.raw_hold_wns)) return reject();
         if (sub_eval.global_hold_wns < std::min(live.global_hold, 0.0f) - 1e-12f) return reject();
         sub_trial.commit();
@@ -551,14 +582,14 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
             dv.pinDir(p) != ieco::PinDir::kOutput) {
           continue;
         }
-        float ep_hold_now = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+        float ep_hold_now = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
         if (!std::isfinite(ep_hold_now) || ep_hold_now >= target_h) break;
         if (!tried.insert(inst).second) continue;
         auto tier = swapTier(ep_hold_now);
         // Keep the optional chunk baseline independent of any mandatory spend.
         if (chunk_swaps && tier != chunk_tier) {
           if (!flushChunkGuard()) break;
-          ep_hold_now = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+          ep_hold_now = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           if (!std::isfinite(ep_hold_now) || ep_hold_now >= target_h) break;
           tier = swapTier(ep_hold_now);
         }
@@ -788,7 +819,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
           }
           if (after.global_hold_wns < base.global_hold_wns - 1e-12f) return false;
 
-          after_ep_hold = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+          after_ep_hold = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           after_inst_hold = std::numeric_limits<float>::infinity();
           for (ieco::PinId op : inst_out_pins) {
             const float ih = tv.pinWorstSlack(op, ieco::CornerMode::kEarly);
@@ -1313,6 +1344,12 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     double score = 0.0;
     size_t start_tier_idx = 0;
     float target_hold_s = 0.0f;
+
+    float loadHoldSlack(const ieco::TimingView& tv, ieco::PinId load) const {
+      // Upstream cuts target downstream checks, even when a trunk load is itself a latch.
+      return is_upstream ? tv.pinWorstSlack(load, ieco::CornerMode::kEarly)
+                         : tv.endpointWorstSlack(load, ieco::CornerMode::kEarly);
+    }
   };
 
   // Emergency surgical hold budget on ultra-dense (>= 96.8%) dies with genuine negative hold
@@ -1367,7 +1404,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       pass_pre_ep_hold.reserve(init_eps.size());
       for (ieco::PinId pid : init_eps) {
         if (!dv.isPinAlive(pid)) continue;
-        const float hslk = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float hslk = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (!std::isfinite(hslk)) continue;
         pass_pre_ep_hold.emplace(pid, hslk);
         if (enable_pass_skew_boost &&
@@ -1424,7 +1461,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       for (ieco::PinId pid : all_eps) {
         if (!dv.isPinAlive(pid)) continue;
         if (ep_buf_count[pid] >= kMaxBufsPerEndpoint || quarantined_pins.count(pid)) continue;
-        const float hslk = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float hslk = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (!std::isfinite(hslk)) continue;
         if (check_neg_hold && detail::isHoldViolating(hslk)) {
           has_active_neg_hold = true;
@@ -1485,14 +1522,13 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                        std::vector<ieco::PinId>& out_cut) -> bool {
         if (depth > opts.max_upstream_hops || out_cut.size() >= max_cut) return false;
         const ieco::NetId net = dv.pinNet(cur_load);
-        if (net == ieco::kInvalidId || !dv.isNetAlive(net) || dv.isClockNet(net) ||
-            tv.isClockNet(net) || tv.isClockPin(cur_load)) {
+        ieco::PinId drv = ieco::kInvalidId;
+        if (!isSafeHoldBufferNet(dv, tv, net, &drv) || dv.pinIsIoPort(drv) ||
+            !isSafeHoldBufferSink(dv, tv, net, cur_load)) {
           return false;
         }
         if (opts.respect_dont_touch && dv.isDontTouchNet(net)) return false;
 
-        const ieco::PinId drv = dv.netDriverPin(net);
-        if (drv == ieco::kInvalidId || !dv.isPinAlive(drv) || dv.pinIsIoPort(drv)) return false;
         const auto npins = dv.netPins(net);
         const size_t load_cnt = npins.size() > 0 ? (npins.size() - 1) : 0;
         if (load_cnt == 0 || load_cnt > 4u) return false;
@@ -1523,8 +1559,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
 
         for (ieco::PinId in_p : viol_inputs) {
           const ieco::NetId in_net = dv.pinNet(in_p);
-          if (in_net == ieco::kInvalidId || !dv.isNetAlive(in_net) || dv.isClockNet(in_net) ||
-              tv.isClockNet(in_net) || tv.isClockPin(in_p) ||
+          if (!isSafeHoldBufferNet(dv, tv, in_net) ||
+              !isSafeHoldBufferSink(dv, tv, in_net, in_p) ||
               (opts.respect_dont_touch && dv.isDontTouchNet(in_net))) {
             return false;
           }
@@ -1577,8 +1613,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             ep_target_map.count(ep) ? ep_target_map.at(ep) : eff_hold_target;
         const float hslk = deficit_neg + ep_tgt;
         const ieco::NetId ep_net = dv.pinNet(ep);
-        if (ep_net == ieco::kInvalidId || !dv.isNetAlive(ep_net) || dv.isClockNet(ep_net) ||
-            tv.isClockNet(ep_net) || tv.isClockPin(ep)) {
+        if (!isSafeHoldBufferNet(dv, tv, ep_net) || !isSafeHoldBufferSink(dv, tv, ep_net, ep)) {
           continue;
         }
         if (opts.respect_dont_touch && dv.isDontTouchNet(ep_net)) continue;
@@ -1591,14 +1626,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             continue;
           }
         }
-        bool has_inout = false;
-        for (ieco::PinId np : dv.netPins(ep_net)) {
-          if (dv.isPinAlive(np) && dv.pinDir(np) == ieco::PinDir::kInout) {
-            has_inout = true;
-            break;
-          }
-        }
-        if (has_inout) continue;
         if (!seen_targets.insert(ep).second) continue;
 
         const float ep_setup = tv.pinWorstSlack(ep, ieco::CornerMode::kLate);
@@ -1732,11 +1759,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           auto it = net_checked_ok.find(nid);
           if (it != net_checked_ok.end()) return it->second != 0;
           bool ok = false;
-          if (nid != ieco::kInvalidId && !quarantined_shared_nets.count(nid) &&
-              dv.isNetAlive(nid) && !dv.isClockNet(nid) &&
-              !tv.isClockNet(nid) && !(opts.respect_dont_touch && dv.isDontTouchNet(nid))) {
-            const ieco::PinId drv = dv.netDriverPin(nid);
-            if (drv != ieco::kInvalidId && dv.isPinAlive(drv) && !dv.pinIsIoPort(drv)) {
+          ieco::PinId drv = ieco::kInvalidId;
+          if (!quarantined_shared_nets.count(nid) && isSafeHoldBufferNet(dv, tv, nid, &drv) &&
+              !(opts.respect_dont_touch && dv.isDontTouchNet(nid))) {
+            if (!dv.pinIsIoPort(drv)) {
               const ieco::InstId di = dv.pinInst(drv);
               const bool drv_ok = (di != ieco::kInvalidId && dv.isInstAlive(di) &&
                                    !dv.isInstProtected(di) &&
@@ -1755,8 +1781,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 for (ieco::PinId p : npins) {
                   if (!ok) break;
                   if (p == drv || !dv.isPinAlive(p)) continue;
-                  if (dv.pinDir(p) == ieco::PinDir::kInout || dv.pinIsIoPort(p) ||
-                      tv.isClockPin(p) || quarantined_pins.count(p)) {
+                  if (dv.pinIsIoPort(p) || dv.pinDir(p) != ieco::PinDir::kInput ||
+                      tv.isPinThreeState(p) || tv.isClockPin(p) || quarantined_pins.count(p)) {
                     ok = false;
                     break;
                   }
@@ -1998,7 +2024,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         for (auto& tp : tradeoff_plans) {
           if (added_tradeoff >= rem_tradeoff_cap) break;
           if (!tp.fixes_wns_cliff && rem_tns_need <= 0.0) continue;
-          const float hslk = tv.pinWorstSlack(tp.loads.front(), ieco::CornerMode::kEarly);
+          const float hslk = tp.loadHoldSlack(tv, tp.loads.front());
           if (!detail::isHoldViolating(hslk)) continue;
           const double est_fix =
               trade_bc ? std::min(static_cast<double>(-hslk),
@@ -2224,7 +2250,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
               pp.per_load_before.reserve(live.size());
               for (ieco::PinId lp : live) {
                 const float lsi = tv.pinWorstSlack(lp, ieco::CornerMode::kLate);
-                lh_before = std::min(lh_before, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+                lh_before = std::min(lh_before, pp.plan->loadHoldSlack(tv, lp));
                 const float slw =
                     std::max(tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                              tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
@@ -2560,6 +2586,15 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     pp.plan->is_upstream ? "hold_up_buf"
                                          : (pp.plan->is_tradeoff ? "hold_tr_buf" : "hold_buf");
                 bopts.net_name_prefix = "hold_net";
+                // Earlier edits in this batch may have changed the net or moved a load.
+                if (!isSafeHoldBufferNet(dv, tv, pp.plan->net) ||
+                    !std::all_of(pp.live_loads.begin(), pp.live_loads.end(), [&](ieco::PinId lp) {
+                      return isSafeHoldBufferSink(dv, tv, pp.plan->net, lp);
+                    })) {
+                  if (abacus && abacus->active()) abacus->rollbackTx();
+                  item_tx.rollback();
+                  continue;
+                }
                 const auto ins = dv.insertBuffer(pp.plan->net, pp.live_loads, buf_mid, bopts);
                 if (!ins.ok()) {
                   if (abacus && abacus->active()) abacus->rollbackTx();
@@ -2880,7 +2915,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                       }
                     }
                     load_hold_after =
-                        std::min(load_hold_after, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+                        std::min(load_hold_after, rec.pp.plan->loadHoldSlack(tv, lp));
                   }
                   if (item_slew_bad) {
                     any_slew_regressed = true;
@@ -2916,7 +2951,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                   bool saw_worsened_sibling = false;
                   for (ieco::PinId ep : all_eps) {
                     if (!dv.isPinAlive(ep)) continue;
-                    const float h_ep = tv.pinWorstSlack(ep, ieco::CornerMode::kEarly);
+                    const float h_ep = tv.endpointWorstSlack(ep, ieco::CornerMode::kEarly);
                     if (!std::isfinite(h_ep) || h_ep >= global_hold_before - 1.5e-12f) continue;
                     bool on_affected_sibling = false;
                     if (!quarantined_pins.count(ep) && ep_buf_count[ep] < kMaxBufsPerEndpoint) {
@@ -3185,8 +3220,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           for (ieco::PinId lp : live_loads) {
             load_setup_before =
                 std::min(load_setup_before, tv.pinWorstSlack(lp, ieco::CornerMode::kLate));
-            load_hold_before =
-                std::min(load_hold_before, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+            load_hold_before = std::min(load_hold_before, plan.loadHoldSlack(tv, lp));
             const float slw =
                 std::max(tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                          tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
@@ -3523,7 +3557,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         }
         const float ep_tgt =
             pass_stop_target + epSkewBoost(pid, /*neg_hold_mode=*/false, post_pass_util);
-        const float post_h = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float post_h = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (std::isfinite(post_h) && post_h < ep_tgt) {
           post_cushion_prog.cushion_tns_s += static_cast<double>(ep_tgt - post_h);
           ++post_cushion_prog.deficient_eps;

@@ -17,6 +17,7 @@
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/db/abc_bridge/abc_liberty_builder.hpp"
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/db/abc_bridge/cone_splicer.hpp"
 #include "ecc_placeopt/legalizer/incremental_abacus.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
@@ -380,8 +381,7 @@ std::pair<uint32_t, double> reclaimNonCriticalArea(
     if (tried_reclaim.count(id)) continue;
     if (!design.isInstAlive(id) || design.isInstFixed(id) || design.isInstProtected(id)) continue;
     const ieco::MasterId orig = design.instMaster(id);
-    if (!design.isMasterCore(orig) || timing.isMasterSequential(orig) ||
-        timing.isMasterClockGating(orig) || timing.isMasterThreeState(orig)) {
+    if (!design.isMasterCore(orig) || !abc_bridge::isResynthesisMaster(timing, orig)) {
       continue;
     }
     const auto* ci = candidates.info(orig);

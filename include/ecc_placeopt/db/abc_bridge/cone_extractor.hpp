@@ -22,6 +22,13 @@ using Abc_Ntk_t = Abc_Ntk_t_;
 
 namespace ecc_placeopt::abc_bridge {
 
+// Apply the same Liberty exclusions to cone members and mapping libraries.
+// A macro may expose a combinational function even with LEF CLASS CORE.
+inline bool isResynthesisMaster(const ieco::TimingView& timing, ieco::MasterId mid) {
+  return !timing.isMasterSequential(mid) && !timing.isMasterClockGating(mid) &&
+         !timing.isMasterThreeState(mid) && !timing.isMasterMacro(mid);
+}
+
 class NetProtectionCache;
 
 struct ConeExtractOptions {
@@ -112,8 +119,8 @@ bool isProtectedHfnRepeater(const ieco::DesignView& design,
 uint32_t countNetDrivers(const ieco::DesignView& design, ieco::NetId nid);
 
 /// Returns true if `nid` must NOT be restructured or buffered: dead/invalid net, DEF or STA
-/// clock net, dont_touch net, net touching any STA clock pin or bidirectional `PinDir::kInout`
-/// pin, multi-driver net, or net driven by a tri-state master.
+/// clock net, dont_touch net, multi-driver net, or net touching any STA clock,
+/// bidirectional or tri-state pin.
 bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
                                      const ieco::TimingView& timing,
                                      ieco::NetId nid);

@@ -20,6 +20,7 @@
 #include "ecc_placeopt/legalizer/incremental_abacus.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ieco/eco_transaction.hpp"
 #include "ieco/event_bus.hpp"
@@ -481,8 +482,7 @@ bool validateBoundary(ieco::DesignView& d, ieco::TimingView& t,
       return false;
     }
     const auto mid = d.instMaster(i);
-    if (!d.isMasterCore(mid) || t.isMasterSequential(mid) || t.isMasterClockGating(mid) ||
-        t.isMasterThreeState(mid))
+    if (!d.isMasterCore(mid) || !abc_bridge::isResynthesisMaster(t, mid))
       return false;
     const bool is_rep = t.isMasterBuffer(mid) || t.isMasterInverter(mid);
     const uint32_t eff_fo_cap =
@@ -698,6 +698,7 @@ PhyMapConeResynOutcome evaluateCone(ieco::EcoSession& session, const abc_bridge:
   size_t next_signal = mc.input_nets.size();
   for (const auto& node : mc.nodes) {
     if (node.master >= design.numMasters() || !design.isMasterCore(node.master) ||
+        timing.isMasterMacro(node.master) ||
         std::any_of(node.input_connections.begin(), node.input_connections.end(),
                     [&](const auto& input) { return input.second >= next_signal; })) {
       out.reject_reason = "invalid_mapped_node";
@@ -1027,19 +1028,10 @@ PhyMapConeResynOutcome evaluateCone(ieco::EcoSession& session, const abc_bridge:
           if (reclaimed_um2 >= need_um2 || reclaimed_cnt >= 16u) break;
           if (!design.isInstAlive(donor.inst) || created.count(donor.inst)) continue;
           if (donor.kind == opt::AreaDonorKind::kRedundantBufferRemove) {
-            bool touches_cone_net = false;
-            std::vector<ieco::NetId> dnets;
-            for (ieco::PinId pin : design.instPins(donor.inst)) {
-              if (!design.isPinAlive(pin)) continue;
-              const ieco::NetId pn = design.pinNet(pin);
-              if (boundary.count(pn) > 0) {
-                touches_cone_net = true;
-                break;
-              }
-              dnets.push_back(pn);
-            }
-            if (touches_cone_net) continue;
-            for (ieco::NetId pn : dnets) {
+            ieco::NetId in_net, out_net;
+            if (!opt::detail::canSafelyRemoveRepeater(design, timing, donor.inst, in_net, out_net) ||
+                boundary.contains(in_net) || boundary.contains(out_net)) continue;
+            for (ieco::NetId pn : {in_net, out_net}) {
               tx.trackExtraOriginalNet(pn);
               nets.insert(pn);
             }
@@ -1663,8 +1655,7 @@ PhyMapResynSummary runPhyMapResyn(ieco::EcoSession& session, const PhyMapResynOp
     if (!design.isInstAlive(iid) || design.isInstFixed(iid) || design.isInstProtected(iid))
       continue;
     const ieco::MasterId mid = design.instMaster(iid);
-    if (!design.isMasterCore(mid) || timing.isMasterSequential(mid) ||
-        timing.isMasterClockGating(mid) || timing.isMasterThreeState(mid)) {
+    if (!design.isMasterCore(mid) || !abc_bridge::isResynthesisMaster(timing, mid)) {
       continue;
     }
     if (opts.protect_hfn_repeaters &&

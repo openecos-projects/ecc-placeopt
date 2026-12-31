@@ -22,8 +22,8 @@ bool validTime(double s) { return std::isfinite(s) && std::abs(s) < 1e-3; }
 bool eligible(const DesignView& d, const TimingView& t, InstId id) {
   if (!d.isInstAlive(id) || d.isInstFixed(id) || d.isInstProtected(id)) return false;
   const auto m = d.instMaster(id);
-  if (!d.isMasterCore(m) || t.isMasterSequential(m) || t.isMasterThreeState(m) ||
-      t.isMasterClockGating(m) || abc_bridge::isProtectedHfnRepeater(d, t, id, true, true))
+  if (!d.isMasterCore(m) || !abc_bridge::isResynthesisMaster(t, m) ||
+      abc_bridge::isProtectedHfnRepeater(d, t, id, true, true))
     return false;
   for (auto pin : d.instPins(id)) {
     const auto net = d.pinNet(pin);

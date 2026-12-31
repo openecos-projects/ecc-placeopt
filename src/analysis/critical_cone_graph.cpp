@@ -278,8 +278,11 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
   std::vector<SeedEp> seeds;
   seeds.reserve(all_eps.size());
   for (ieco::PinId ep : all_eps) {
-    if (ep == ieco::kInvalidId || !design.isPinAlive(ep) || timing.isClockPin(ep)) continue;
-    const float slk = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+    if (ep == ieco::kInvalidId || !design.isPinAlive(ep) ||
+        timing.isClockPin(ep, ieco::CornerMode::kLate)) {
+      continue;
+    }
+    const float slk = timing.endpointWorstSlack(ep, ieco::CornerMode::kLate);
     if (!std::isfinite(slk)) continue;
     const EndpointGroup grp = classifyEndpointGroup(ep);
     // Always record raw unclamped per-group WNS BEFORE target filtering so callers see
@@ -345,15 +348,17 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
   };
 
   auto getOrAddNode = [&](ieco::PinId pin, float slk, uint32_t dom, bool is_ep,
-                          EndpointGroup ep_grp = EndpointGroup::kReg2Reg) -> uint32_t {
+                          EndpointGroup ep_grp = EndpointGroup::kReg2Reg,
+                          float ep_slk = 0.0f) -> uint32_t {
     auto [it, ins] = g.pin_to_idx_.emplace(pin, static_cast<uint32_t>(g.nodes_.size()));
     if (!ins) {
       if (is_ep) {
-        g.nodes_[it->second].is_endpoint = true;
-        g.nodes_[it->second].ep_group = ep_grp;
-        g.nodes_[it->second].ep_group_mask |=
-            static_cast<uint8_t>(1u << static_cast<uint8_t>(ep_grp));
-        if (slk < 0.0f) g.nodes_[it->second].is_neg_endpoint = true;
+        auto& nd = g.nodes_[it->second];
+        nd.is_endpoint = true;
+        nd.ep_group = ep_grp;
+        nd.ep_group_mask |= static_cast<uint8_t>(1u << static_cast<uint8_t>(ep_grp));
+        nd.ep_slack_s = ep_slk;
+        nd.is_neg_endpoint = ep_slk < 0.0f;
       }
       return it->second;
     }
@@ -362,9 +367,10 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
     nd.inst = design.pinIsIoPort(pin) ? ieco::kInvalidId : design.pinInst(pin);
     nd.clock_domain = dom;
     nd.slack_s = slk;
+    nd.ep_slack_s = ep_slk;
     readPinArrReq(pin, slk, nd.arr_s, nd.req_s);
     nd.is_endpoint = is_ep;
-    nd.is_neg_endpoint = is_ep && (slk < 0.0f);
+    nd.is_neg_endpoint = is_ep && (ep_slk < 0.0f);
     nd.is_output_pin = !design.pinIsIoPort(pin) && (design.pinDir(pin) == ieco::PinDir::kOutput);
     if (is_ep) {
       nd.ep_group = ep_grp;
@@ -378,6 +384,8 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
     std::vector<std::pair<ieco::PinId, double>> roots;
     std::unordered_set<uint64_t> allowed_arcs;
     std::unordered_map<ieco::PinId, EndpointGroup> endpoint_groups;
+    // A checked transparent latch can have a tighter downstream requirement.
+    std::unordered_map<ieco::PinId, float> endpoint_slacks;
     std::unordered_map<ieco::PinId, float> slack_cache;
     for (const auto& ep : seeds) {
       const float ref = opts.per_group_band ? g.domainGroupWns(ep.dom, ep.grp) : g.active_wns_s_;
@@ -385,7 +393,7 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
       if (score > 1e-16) continue;
       roots.emplace_back(ep.pin, score);
       endpoint_groups.emplace(ep.pin, ep.grp);
-      slack_cache.emplace(ep.pin, ep.slack);
+      endpoint_slacks.emplace(ep.pin, ep.slack);
     }
     auto readSlack = [&](ieco::PinId p) {
       auto [it, inserted] = slack_cache.try_emplace(p);
@@ -397,7 +405,9 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
         if (!arc.is_wire && !arc.is_combinational) continue;
         const auto from = arc.from_pin;
         if (from == ieco::kInvalidId || from == pin || !design.isPinAlive(from) ||
-            timing.isClockPin(from) || !std::isfinite(readSlack(from))) continue;
+            timing.isClockPin(from, ieco::CornerMode::kLate) || !std::isfinite(readSlack(from))) {
+          continue;
+        }
         visitor(arc);
       }
     };
@@ -416,8 +426,9 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
       const auto dom = timing.pinClockDomainId(pin, ieco::CornerMode::kLate);
       const auto slack = readSlack(pin);
       const bool is_ep = ep != endpoint_groups.end();
-      getOrAddNode(pin, slack, dom, is_ep, is_ep ? ep->second : EndpointGroup::kReg2Reg);
-      if (is_ep) g.active_endpoints_.emplace_back(pin, slack);
+      const float ep_slk = is_ep ? endpoint_slacks.at(pin) : 0.0f;
+      getOrAddNode(pin, slack, dom, is_ep, is_ep ? ep->second : EndpointGroup::kReg2Reg, ep_slk);
+      if (is_ep) g.active_endpoints_.emplace_back(pin, ep_slk);
     }
     std::sort(g.active_endpoints_.begin(), g.active_endpoints_.end(),
               [](const auto& a, const auto& b) { return std::tie(a.second, a.first) < std::tie(b.second, b.first); });
@@ -455,9 +466,11 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
     if (se.slack >= bandCutoffFor(se.dom)) continue;
     g.active_endpoints_.emplace_back(se.pin, se.slack);
     if (g.nodes_.size() >= opts.max_cone_pins) continue;
-    const uint32_t idx = getOrAddNode(se.pin, se.slack, se.dom, /*is_ep=*/true, se.grp);
+    float pin_slk = timing.pinWorstSlack(se.pin, ieco::CornerMode::kLate);
+    if (!std::isfinite(pin_slk)) pin_slk = se.slack;
+    const uint32_t idx = getOrAddNode(se.pin, pin_slk, se.dom, /*is_ep=*/true, se.grp, se.slack);
     if (expanded.size() <= idx) expanded.resize(idx + 1, 0u);
-    pq.push({se.slack, idx});
+    pq.push({pin_slk, idx});
   }
 
   std::unordered_set<uint64_t> seen_edges;
@@ -479,7 +492,7 @@ CriticalConeGraph CriticalConeGraph::build(const ieco::DesignView& design,
       // Stops automatically at FF CK->Q/QN, latch D->Q/G->Q, clock-gate clock arcs, and checks.
       if (!arc.is_wire && !arc.is_combinational) continue;
       if (arc.from_pin == ieco::kInvalidId || !design.isPinAlive(arc.from_pin)) continue;
-      if (timing.isClockPin(arc.from_pin)) continue;
+      if (timing.isClockPin(arc.from_pin, ieco::CornerMode::kLate)) continue;
 
       const float u_slk = timing.pinWorstSlack(arc.from_pin, ieco::CornerMode::kLate);
       if (!std::isfinite(u_slk) || u_slk >= v_cutoff) continue;
@@ -616,6 +629,7 @@ CriticalConeGraph CriticalConeGraph::buildFromExplicitDag(
     nd.arr_s = pi.arr_s;
     nd.req_s = pi.req_s;
     nd.slack_s = pi.slack_s;
+    nd.ep_slack_s = pi.slack_s;
     nd.is_endpoint = pi.is_endpoint && (pi.slack_s < groupTargetFor(pi.ep_group));
     nd.is_neg_endpoint = pi.is_endpoint && (pi.slack_s < 0.0f);
     nd.is_output_pin = pi.is_output_pin;
@@ -798,7 +812,7 @@ void CriticalConeGraph::finalizeDagAndFlows(float d_fo4_s, const CriticalConeOpt
   double sum_ep_mass = 0.0;
   for (uint32_t i = 0; i < n; ++i) {
     if (nodes_[i].is_neg_endpoint) {
-      const double m = std::clamp(static_cast<double>(-nodes_[i].slack_s) / dt_ref, 0.0, 1.0);
+      const double m = std::clamp(static_cast<double>(-nodes_[i].ep_slack_s) / dt_ref, 0.0, 1.0);
       nodes_[i].ep_mass = m;
       nodes_[i].fanout_flow = m;
       sum_ep_mass += m;

@@ -205,8 +205,8 @@ struct PinPermutation {
 /// Atomically apply a 1-pair or 2-pair symmetric pin permutation to `inst` inside a single
 /// `EcoTransaction`, verifying pin liveness, ownership, pairwise distinctness, and rolling back
 /// the entire permutation if any pair swap fails (atomic compound pin-swap replay).
-bool applyPinPermutationAtomic(ieco::DesignView& design, ieco::InstId inst,
-                               const PinPermutation& perm,
+bool applyPinPermutationAtomic(ieco::DesignView& design, const ieco::TimingView& timing,
+                               ieco::InstId inst, const PinPermutation& perm,
                                std::vector<ieco::NetId>* swapped_nets_out = nullptr);
 
 }  // namespace detail

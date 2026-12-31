@@ -12,6 +12,7 @@
 
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
 
@@ -1095,105 +1096,23 @@ struct RepeaterEndpoints {
   bool is_inv = false;
   ieco::NetId in_net = ieco::kInvalidId;
   ieco::NetId out_net = ieco::kInvalidId;
-  ieco::PinId in_pin = ieco::kInvalidId;
-  ieco::PinId out_pin = ieco::kInvalidId;
 };
 
-bool hasUniqueSignalDriver(const ieco::DesignView& design, ieco::NetId net,
-                           ieco::PinId* out_drv = nullptr) {
-  if (net == ieco::kInvalidId || !design.isNetAlive(net)) return false;
-  ieco::PinId drv = ieco::kInvalidId;
-  uint32_t drv_cnt = 0;
-  for (ieco::PinId p : design.netPins(net)) {
-    if (!design.isPinAlive(p)) continue;
-    const auto dir = design.pinDir(p);
-    const bool is_io = design.pinIsIoPort(p);
-    const bool is_drv = is_io ? (dir == ieco::PinDir::kInput || dir == ieco::PinDir::kInout)
-                              : (dir == ieco::PinDir::kOutput || dir == ieco::PinDir::kInout);
-    if (is_drv) {
-      drv = p;
-      ++drv_cnt;
-      if (drv_cnt > 1u) return false;
-    }
-  }
-  if (drv_cnt != 1u || drv == ieco::kInvalidId) return false;
-  if (out_drv) *out_drv = drv;
-  return true;
-}
-
-bool netHasIoPort(const ieco::DesignView& design, ieco::NetId net) {
-  if (net == ieco::kInvalidId || !design.isNetAlive(net)) return false;
-  for (ieco::PinId p : design.netPins(net)) {
-    if (design.isPinAlive(p) && design.pinIsIoPort(p)) return true;
-  }
-  return false;
-}
-
-/// Centralized RTO repeater eligibility helper (checks fixed, dont-touch, protected,
-/// sequential, clock-gating, delay cells, CTS/hold/uskew naming, single signal input/output,
-/// unique non-clock drivers, non-clock/non-dont-touch nets, and IO-to-IO bridge safety).
+// Tree optimization additionally preserves delay cells and hold repair instances.
 bool isRemovableRepeater(const ieco::DesignView& design, const ieco::TimingView& timing,
                          ieco::InstId inst, bool require_buffer_only,
                          RepeaterEndpoints* out_ep = nullptr) {
-  if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstFixed(inst) ||
-      design.isInstDontTouch(inst) || design.isInstProtected(inst) ||
-      design.isInstSequential(inst)) {
-    return false;
-  }
-  const ieco::MasterId mid = design.instMaster(inst);
-  const bool is_buf = timing.isMasterBuffer(mid);
-  const bool is_inv = timing.isMasterInverter(mid);
-  if (require_buffer_only ? !is_buf : (!is_buf && !is_inv)) return false;
-  if (timing.isMasterClockGating(mid)) return false;
-  if (analysis::isDelayCellName(design.masterName(mid))) return false;
-  const std::string_view iname = design.instName(inst);
-  if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0 ||
-      iname.rfind("hold_", 0) == 0) {
-    return false;
-  }
-  uint32_t in_cnt = 0;
-  uint32_t out_cnt = 0;
-  ieco::PinId in_pin = ieco::kInvalidId;
-  ieco::PinId out_pin = ieco::kInvalidId;
-  ieco::NetId in_net = ieco::kInvalidId;
-  ieco::NetId out_net = ieco::kInvalidId;
-  for (ieco::PinId p : design.instPins(inst)) {
-    if (!design.isPinAlive(p)) continue;
-    const auto dir = design.pinDir(p);
-    if (dir == ieco::PinDir::kInput) {
-      in_pin = p;
-      in_net = design.pinNet(p);
-      ++in_cnt;
-    } else if (dir == ieco::PinDir::kOutput) {
-      out_pin = p;
-      out_net = design.pinNet(p);
-      ++out_cnt;
-    } else {
-      return false;
-    }
-  }
-  if (in_cnt != 1u || out_cnt != 1u || in_net == ieco::kInvalidId ||
-      out_net == ieco::kInvalidId || in_net == out_net || !design.isNetAlive(in_net) ||
-      !design.isNetAlive(out_net)) {
-    return false;
-  }
-  if (design.isClockNet(in_net) || timing.isClockNet(in_net) || design.isClockNet(out_net) ||
-      timing.isClockNet(out_net) || design.isDontTouchNet(in_net) ||
-      design.isDontTouchNet(out_net)) {
-    return false;
-  }
-  if (timing.isClockPin(in_pin) || timing.isClockPin(out_pin)) return false;
-  ieco::PinId in_drv = ieco::kInvalidId;
-  ieco::PinId out_drv = ieco::kInvalidId;
-  if (!hasUniqueSignalDriver(design, in_net, &in_drv) || timing.isClockPin(in_drv)) return false;
-  if (!hasUniqueSignalDriver(design, out_net, &out_drv) || out_drv != out_pin) return false;
-  if (netHasIoPort(design, in_net) && netHasIoPort(design, out_net)) return false;
+  ieco::NetId in_net, out_net;
+  if (!detail::canSafelyRemoveRepeater(design, timing, inst, require_buffer_only,
+                                       /*require_inverter=*/false, true, true, false, nullptr,
+                                       &in_net, &out_net)) return false;
+  const auto mid = design.instMaster(inst);
+  if (analysis::isDelayCellName(design.masterName(mid)) ||
+      design.instName(inst).starts_with("hold_")) return false;
   if (out_ep) {
-    out_ep->is_inv = is_inv;
+    out_ep->is_inv = timing.isMasterInverter(mid);
     out_ep->in_net = in_net;
     out_ep->out_net = out_net;
-    out_ep->in_pin = in_pin;
-    out_ep->out_pin = out_pin;
   }
   return true;
 }
@@ -2538,8 +2457,8 @@ std::optional<ExtractedRepeaterTree> extractRepeaterTree(
   ieco::NetId root_net = seed_net;
   std::unordered_set<ieco::NetId> climb_seen{root_net};
   while (true) {
-    ieco::PinId dp = ieco::kInvalidId;
-    if (!hasUniqueSignalDriver(design, root_net, &dp) || design.pinIsIoPort(dp)) break;
+    const auto dp = design.netDriverPin(root_net);
+    if (dp == ieco::kInvalidId || design.pinIsIoPort(dp)) break;
     const ieco::InstId di = design.pinInst(dp);
     RepeaterEndpoints ep;
     if (!isRemovableRepeater(design, timing, di, /*require_buffer_only=*/false, &ep) ||
@@ -2556,7 +2475,8 @@ std::optional<ExtractedRepeaterTree> extractRepeaterTree(
 
   ExtractedRepeaterTree tree;
   tree.root_net = root_net;
-  if (!hasUniqueSignalDriver(design, root_net, &tree.root_driver_pin) ||
+  tree.root_driver_pin = design.netDriverPin(root_net);
+  if (!detail::hasSingleSafeDriver(design, timing, design.netPins(root_net), tree.root_driver_pin) ||
       timing.isClockPin(tree.root_driver_pin)) {
     return std::nullopt;
   }
@@ -3326,7 +3246,9 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
       }
       for (auto it = tree.internal_repeaters.rbegin(); it != tree.internal_repeaters.rend(); ++it) {
         if (design.isInstAlive(*it)) {
-          if (!design.removeBuffer(*it)) return false;
+          // Descendant removals may have changed the live nets.
+          if (!isRemovableRepeater(design, timing, *it, /*require_buffer_only=*/false) ||
+              !design.removeBuffer(*it)) return false;
           if (eval.abacus()) eval.abacus()->removeCell(*it);
           ++removed_cnt;
         }
@@ -4072,7 +3994,8 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
           if (per_tree_gr_mode) {
             committed_1b = commitPerEditWithGrGuard(
                 eval, opts, pair_nets, [&](std::unordered_set<ieco::NetId>&) -> bool {
-                  if (!design.removeBuffer(ri)) return false;
+                  if (!isRemovableRepeater(design, timing, ri, /*require_buffer_only=*/true) ||
+                      !design.removeBuffer(ri)) return false;
                   if (eval.abacus()) eval.abacus()->removeCell(ri);
                   return true;
                 });
@@ -4193,7 +4116,8 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
           if (per_tree_gr_mode) {
             committed_dp = commitPerEditWithGrGuard(
                 eval, opts, pair_nets, [&](std::unordered_set<ieco::NetId>&) -> bool {
-                  if (!design.removeBuffer(bi)) return false;
+                  if (!isRemovableRepeater(design, timing, bi, /*require_buffer_only=*/true) ||
+                      !design.removeBuffer(bi)) return false;
                   if (eval.abacus()) eval.abacus()->removeCell(bi);
                   return true;
                 });

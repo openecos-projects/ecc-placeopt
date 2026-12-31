@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/phymap/phymap_library.hpp"
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -440,10 +441,7 @@ PhyMapLibrary buildPhyMapLibraryFromIeco(const ieco::DesignView& design,
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid)) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
       const double lk = timing.cellLeakagePowerW(mid);
       if (std::isfinite(lk) && lk > 0.0) {
         lib_leaks[timing.masterLibraryName(mid)].push_back(lk);
@@ -463,7 +461,7 @@ PhyMapLibrary buildPhyMapLibraryFromIeco(const ieco::DesignView& design,
         auto it = lib_med.find(timing.masterLibraryName(mid));
         if (it != lib_med.end() && it->second < max_med * 0.85) {
           slow_vt_mask[mid] = 1;
-        } else if (design.isMasterCore(mid)) {
+        } else if (design.isMasterCore(mid) && !timing.isMasterMacro(mid)) {
           ++kept;
         }
       }
@@ -477,7 +475,7 @@ PhyMapLibrary buildPhyMapLibraryFromIeco(const ieco::DesignView& design,
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid) || slow_vt_mask[mid]) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (!timing.isMasterBuffer(mid)) continue;
+      if (timing.isMasterMacro(mid) || !timing.isMasterBuffer(mid)) continue;
       if (isDelayCellName(design.masterName(mid))) continue;
       const auto arcs = timing.masterNldmArcs(mid, ieco::CornerMode::kLate);
       if (arcs.size() != 1) continue;
@@ -495,10 +493,7 @@ PhyMapLibrary buildPhyMapLibraryFromIeco(const ieco::DesignView& design,
   for (ieco::MasterId mid = 0; mid < nm; ++mid) {
     if (!design.isMasterCore(mid) || slow_vt_mask[mid]) continue;
     if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-    if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-        timing.isMasterThreeState(mid)) {
-      continue;
-    }
+    if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
     const std::string mname(design.masterName(mid));
     if (opts.exclude_delay_cells && isDelayCellName(mname)) continue;
 

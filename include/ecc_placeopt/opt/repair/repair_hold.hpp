@@ -262,7 +262,7 @@ inline float computeRawReg2RegSetupWns(const ieco::DesignView& design,
     if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
     if (!design.isInstSequential(inst)) continue;
     if (timing.isMasterClockGating(design.instMaster(inst))) continue;
-    const float slk = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+    const float slk = timing.endpointWorstSlack(ep, ieco::CornerMode::kLate);
     if (std::isfinite(slk)) worst_r2r = std::min(worst_r2r, slk);
   }
   return worst_r2r;

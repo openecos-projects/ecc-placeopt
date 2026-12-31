@@ -53,7 +53,8 @@ struct ConePinNode {
   int32_t topo_level = 0;
   float arr_s = 0.0f;
   float req_s = 0.0f;
-  float slack_s = 0.0f;
+  float slack_s = 0.0f;     // Propagated slack for timing traversal
+  float ep_slack_s = 0.0f;  // Local check slack when is_endpoint is true
   float a_side_s = -std::numeric_limits<float>::infinity();
   float r_side_s = std::numeric_limits<float>::infinity();
   double ep_mass = 0.0;      // TNS-saturation mass in [0, 1] (only for slack < 0)

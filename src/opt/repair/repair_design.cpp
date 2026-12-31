@@ -640,13 +640,14 @@ std::vector<ClampedInArc> collectClampedInputArcs(const ieco::DesignView& dv,
                                                   ieco::InstId drv_inst,
                                                   const analysis::TechDesignScale& scale) {
   std::vector<ClampedInArc> arcs;
-  const bool is_seq = dv.isInstSequential(drv_inst);
+  const bool use_clk_arc =
+      dv.isInstSequential(drv_inst) || tv.isMasterClockGating(dv.instMaster(drv_inst));
   const float default_slew = std::max(scale.slew_typ, 15e-12f);
   for (ieco::PinId ip : dv.instPins(drv_inst)) {
     if (!dv.isPinAlive(ip) || dv.pinDir(ip) != ieco::PinDir::kInput) continue;
     const bool is_clk = tv.isClockPin(ip);
-    if (is_seq && !is_clk) continue;
-    if (!is_seq && is_clk) continue;
+    if (use_clk_arc && !is_clk) continue;
+    if (!use_clk_arc && is_clk) continue;
     float slw = std::max(tv.pinSlew(ip, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                          tv.pinSlew(ip, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
     if (!std::isfinite(slw) || slw <= 0.0f) slw = default_slew;
@@ -958,7 +959,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
 
       const auto pins = dv.netPins(nid);
       size_t sink_cnt = 0;
-      uint32_t non_io_drv_cnt = 0;
+      uint32_t drv_cnt = 0;
       bool has_inout = false;
       int32_t min_x = std::numeric_limits<int32_t>::max();
       int32_t max_x = std::numeric_limits<int32_t>::min();
@@ -966,22 +967,22 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       int32_t max_y = std::numeric_limits<int32_t>::min();
       for (ieco::PinId p : pins) {
         if (!dv.isPinAlive(p)) continue;
-        if (dv.pinDir(p) == ieco::PinDir::kInout) {
+        const auto dir = dv.pinDir(p);
+        if (dir == ieco::PinDir::kInout || tv.isPinThreeState(p)) {
           has_inout = true;
           break;
         }
-        if (!dv.pinIsIoPort(p)) {
-          const ieco::InstId pi = dv.pinInst(p);
-          if (pi != ieco::kInvalidId && dv.isInstAlive(pi) &&
-              tv.isMasterThreeState(dv.instMaster(pi))) {
-            has_inout = true;
-            break;
-          }
+        const bool is_io = dv.pinIsIoPort(p);
+        const bool is_drv = is_io ? dir == ieco::PinDir::kInput : dir == ieco::PinDir::kOutput;
+        const bool is_load = is_io ? dir == ieco::PinDir::kOutput : dir == ieco::PinDir::kInput;
+        if (is_drv) {
+          ++drv_cnt;
+        } else if (is_load) {
+          ++sink_cnt;
+        } else {
+          has_inout = true;
+          break;
         }
-        if (!dv.pinIsIoPort(p) && dv.pinDir(p) == ieco::PinDir::kOutput) {
-          ++non_io_drv_cnt;
-        }
-        if (p != drv) ++sink_cnt;
         if (opts.max_wire_length_m > 0.0 ||
             (!opts.allow_buffering && !opts.pre_placement && live_routing != nullptr)) {
           const auto pl = dv.pinLocation(p);
@@ -991,7 +992,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           max_y = std::max(max_y, pl.y);
         }
       }
-      if (has_inout || non_io_drv_cnt > 1u || sink_cnt == 0) continue;
+      if (has_inout || drv_cnt != 1u || sink_cnt == 0) continue;
 
       const bool is_pre_cts_multi_sink_icg =
           is_icg_net && !tv.isPropagatedClock() && (sink_cnt > 4u);
@@ -1165,28 +1166,28 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
 
       const auto pins = dv.netPins(nid);
       std::vector<ieco::PinId> sinks;
-      uint32_t non_io_drv_cnt = 0;
+      uint32_t drv_cnt = 0;
       bool has_inout = false;
       for (ieco::PinId p : pins) {
         if (!dv.isPinAlive(p)) continue;
-        if (dv.pinDir(p) == ieco::PinDir::kInout) {
+        const auto dir = dv.pinDir(p);
+        if (dir == ieco::PinDir::kInout || tv.isPinThreeState(p)) {
           has_inout = true;
           break;
         }
-        if (!dv.pinIsIoPort(p)) {
-          const ieco::InstId pi = dv.pinInst(p);
-          if (pi != ieco::kInvalidId && dv.isInstAlive(pi) &&
-              tv.isMasterThreeState(dv.instMaster(pi))) {
-            has_inout = true;
-            break;
-          }
+        const bool is_io = dv.pinIsIoPort(p);
+        const bool is_drv = is_io ? dir == ieco::PinDir::kInput : dir == ieco::PinDir::kOutput;
+        const bool is_load = is_io ? dir == ieco::PinDir::kOutput : dir == ieco::PinDir::kInput;
+        if (is_drv) {
+          ++drv_cnt;
+        } else if (is_load) {
+          sinks.push_back(p);
+        } else {
+          has_inout = true;
+          break;
         }
-        if (!dv.pinIsIoPort(p) && dv.pinDir(p) == ieco::PinDir::kOutput) {
-          ++non_io_drv_cnt;
-        }
-        if (p != drv) sinks.push_back(p);
       }
-      if (has_inout || non_io_drv_cnt > 1u || sinks.empty()) continue;
+      if (has_inout || drv_cnt != 1u || sinks.empty()) continue;
 
       const bool is_pre_cts_multi_sink_icg =
           is_icg_net && !tv.isPropagatedClock() && (sinks.size() > 4u);
@@ -1295,6 +1296,12 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             auto it = sorted_equiv_cache.find(cur_mid);
             if (it == sorted_equiv_cache.end()) {
               auto eq = tv.equivMasters(cur_mid);
+              // Matching Boolean functions can hide three-state timing arcs.
+              // Filter before caching so both exact and partial upsizes are safe.
+              const bool cur_three_state = tv.isMasterThreeState(cur_mid);
+              std::erase_if(eq, [&](ieco::MasterId cand) {
+                return tv.isMasterThreeState(cand) != cur_three_state;
+              });
               std::sort(eq.begin(), eq.end(), [&](ieco::MasterId a, ieco::MasterId b) {
                 const int64_t aa = dv.masterSize(a).area();
                 const int64_t ab = dv.masterSize(b).area();

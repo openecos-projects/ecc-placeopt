@@ -1522,7 +1522,7 @@ set_output_delay 0.010 -clock clk [get_ports out_aoi]
           // Verify atomic rollback when 2nd pair is invalid (first pair must NOT stay swapped!)
           ecc_placeopt::opt::detail::PinPermutation bad_perm = out.pin_perm;
           bad_perm.pairs[1].second = ieco::kInvalidId;
-          check(!ecc_placeopt::opt::detail::applyPinPermutationAtomic(bdv, inst, bad_perm),
+          check(!ecc_placeopt::opt::detail::applyPinPermutationAtomic(bdv, btv, inst, bad_perm),
                 "applyPinPermutationAtomic must reject invalid second pair");
           check(netByTerm("A0") == orig_a0 && netByTerm("A1") == orig_a1 &&
                     netByTerm("B0") == orig_b0 && netByTerm("B1") == orig_b1,
@@ -1530,7 +1530,7 @@ set_output_delay 0.010 -clock clk [get_ports out_aoi]
 
           // Replay full 2-pair permutation atomically
           std::vector<ieco::NetId> swapped_nets;
-          check(ecc_placeopt::opt::detail::applyPinPermutationAtomic(bdv, inst, out.pin_perm,
+          check(ecc_placeopt::opt::detail::applyPinPermutationAtomic(bdv, btv, inst, out.pin_perm,
                                                                      &swapped_nets),
                 "applyPinPermutationAtomic must succeed on valid 2-pair permutation");
           check(swapped_nets.size() == 4u, "2-pair swap must report all 4 affected nets");

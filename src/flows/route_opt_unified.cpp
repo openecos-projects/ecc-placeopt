@@ -455,7 +455,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
           continue;
         }
         // A previous swap on this path may already have met the safety floor.
-        const float ep_hold_now = timing.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+        const float ep_hold_now = timing.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
         if (!std::isfinite(ep_hold_now) || ep_hold_now >= eff_hold_target) break;
         if (!tried.insert(inst).second) continue;
         const ieco::MasterId cur_m = design.instMaster(inst);
@@ -569,7 +569,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
             }
           }
           const float after_ep_hold =
-              timing.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+              timing.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           float after_inst_hold = std::numeric_limits<float>::infinity();
           for (ieco::PinId op : inst_out_pins) {
             const float ih = timing.pinWorstSlack(op, ieco::CornerMode::kEarly);
@@ -1078,7 +1078,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                       1e-12)
                 : 1e-12f;
         for (const auto& [pin, floor] : *hold_floors) {
-          const float slack = session.timing().pinWorstSlack(pin, ieco::CornerMode::kEarly);
+          const float slack = session.timing().endpointWorstSlack(pin, ieco::CornerMode::kEarly);
           if (!std::isfinite(slack) || slack < floor - floor_tol_s) {
             hold_repaid = false;
             hold_fail_pin = pin;
@@ -2576,7 +2576,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         auto& timing = session.timing();
         timing.ensureRequiredsReady();
         for (auto pin : timing.allEndpointPins()) {
-          const float slack = timing.pinWorstSlack(pin, ieco::CornerMode::kEarly);
+          const float slack = timing.endpointWorstSlack(pin, ieco::CornerMode::kEarly);
           if (std::isfinite(slack)) hold_floors.emplace_back(pin, std::min(slack, 0.0f));
         }
         clock::UsefulSkewOptions opts;

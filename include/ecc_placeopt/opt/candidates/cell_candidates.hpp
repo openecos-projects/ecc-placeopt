@@ -46,6 +46,7 @@ struct MasterCandidateInfo {
   DriveKey drive_key{};
   bool is_buffer = false;
   bool is_inverter = false;
+  bool is_three_state = false;
   bool is_delay_cell = false;
   AssociativeOpKind assoc_op = AssociativeOpKind::kNone;
   uint8_t num_inputs = 0;

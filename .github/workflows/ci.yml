@@ -186,6 +186,13 @@ jobs:
           (cd dist && sha256sum -c *.tar.gz.sha256)
           mkdir -p pkg smoke
           tar -xzf dist/ecc-placeopt-*-linux-x86_64-cpu.tar.gz --strip-components=1 -C pkg
+          python3 - pkg/share/ecc-placeopt/build-manifest.json <<'PY'
+          import json, re, sys
+          m = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert re.fullmatch(r"[0-9a-f]{40}", m.get("git_commit", "")), m
+          assert m.get("placeopt_commit") == m["git_commit"], m
+          assert re.fullmatch(r"[0-9a-f]{40}", m.get("ecc_tools_commit", "")), m
+          PY
           cat > smoke/tech.lef <<'EOF'
           VERSION 5.8 ;
           BUSBITCHARS "[]" ;
@@ -495,9 +502,30 @@ jobs:
             echo "::error::Invalid ecc_tools_ref: ${ECC_TOOLS_REF}"
             exit 1
           fi
-          sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ECC_TOOLS_REF" | awk 'NR==1{print $1}')"
-          if [ -z "$sha" ]; then
+          if [[ "$ECC_TOOLS_REF" =~ ^[0-9a-f]{40}$ ]]; then
             sha="$ECC_TOOLS_REF"
+          else
+            lookup_ref="$ECC_TOOLS_REF"
+            case "$lookup_ref" in
+              tags/*|heads/*) lookup_ref="refs/${lookup_ref}" ;;
+            esac
+            sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git \
+              "$lookup_ref" "${lookup_ref}^{}" \
+              "refs/tags/${lookup_ref}" "refs/tags/${lookup_ref}^{}" "refs/heads/${lookup_ref}" |
+              awk -v ref="$lookup_ref" '
+                { refs[$2] = $1 }
+                END {
+                  tag = "refs/tags/" ref
+                  if ((ref "^{}") in refs) print refs[ref "^{}"]
+                  else if (ref in refs) print refs[ref]
+                  else if ((tag "^{}") in refs) print refs[tag "^{}"]
+                  else if (tag in refs) print refs[tag]
+                  else print refs["refs/heads/" ref]
+                }')"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid ecc-tools commit: ${sha}"
+            exit 1
           fi
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
@@ -561,15 +589,30 @@ jobs:
           bld_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build"
           grep -Fx 'IECO_ENABLE_OPENSTA:BOOL=ON' "${bld_dir}/CMakeCache.txt" >/dev/null
           grep -Fx 'set(EccToolsPlaceopt_OPENSTA_ENABLED "TRUE")' "${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake" >/dev/null
+          src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
+          actual_ecctools_commit="$(git -c "safe.directory=${src_dir}" -C "$src_dir" rev-parse --verify 'HEAD^{commit}')"
+          if [[ "$actual_ecctools_commit" != "${{ steps.ecctools-ref.outputs.sha }}" ]]; then
+            echo "::error::EccToolsPlaceopt checkout commit ${actual_ecctools_commit} does not match expected ${{ steps.ecctools-ref.outputs.sha }}"
+            exit 1
+          fi
 
       - name: Configure and compile CUDA kernels and binaries (compile-only check)
+        id: cuda-build
         run: |
           set -euo pipefail
           boost_root="${GITHUB_WORKSPACE}/.deps/boost-1.91.0"
           abc_src="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
           torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cu128-${TORCH_VERSION}/share/cmake/Torch"
           ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
-          git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+          git_commit="$(git -c "safe.directory=${GITHUB_WORKSPACE}" -C "${GITHUB_WORKSPACE}" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
+          if [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            git_commit="${GITHUB_SHA:-}"
+          fi
+          if [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve a valid ecc-placeopt commit from HEAD or GITHUB_SHA"
+            exit 1
+          fi
+          echo "git_commit=${git_commit}" >> "$GITHUB_OUTPUT"
 
           cmake -G Ninja -S . -B build-cuda-check \
             -DCMAKE_BUILD_TYPE=Release \
@@ -581,6 +624,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+            -DECC_PLACEOPT_ECCTOOLS_GIT_COMMIT="${{ steps.ecctools-ref.outputs.sha }}" \
             -DECC_PLACEOPT_ABC_SOURCE_DIR="$abc_src" \
             -DTorch_DIR="$torch_dir" \
             -DEccToolsPlaceopt_DIR="$ecctools_dir" \
@@ -593,7 +637,12 @@ jobs:
       - name: Verify CUDA binary runs --version on CPU-only host
         run: |
           set -euo pipefail
-          ./build-cuda-check/app/ecc-placeopt --version
+          version="$(./build-cuda-check/app/ecc-placeopt --version)"
+          echo "$version"
+          if [[ "$version" != *"(${{ steps.cuda-build.outputs.git_commit }},"* || "$version" == *"(unknown,"* ]]; then
+            echo "::error::Unexpected CUDA binary commit in --version output"
+            exit 1
+          fi
 
       - name: Print sccache stats
         if: always()

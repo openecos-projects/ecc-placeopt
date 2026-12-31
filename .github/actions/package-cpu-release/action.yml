@@ -6,6 +6,10 @@ description: >-
   opensta + ista_inc + Tcl_Init smoke audit. Expects manylinux_2_34_x86_64 container.
 
 inputs:
+  expected_commit:
+    description: Optional expected 40-hex ecc-placeopt commit SHA to enforce
+    required: false
+    default: ""
   ecc_tools_ref:
     description: Git ref of openecos-projects/ecc-tools to build EccToolsPlaceopt from
     required: false
@@ -209,9 +213,30 @@ runs:
           echo "::error::Invalid ecc_tools_ref: ${ECC_TOOLS_REF}"
           exit 1
         fi
-        sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git "$ECC_TOOLS_REF" | awk 'NR==1{print $1}')"
-        if [ -z "$sha" ]; then
+        if [[ "$ECC_TOOLS_REF" =~ ^[0-9a-f]{40}$ ]]; then
           sha="$ECC_TOOLS_REF"
+        else
+          lookup_ref="$ECC_TOOLS_REF"
+          case "$lookup_ref" in
+            tags/*|heads/*) lookup_ref="refs/${lookup_ref}" ;;
+          esac
+          sha="$(git ls-remote https://github.com/openecos-projects/ecc-tools.git \
+            "$lookup_ref" "${lookup_ref}^{}" \
+            "refs/tags/${lookup_ref}" "refs/tags/${lookup_ref}^{}" "refs/heads/${lookup_ref}" |
+            awk -v ref="$lookup_ref" '
+              { refs[$2] = $1 }
+              END {
+                tag = "refs/tags/" ref
+                if ((ref "^{}") in refs) print refs[ref "^{}"]
+                else if (ref in refs) print refs[ref]
+                else if ((tag "^{}") in refs) print refs[tag "^{}"]
+                else if (tag in refs) print refs[tag]
+                else print refs["refs/heads/" ref]
+              }')"
+        fi
+        if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Invalid ecc-tools commit: ${sha}"
+          exit 1
         fi
         echo "sha=${sha}" >> "$GITHUB_OUTPUT"
         echo "Resolved openecos-projects/ecc-tools@${ECC_TOOLS_REF} -> ${sha}"
@@ -279,6 +304,41 @@ runs:
         cfg="${bld_dir}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake"
         grep -Fx 'IECO_ENABLE_OPENSTA:BOOL=ON' "${bld_dir}/CMakeCache.txt" >/dev/null
         grep -Fx 'set(EccToolsPlaceopt_OPENSTA_ENABLED "TRUE")' "$cfg" >/dev/null
+        src_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-src"
+        actual_ecctools_commit="$(git -c "safe.directory=${src_dir}" -C "$src_dir" rev-parse --verify 'HEAD^{commit}')"
+        if [[ "$actual_ecctools_commit" != "${{ steps.ecctools-ref.outputs.sha }}" ]]; then
+          echo "::error::EccToolsPlaceopt checkout commit ${actual_ecctools_commit} does not match expected ${{ steps.ecctools-ref.outputs.sha }}"
+          exit 1
+        fi
+
+    - name: Resolve ecc-placeopt commit
+      id: placeopt-ref
+      shell: bash
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: |
+        set -euo pipefail
+        git_commit="$(git -c "safe.directory=${GITHUB_WORKSPACE}" -C "${GITHUB_WORKSPACE}" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
+        if [[ -n "$EXPECTED_COMMIT" ]]; then
+          if [[ ! "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected_commit: ${EXPECTED_COMMIT}"
+            exit 1
+          fi
+          if [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            git_commit="$EXPECTED_COMMIT"
+          elif [[ "$git_commit" != "$EXPECTED_COMMIT" ]]; then
+            echo "::error::Checked out ecc-placeopt commit ${git_commit}, expected ${EXPECTED_COMMIT}"
+            exit 1
+          fi
+        elif [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+          git_commit="${GITHUB_SHA:-}"
+        fi
+        if [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Could not resolve a valid ecc-placeopt commit from HEAD or GITHUB_SHA"
+          exit 1
+        fi
+        echo "sha=${git_commit}" >> "$GITHUB_OUTPUT"
+        echo "Resolved ecc-placeopt commit: ${git_commit}"
 
     - name: Configure and build ecc-placeopt (Release CPU)
       shell: bash
@@ -290,7 +350,6 @@ runs:
         abc_src="${GITHUB_WORKSPACE}/.deps/abc-d527cfab"
         torch_dir="${GITHUB_WORKSPACE}/.deps/libtorch-cpu-${{ inputs.torch_version }}/share/cmake/Torch"
         ecctools_dir="${GITHUB_WORKSPACE}/.deps/ecc-tools-build/EccToolsPlaceopt"
-        git_commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 
         cmake -G Ninja -S . -B build-release-cpu \
           -DCMAKE_BUILD_TYPE=Release \
@@ -298,7 +357,8 @@ runs:
           -DCMAKE_PREFIX_PATH="$boost_root" \
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
-          -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
+          -DECC_PLACEOPT_GIT_COMMIT="${{ steps.placeopt-ref.outputs.sha }}" \
+          -DECC_PLACEOPT_ECCTOOLS_GIT_COMMIT="${{ steps.ecctools-ref.outputs.sha }}" \
           -DECC_PLACEOPT_ABC_SOURCE_DIR="$abc_src" \
           -DTorch_DIR="$torch_dir" \
           -DEccToolsPlaceopt_DIR="$ecctools_dir" \
@@ -332,6 +392,9 @@ runs:
         CMAKE_PREFIX_PATH="$boost_root" \
         Torch_DIR="$torch_dir" \
         EccToolsPlaceopt_DIR="$ecctools_dir" \
+        ECC_PLACEOPT_GIT_COMMIT="${{ steps.placeopt-ref.outputs.sha }}" \
+        ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT="${{ steps.ecctools-ref.outputs.sha }}" \
+        ECC_PLACEOPT_ABC_SOURCE_DIR="${GITHUB_WORKSPACE}/.deps/abc-d527cfab" \
         ./tools/package_release.sh \
           --build-dir "${GITHUB_WORKSPACE}/build-release-cpu" \
           --dist-dir "$dist_dir" \
@@ -401,7 +464,9 @@ runs:
           printf '%s\n' "$ldd_out"
           exit 1
         fi
-        python3 - "$pkg_root" "$bin" <<'PY'
+        expected_commit="${{ steps.placeopt-ref.outputs.sha }}"
+        expected_ecctools_commit="${{ steps.ecctools-ref.outputs.sha }}"
+        python3 - "$pkg_root" "$bin" "$expected_commit" "$expected_ecctools_commit" <<'PY'
         import hashlib
         import json
         import re
@@ -411,10 +476,16 @@ runs:
 
         pkg_root = Path(sys.argv[1]).resolve()
         bin_path = Path(sys.argv[2]).resolve()
+        expected_commit, expected_ecctools_commit = sys.argv[3:]
         manifest_path = pkg_root / "share/ecc-placeopt/build-manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
         assert manifest.get("schema_version") == 1, f"unexpected schema_version: {manifest}"
+        assert re.fullmatch(r"[0-9a-f]{40}", expected_commit), expected_commit
+        assert manifest.get("git_commit") == expected_commit, manifest
+        assert manifest.get("placeopt_commit") == expected_commit, manifest
+        assert re.fullmatch(r"[0-9a-f]{40}", expected_ecctools_commit), expected_ecctools_commit
+        assert manifest.get("ecc_tools_commit") == expected_ecctools_commit, manifest
         assert manifest.get("opensta_linked") is True, f"expected opensta_linked=true: {manifest}"
         assert manifest.get("sta_backend") == "opensta", f"expected sta_backend=opensta: {manifest}"
         assert manifest.get("timing_backend_capabilities") == ["opensta", "ista_inc"], (
@@ -509,6 +580,12 @@ runs:
         echo "==> 4. Verifying clean env -i --version, --help, OpenSTA + Tcl_Init smoke, and ista_inc fallback smoke"
         clean_version="$(env -i PATH=/usr/bin:/bin "$bin" --version)"
         echo "$clean_version"
+        expected_version="${pkg_name#ecc-placeopt-v}"
+        expected_version="${expected_version%%-linux-*}"
+        if [[ "$clean_version" != "ecc-placeopt ${expected_version} (${expected_commit}, "* ]]; then
+          echo "::error::Unexpected version for commit ${expected_commit}: $clean_version"
+          exit 1
+        fi
         env -i PATH=/usr/bin:/bin "$bin" --help >/dev/null
 
         poison_dir="${audit_dir}/poison_ld"
@@ -517,9 +594,7 @@ runs:
           printf 'NOT_AN_ELF_POISON\n' > "$poison_dir/$lib"
         done
         poisoned_version="$(env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$poison_dir" "$bin" --version)"
-        expected_version="${pkg_name#ecc-placeopt-v}"
-        expected_version="${expected_version%%-linux-*}"
-        if [[ "$poisoned_version" != "ecc-placeopt $expected_version "* || "$poisoned_version" != "$clean_version" ]]; then
+        if [[ "$poisoned_version" != "$clean_version" ]]; then
           echo "::error::Unexpected version with poisoned LD_LIBRARY_PATH: $poisoned_version"
           exit 1
         fi

@@ -72,6 +72,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+for commit_var in ECC_PLACEOPT_GIT_COMMIT ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT; do
+  commit_value=${!commit_var:-}
+  if [[ -n "$commit_value" && "$commit_value" != "unknown" && ! "$commit_value" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: $commit_var must be a 40-character lowercase hexadecimal commit SHA or 'unknown'" >&2
+    exit 2
+  fi
+done
+
 cmake_bin=${CMAKE:-}
 if [ -z "$cmake_bin" ]; then
   for cand in "$(command -v cmake 2>/dev/null || true)" /usr/local/bin/cmake /usr/bin/cmake; do
@@ -179,7 +187,24 @@ if [ -n "${ECC_PLACEOPT_ABC_SOURCE_DIR:-}" ]; then
   extra_cmake_args+=("-DECC_PLACEOPT_ABC_SOURCE_DIR=$ECC_PLACEOPT_ABC_SOURCE_DIR")
 fi
 
-git_commit=${ECC_PLACEOPT_GIT_COMMIT:-$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo "unknown")}
+if [[ -n "${ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT:-}" && "$ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT" != "unknown" ]]; then
+  extra_cmake_args+=("-DECC_PLACEOPT_ECCTOOLS_GIT_COMMIT=$ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT")
+else
+  # Clear any cached override so CMake can resolve the current ecc-tools commit.
+  extra_cmake_args+=("-DECC_PLACEOPT_ECCTOOLS_GIT_COMMIT=")
+fi
+
+git_commit=${ECC_PLACEOPT_GIT_COMMIT:-}
+if [[ -z "$git_commit" || "$git_commit" == "unknown" ]]; then
+  git_commit="$(git -c "safe.directory=$repo" -C "$repo" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
+  if [[ ! "$git_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    if [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+      git_commit="$GITHUB_SHA"
+    else
+      git_commit="unknown"
+    fi
+  fi
+fi
 
 echo "==> Configuring standalone release in $build_dir (CUDA=$cuda, BUNDLE_GLIBC=$bundle_glibc, commit=${git_commit:0:7})"
 "$cmake_bin" -S "$repo" -B "$build_dir" \
@@ -225,6 +250,10 @@ case "$ver_out" in
     exit 1
     ;;
 esac
+if [[ "$git_commit" != "unknown" && ( "$ver_out" != *"(${git_commit},"* || "$ver_out" == *"(unknown,"* ) ]]; then
+  echo "error: expected commit $git_commit in --version output: $ver_out" >&2
+  exit 1
+fi
 help_out=$(env -i PATH=/usr/bin:/bin "$stage_pkg/bin/ecc-placeopt" --help)
 case "$help_out" in
   *"unified_flow"*"--captbl"*) ;;

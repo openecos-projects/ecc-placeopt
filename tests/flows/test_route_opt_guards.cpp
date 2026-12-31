@@ -13,6 +13,7 @@
 #include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
+#include "ecc_placeopt/clock/cts_driver.hpp"
 #include "ecc_placeopt/flows/route_opt_unified.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ieco/eco_session.hpp"
@@ -563,12 +564,73 @@ set_output_delay 0.1 -clock clk [get_ports out0]
   fs::remove_all(tmp);
 }
 
+void testIctsCaptabCompatibilityGate() {
+  using ecc_placeopt::clock::isIctsCompatibleOpenCapTabFile;
+  const fs::path tmp = fs::temp_directory_path() / "ecc_test_icts_captab_gate";
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  const fs::path legacy_8col = tmp / "legacy_8col.captab";
+  writeText(legacy_8col, R"(
+FORMAT   OPEN_CAPTAB 1.0
+PROCESS  TEST_PROC
+TEMP_C   25.0
+BEGIN LAYER_RC
+  METAL M1 0.100 0.100 0.160 0.070 0.080 3.0e-3 5.0e-6
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    OPEN 0.100 inf 0.050 0.0 0.0 0.0
+  END LAYER
+END PREROUTE_CAP_TABLE
+)");
+  check(!isIctsCompatibleOpenCapTabFile(legacy_8col),
+        "legacy 8-column OPEN_CAPTAB 1.0 must NOT be forwarded to strict iCTS RcModelProvider");
+
+  const fs::path nine_col = tmp / "modern_9col.captab";
+  writeText(nine_col, R"(
+FORMAT   OPEN_CAPTAB
+PROCESS  TEST_PROC
+TEMP_C   25.0
+BEGIN LAYER_RC
+  METAL M1 0.100 0.100 0.160 0.070 0.080 3.0e-3 5.0e-6 0.005
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    OPEN 0.100 inf 0.050 0.0 0.0 0.0
+  END LAYER
+END PREROUTE_CAP_TABLE
+)");
+  check(isIctsCompatibleOpenCapTabFile(nine_col),
+        "versionless 9-column OPEN_CAPTAB must be accepted for iCTS RcModelProvider forwarding");
+
+  const fs::path bin_signoff = tmp / "signoff.captab";
+  writeText(bin_signoff, "IRCX_CAPTAB\x00\x01\x02\x03\x04");
+  check(!isIctsCompatibleOpenCapTabFile(bin_signoff),
+        "standalone binary IRCX_CAPTAB without paired ITF must NOT be forwarded");
+
+  const fs::path gz_signoff = tmp / "signoff.captab.gz";
+  {
+    std::ofstream gz(gz_signoff, std::ios::binary);
+    const unsigned char hdr[4] = {0x1Fu, 0x8Bu, 0x08u, 0x00u};
+    gz.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  }
+  check(!isIctsCompatibleOpenCapTabFile(gz_signoff),
+        "standalone gzip signoff captab without paired ITF must NOT be forwarded");
+
+  check(!isIctsCompatibleOpenCapTabFile(tmp / "missing.captab"),
+        "missing captab file must return false");
+
+  fs::remove_all(tmp);
+}
+
 }  // namespace
 
 int main() {
   testPostGrDrvOverflowCliff();
   testPostGrRisk77cGuardAndBudget();
   testWireFractionRiskRespectsHoldPrefilter();
+  testIctsCaptabCompatibilityGate();
   std::cout << "test_route_opt_guards: PASS\n";
   return 0;
 }

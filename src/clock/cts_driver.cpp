@@ -13,6 +13,7 @@
 #include <unordered_set>
 
 #include "PlaceoptSession.h"
+#include "ecc_placeopt/parasitics/captbl_3d_model.hpp"
 
 namespace ecc_placeopt::clock {
 
@@ -157,6 +158,24 @@ std::vector<std::string> discoverCtsInverterMasters(const ieco::DesignView& desi
   return picked;
 }
 
+bool isIctsCompatibleOpenCapTabFile(const std::filesystem::path& path) {
+  if (path.empty()) return false;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return false;
+  std::ifstream probe(path, std::ios::binary);
+  if (!probe) return false;
+  char magic[16] = {};
+  probe.read(magic, sizeof(magic));
+  const auto n = probe.gcount();
+  if (n <= 0) return false;
+  // Reject gzip or binary signoff IRCX_CAPTAB (which require a paired itf_file in iCTS).
+  if (static_cast<unsigned char>(magic[0]) == 0x1Fu) return false;
+  if (n >= 11 && std::string_view(magic, 11) == "IRCX_CAPTAB") return false;
+  parasitics::CapTable3DModel model;
+  if (!model.loadFromFile(path)) return false;
+  return model.isVersionlessNineColOpenCapTab();
+}
+
 CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
                                     analysis::ParasiticEstimator& parasitics,
                                     const CtsDriverOptions& opts) {
@@ -217,16 +236,22 @@ CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
   session.flushAllAndDetach();
   parasitics.clearParasitics();
 
+  const bool can_forward_captab =
+      opts.forward_captab_to_icts && !opts.captab_file.empty() &&
+      isIctsCompatibleOpenCapTabFile(opts.captab_file);
+
   std::filesystem::path effective_config_file = opts.config_file;
-  if (!opts.sink_latency_file.empty() || !auto_invs.empty()) {
+  if (!opts.sink_latency_file.empty() || !auto_invs.empty() || can_forward_captab) {
     std::ifstream in(opts.config_file);
     if (in) {
       try {
         nlohmann::json cfg_json;
         in >> cfg_json;
         if (cfg_json.is_object()) {
+          bool modified = false;
           if (!opts.sink_latency_file.empty()) {
             cfg_json["sink_latency_file"] = opts.sink_latency_file.string();
+            modified = true;
           }
           if (!auto_invs.empty() && cfg_json.contains("buffer_type") &&
               cfg_json["buffer_type"].is_array()) {
@@ -234,16 +259,29 @@ CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
             std::clog << "[iECO-CTS-INV] auto_discovered=" << auto_invs.size();
             for (const auto& inv : auto_invs) std::clog << " " << inv;
             std::clog << "\n";
+            modified = true;
           }
-          const std::filesystem::path out_dir =
-              opts.work_dir.empty() ? opts.config_file.parent_path() : opts.work_dir;
-          std::filesystem::create_directories(out_dir);
-          const std::filesystem::path aug_cfg = out_dir / "cts_with_uskew.json";
-          std::ofstream out(aug_cfg);
-          if (out) {
-            out << cfg_json.dump(2) << "\n";
-            out.close();
-            effective_config_file = aug_cfg;
+          if (can_forward_captab && !cfg_json.contains("captab_file") &&
+              !cfg_json.contains("itf_file")) {
+            cfg_json["captab_file"] = opts.captab_file.string();
+            if (std::isfinite(opts.rc_temperature_c) && !cfg_json.contains("rc_temperature_c")) {
+              cfg_json["rc_temperature_c"] = opts.rc_temperature_c;
+            }
+            std::clog << "[iECO-CTS-RC] forwarded calibrated OPEN_CAPTAB to iCTS: "
+                      << opts.captab_file.filename().string() << "\n";
+            modified = true;
+          }
+          if (modified) {
+            const std::filesystem::path out_dir =
+                opts.work_dir.empty() ? opts.config_file.parent_path() : opts.work_dir;
+            std::filesystem::create_directories(out_dir);
+            const std::filesystem::path aug_cfg = out_dir / "cts_with_uskew.json";
+            std::ofstream out(aug_cfg);
+            if (out) {
+              out << cfg_json.dump(2) << "\n";
+              out.close();
+              effective_config_file = aug_cfg;
+            }
           }
         }
       } catch (const std::exception&) {

@@ -193,7 +193,8 @@ std::string stripComment(std::string_view line) {
   return trim(line);
 }
 
-bool detectOpenCapTabFormat(std::string_view content, std::string* version_out) {
+bool detectOpenCapTabFormat(std::string_view content, std::string* version_out,
+                            bool* has_version_token_out = nullptr) {
   size_t pos = 0;
   while (pos < content.size()) {
     size_t nl = content.find('\n', pos);
@@ -205,6 +206,7 @@ bool detectOpenCapTabFormat(std::string_view content, std::string* version_out) 
     if (toks.empty()) continue;
     const std::string k0 = toUpperAscii(toks[0]);
     if (k0 == "FORMAT" && toks.size() >= 2 && toUpperAscii(toks[1]) == "OPEN_CAPTAB") {
+      if (has_version_token_out) *has_version_token_out = (toks.size() >= 3);
       if (version_out && toks.size() >= 3) *version_out = toks[2];
       return true;
     }
@@ -290,6 +292,8 @@ Grid3DUtil Grid3DUtil::makeUniform(int32_t num_layers, int32_t x0_dbu, int32_t y
 void CapTable3DModel::clear() {
   loaded_ = false;
   format_ = CapTableFormat::kUnknown;
+  is_versionless_open_captab_ = false;
+  has_strict_nine_col_open_captab_ = false;
   nominal_temperature_c_ = 25.0;
   raw_layers_.clear();
   raw_vias_.clear();
@@ -320,7 +324,8 @@ bool CapTable3DModel::loadFromFile(const std::filesystem::path& captbl_path, std
 bool CapTable3DModel::parseFromString(std::string_view content, std::string* err) {
   clear();
   std::string open_ver;
-  if (detectOpenCapTabFormat(content, &open_ver)) {
+  bool has_ver_token = false;
+  if (detectOpenCapTabFormat(content, &open_ver, &has_ver_token)) {
     if (!open_ver.empty()) {
       const size_t dot = open_ver.find('.');
       const std::string major = (dot == std::string::npos) ? open_ver : open_ver.substr(0, dot);
@@ -329,7 +334,11 @@ bool CapTable3DModel::parseFromString(std::string_view content, std::string* err
         return false;
       }
     }
-    return parseOpenCapTab(content, err);
+    const bool ok = parseOpenCapTab(content, err);
+    if (ok) {
+      is_versionless_open_captab_ = !has_ver_token;
+    }
+    return ok;
   }
   return parseLegacyCapTbl(content, err);
 }
@@ -338,6 +347,12 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
   enum class Section : uint8_t { kHeader = 0, kLayerRc, kPreRouteCapTable };
   Section sec = Section::kHeader;
   double nom_temp_c = 25.0;
+  bool has_process = false;
+  size_t parsed_metal_rows = 0;
+  bool all_metals_nine_col = true;
+  bool all_vias_full_cols = true;
+  bool strict_layer_refs = true;
+  std::unordered_map<std::string, size_t> declared_metals;
 
   std::unordered_map<std::string, size_t> name_to_raw_idx;
   auto getOrAddLayer = [&](const std::string& raw_name) -> size_t {
@@ -398,18 +413,25 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
 
     if (sec == Section::kHeader) {
       double val = 0.0;
-      if ((k0 == "TEMP_C" || k0 == "NOMINAL_TEMPERATURE" || k0 == "TEMPERATURE_C") &&
-          toks.size() >= 2 && parseDouble(toks[1], val)) {
+      if (k0 == "PROCESS" && toks.size() == 2 && !toks[1].empty()) {
+        has_process = true;
+      } else if ((k0 == "TEMP_C" || k0 == "NOMINAL_TEMPERATURE" || k0 == "TEMPERATURE_C") &&
+                 toks.size() >= 2 && parseDouble(toks[1], val)) {
         nom_temp_c = val;
         nominal_temperature_c_ = val;
+        if (k0 != "TEMP_C" || toks.size() != 2) strict_layer_refs = false;
+      } else if (k0 != "FORMAT") {
+        strict_layer_refs = false;
       }
       continue;
     }
 
     if (sec == Section::kLayerRc) {
       if (k0 == "METAL" && toks.size() >= 7) {
-        // METAL name min_w min_s gap_below gap_above r_sheet [crt1 [crt2]]
+        // METAL name min_w min_s gap_below gap_above r_sheet [crt1 [crt2 [r_etch_um]]]
         const size_t idx = getOrAddLayer(toks[1]);
+        declared_metals.emplace(toUpperAscii(toks[1]), idx);
+        ++parsed_metal_rows;
         auto& ld = raw_layers_[idx];
         ld.sheet_res.nominal_temperature_c = nom_temp_c;
         double v = 0.0;
@@ -434,8 +456,20 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
         if (toks.size() >= 9 && parseDouble(toks[8], v)) {
           ld.sheet_res.thermal_c2_per_c2 = v;
         }
+        if (toks.size() == 10) {
+          if (!parseDouble(toks[9], v) || !(ld.min_width_um > 0.0) ||
+              !(ld.min_width_um - 2.0 * v > 0.0)) {
+            if (err) *err = "OPEN_CAPTAB invalid METAL r_etch value on layer " + ld.name;
+            clear();
+            return false;
+          }
+          ld.r_etch_um = v;
+        } else {
+          all_metals_nine_col = false;
+        }
       } else if (k0 == "VIA" && toks.size() >= 5) {
         // VIA name from to r_via [c_via [crt1 [crt2]]]
+        if (toks.size() != 8) all_vias_full_cols = false;
         CapTableViaData via;
         via.name = toks[1];
         via.bottom_layer = toks[2];
@@ -447,18 +481,24 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
         if (toks.size() >= 7 && parseDouble(toks[6], v)) via.thermal_c1_per_c = v;
         if (toks.size() >= 8 && parseDouble(toks[7], v)) via.thermal_c2_per_c2 = v;
         raw_vias_.push_back(std::move(via));
+      } else {
+        strict_layer_refs = false;
       }
       continue;
     }
 
     if (sec == Section::kPreRouteCapTable) {
       if (k0 == "LAYER" && toks.size() >= 2) {
+        if (declared_metals.find(toUpperAscii(toks[1])) == declared_metals.end()) {
+          strict_layer_refs = false;
+        }
         cur_cap_layer_idx = static_cast<int32_t>(getOrAddLayer(toks[1]));
         continue;
       }
       if (cur_cap_layer_idx < 0) continue;
       PlateConfig pc = PlateConfig::kOpen;
       if (toks.size() >= 7 && parsePlateConfig(toks[0], pc)) {
+        if (toks.size() != 7) strict_layer_refs = false;
         OpenCapRow r;
         if (parseDouble(toks[1], r.width_um) && r.width_um > 0.0 &&
             parseSpaceOrInf(toks[2], r.space_um) &&
@@ -604,6 +644,14 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
     return false;
   }
 
+  for (const auto& via : raw_vias_) {
+    if (declared_metals.find(toUpperAscii(via.bottom_layer)) == declared_metals.end() ||
+        declared_metals.find(toUpperAscii(via.top_layer)) == declared_metals.end()) {
+      strict_layer_refs = false;
+      break;
+    }
+  }
+
   // Fill any omitted inter-layer gap symmetrically from the neighboring metal entry.
   for (size_t i = 0; i + 1 < raw_layers_.size(); ++i) {
     auto& lo = raw_layers_[i];
@@ -617,6 +665,9 @@ bool CapTable3DModel::parseOpenCapTab(std::string_view content, std::string* err
 
   deriveTableShieldingFloors();
   format_ = CapTableFormat::kOpenCapTab;
+  has_strict_nine_col_open_captab_ =
+      has_process && (parsed_metal_rows > 0) && all_metals_nine_col && all_vias_full_cols &&
+      strict_layer_refs && (sec == Section::kHeader) && (cur_cap_layer_idx < 0);
   loaded_ = true;
   bindDefaultFromRaw();
   return true;
@@ -1102,8 +1153,10 @@ void CapTable3DModel::bindLayerGeometry(std::span<const LayerGeometry> design_la
     }
 
     if (rl.sheet_res_ohm_per_sq > 0.0 && bl.nom_width_um > 0.0) {
-      // Ohm/sq / width_um * 1e6 um/m = Ohm/m
-      bl.res_ohm_per_m = (rl.sheet_res_ohm_per_sq / bl.nom_width_um) * 1e6;
+      // Ohm/sq / effective_width_um * 1e6 um/m = Ohm/m (honors optional per-sidewall r_etch_um)
+      const double w_eff_um = bl.nom_width_um - 2.0 * rl.r_etch_um;
+      const double denom_w = (w_eff_um > 0.0) ? w_eff_um : bl.nom_width_um;
+      bl.res_ohm_per_m = (rl.sheet_res_ohm_per_sq / denom_w) * 1e6;
     }
     bl.is_open_top = rl.is_top_open_plate || (l + 1 == design_layers.size());
   }
@@ -1470,7 +1523,9 @@ double CapTable3DModel::layerResOhmPerM(int32_t layer, double temp_c,
           ? rl.min_width_um
           : ((bl.nom_width_um > 0.0) ? bl.nom_width_um : rl.min_width_um);
   if (!(width_um > 0.0)) return layerResOhmPerM(l);
-  const double r = (r_sq / width_um) * 1e6;
+  const double w_eff_um = width_um - 2.0 * rl.r_etch_um;
+  const double denom_w = (w_eff_um > 0.0) ? w_eff_um : width_um;
+  const double r = (r_sq / denom_w) * 1e6;
   return std::isfinite(r) && r > 0.0 ? r : layerResOhmPerM(l);
 }
 

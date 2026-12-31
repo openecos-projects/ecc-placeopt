@@ -7,6 +7,7 @@
 #pragma once
 
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,13 @@ struct CtsDriverOptions {
   /// Auto-discover drive-matched core Liberty inverters when cts_config buffer_type has only BUFs.
   bool auto_discover_inverters = true;
   bool propagate_clocks = true;
+  /// Optional pre-route captab file; forwarded to iCTS RcModelProvider ONLY when it passes
+  /// strict versionless 9-column OPEN_CAPTAB validation (never forwarding legacy 8-column files).
+  std::filesystem::path captab_file;
+  /// Optional RC corner temperature (Celsius) paired with a forwarded captab_file.
+  double rc_temperature_c = std::numeric_limits<double>::quiet_NaN();
+  /// Forward compatible versionless 9-column OPEN_CAPTAB files to iCTS when cts_config omits RC keys.
+  bool forward_captab_to_icts = true;
 };
 
 struct CtsDriverResult {
@@ -52,6 +60,11 @@ std::vector<std::string> discoverCtsInverterMasters(const ieco::DesignView& desi
                                                     const ieco::TimingView& timing,
                                                     const std::vector<std::string>& configured_buffers,
                                                     bool respect_dont_use = true);
+
+/// Return true iff `path` is a standalone versionless 9-column OPEN_CAPTAB file accepted
+/// by iCTS's strict RcModelProvider (rejects legacy 8-column OPEN_CAPTAB 1.0, legacy .captbl,
+/// standalone binary/gzip signoff libraries requiring an ITF file, and malformed files).
+bool isIctsCompatibleOpenCapTabFile(const std::filesystem::path& path);
 
 /// Execute native iCTS cleanly under the Exclusive Writer Lifecycle Protocol.
 CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,

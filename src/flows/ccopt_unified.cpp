@@ -130,6 +130,8 @@ CcoptUnifiedResult runCcoptUnified(ieco::EcoSession& session,
     cts_opts.respect_dont_use = cfg.respect_dont_use;
     cts_opts.propagate_clocks = cfg.clock_policy != ClockPolicy::kIdeal &&
                                 cfg.clock_policy != ClockPolicy::kNone;
+    cts_opts.captab_file = cfg.captbl_file;
+    cts_opts.rc_temperature_c = cfg.late_temperature_c;
     if (stage_progress.cancelled()) return res;
     const auto cts_res = clock::runCtsWithLifecycle(session, parasitics, cts_opts);
     res.invoked_icts = cts_res.invoked_icts;

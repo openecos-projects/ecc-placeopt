@@ -572,6 +572,8 @@ void testOpenCapTab10ParsingAndPhysics() {
   check(model.isLoaded(), "OPEN_CAPTAB 1.0 model must report loaded");
   check(model.format() == CapTableFormat::kOpenCapTab,
         "OPEN_CAPTAB 1.0 format must be auto-detected");
+  check(!model.isVersionlessNineColOpenCapTab(),
+        "legacy 8-column OPEN_CAPTAB 1.0 must NOT report isVersionlessNineColOpenCapTab()");
   check(approx(model.nominalTemperatureC(), 25.0, 1e-9),
         "OPEN_CAPTAB 1.0 TEMP_C must parse as 25.0 C");
   check(model.numCapTableLayers() == 4u, "OPEN_CAPTAB 1.0 must parse all 4 METAL layers");
@@ -730,6 +732,85 @@ void testOpenCapTab10ParsingAndPhysics() {
   std::cout << "[PASS] CapTable3DModel OPEN_CAPTAB 1.0 parsing, 4-plate shielding, thermal TCR & via R/C\n";
 }
 
+const char* kSyntheticNineColOpenCapTab = R"(
+# Versionless 9-column OPEN_CAPTAB with per-sidewall r_etch_um
+FORMAT   OPEN_CAPTAB
+PROCESS  SYNTH_9COL_TEST
+TEMP_C   25.0
+
+BEGIN LAYER_RC
+  METAL M1      0.100  0.100    0.16000    0.07000   0.08000   3.0000e-03   5.0000e-06   0.01000
+  METAL M2      0.100  0.100    0.07000       open   0.06000   2.0000e-03   1.0000e-06  -0.00500
+  VIA   V1      M1     M2       2.00000    0.02000   1.0000e-03   0.0000e+00
+END LAYER_RC
+
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    OPEN   0.100  0.100   0.020   0.000   0.000   0.050
+    OPEN   0.100    inf   0.060   0.000   0.000   0.000
+    BOTH   0.100  0.100   0.000   0.030   0.030   0.035
+    BOTH   0.100    inf   0.000   0.055   0.055   0.000
+  END LAYER
+  LAYER M2
+    OPEN   0.100  0.100   0.015   0.000   0.000   0.045
+    OPEN   0.100    inf   0.050   0.000   0.000   0.000
+    BELOW  0.100  0.100   0.000   0.035   0.000   0.030
+    BELOW  0.100    inf   0.000   0.060   0.000   0.000
+  END LAYER
+END PREROUTE_CAP_TABLE
+)";
+
+void testVersionlessNineColOpenCapTabEtchParity() {
+  CapTable3DModel model;
+  std::string err;
+  check(model.parseFromString(kSyntheticNineColOpenCapTab, &err),
+        ("versionless 9-col OPEN_CAPTAB parseFromString must succeed: " + err).c_str());
+  check(model.isVersionlessNineColOpenCapTab(),
+        "versionless 9-col OPEN_CAPTAB must report isVersionlessNineColOpenCapTab() == true");
+  check(model.numCapTableLayers() == 2u, "9-col fixture must parse 2 metal layers");
+  check(approx(model.capTableLayers()[0].r_etch_um, 0.010, 1e-12),
+        "M1 positive r_etch_um must parse accurately");
+  check(approx(model.capTableLayers()[1].r_etch_um, -0.005, 1e-12),
+        "M2 negative r_etch_um must parse accurately");
+
+  std::vector<LayerGeometry> geom = {
+      {"M1", 0.100, 0.200, true},
+      {"M2", 0.100, 0.200, false},
+  };
+  model.bindLayerGeometry(geom);
+  // M1: W_eff = 0.100 - 2*0.010 = 0.080 um -> R = 0.080 / 0.080 * 1e6 = 1.0e6 Ohm/m at 25C
+  check(approx(model.layerResOhmPerM(0), (0.080 / 0.080) * 1e6, 1.0),
+        "M1 default layerResOhmPerM must honor positive r_etch_um");
+  const double exp_m1_125 =
+      (0.080 * (1.0 + 3.0e-3 * 100.0 + 5.0e-6 * 10000.0) / 0.080) * 1e6;
+  check(approx(model.layerResOhmPerM(0, 125.0), exp_m1_125, 1.0),
+        "M1 125C layerResOhmPerM must match R_sq(T) / (W - 2*r_etch)");
+  // M2: W_eff = 0.100 - 2*(-0.005) = 0.110 um -> R = 0.060 / 0.110 * 1e6 Ohm/m at 25C
+  check(approx(model.layerResOhmPerM(1, 25.0), (0.060 / 0.110) * 1e6, 1.0),
+        "M2 layerResOhmPerM must honor negative r_etch_um (wider effective width)");
+
+  // Out-of-range r_etch_um (min_w - 2*r_etch <= 0) must fail cleanly.
+  const char* kBadEtch = R"(
+FORMAT   OPEN_CAPTAB
+PROCESS  BAD_ETCH
+TEMP_C   25.0
+BEGIN LAYER_RC
+  METAL M1 0.100 0.100 0.160 0.070 0.080 3.0e-3 5.0e-6 0.050
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    OPEN 0.100 inf 0.050 0.0 0.0 0.0
+  END LAYER
+END PREROUTE_CAP_TABLE
+)";
+  CapTable3DModel bad;
+  std::string bad_err;
+  check(!bad.parseFromString(kBadEtch, &bad_err) && !bad.isLoaded() && !bad_err.empty(),
+        "out-of-range r_etch_um (2*r_etch >= min_w) must be rejected cleanly");
+
+  std::cout << "[PASS] CapTable3DModel versionless 9-col OPEN_CAPTAB r_etch_um parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +819,7 @@ int main() {
     testElectrostaticPhysicsAndGridIntegration();
     testDrawnWidthTemperatureResistance();
     testOpenCapTab10ParsingAndPhysics();
+    testVersionlessNineColOpenCapTabEtchParity();
     std::cout << "ALL test_captbl_3d_model PASSED\n";
     return 0;
   } catch (const std::exception& e) {

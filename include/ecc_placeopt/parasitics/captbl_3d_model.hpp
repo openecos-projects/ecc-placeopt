@@ -87,6 +87,7 @@ struct CapTableLayerData {
   double height_um = 0.0;
   double sheet_res_ohm_per_sq = 0.0;
   SheetResistanceModel sheet_res;
+  double r_etch_um = 0.0;  // Per-sidewall resistive etch in drawn um (optional 9th OPEN_CAPTAB col)
   double h_gap_below_um = 0.0;
   double h_gap_above_um = 0.0;
   // Full sorted min-width rows (space_um, cfrg_ff_per_um, cc_ff_per_um) for exact
@@ -231,6 +232,12 @@ class CapTable3DModel {
 
   // --- Introspection ---
   CapTableFormat format() const { return format_; }
+  /// True iff loaded from a versionless 9-column OPEN_CAPTAB (including `r_etch_um`)
+  /// matching the strict iRCX/iCTS pre-route OPEN_CAPTAB schema.
+  bool isVersionlessNineColOpenCapTab() const {
+    return loaded_ && format_ == CapTableFormat::kOpenCapTab && is_versionless_open_captab_ &&
+           has_strict_nine_col_open_captab_;
+  }
   double nominalTemperatureC() const { return nominal_temperature_c_; }
   size_t numCapTableLayers() const { return raw_layers_.size(); }
   size_t numBoundLayers() const { return bound_layers_.size(); }
@@ -274,6 +281,8 @@ class CapTable3DModel {
 
   bool loaded_ = false;
   CapTableFormat format_ = CapTableFormat::kUnknown;
+  bool is_versionless_open_captab_ = false;
+  bool has_strict_nine_col_open_captab_ = false;
   double nominal_temperature_c_ = 25.0;
   CapTable3DParams params_{};
   std::vector<CapTableLayerData> raw_layers_;

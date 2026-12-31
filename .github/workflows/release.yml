@@ -29,6 +29,7 @@ jobs:
     outputs:
       full_tag: ${{ steps.ver.outputs.full_tag }}
       cmake_version: ${{ steps.ver.outputs.cmake_version }}
+      release_commit: ${{ steps.ver.outputs.release_commit }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,6 +59,16 @@ jobs:
             echo "::error::Tag '${full_tag}' (base '${tag_base}') does not match CMakeLists.txt VERSION '${cmake_ver}'"
             exit 1
           fi
+          release_commit="$(git -c "safe.directory=${GITHUB_WORKSPACE}" -C "${GITHUB_WORKSPACE}" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
+          # Manual runs use the triggering branch's GITHUB_SHA, which may differ from the tag.
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && ! "$release_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            release_commit="${GITHUB_SHA:-}"
+          fi
+          if [[ ! "$release_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve a valid release commit for ${full_tag}"
+            exit 1
+          fi
+          echo "release_commit=${release_commit}" >> "$GITHUB_OUTPUT"
           echo "full_tag=${full_tag}" >> "$GITHUB_OUTPUT"
           echo "cmake_version=${cmake_ver}" >> "$GITHUB_OUTPUT"
           echo "Validated release tag ${full_tag} against CMakeLists.txt VERSION ${cmake_ver}"
@@ -79,6 +90,7 @@ jobs:
         id: cpu
         uses: ./.github/actions/package-cpu-release
         with:
+          expected_commit: ${{ needs.check-version.outputs.release_commit }}
           ecc_tools_ref: ${{ inputs.ecc_tools_ref || '8943f3ce322df7d9dae92a1d0fd24baef5d59b24' }}
           run_tests: "true"
           build_tarball: "true"
@@ -138,6 +150,8 @@ jobs:
           path: dist-release
 
       - name: Verify release tarball in clean non-Nix container
+        env:
+          EXPECTED_COMMIT: ${{ needs.check-version.outputs.release_commit }}
         run: |
           set -euo pipefail
           (cd dist-release && sha256sum -c *.tar.gz.sha256)
@@ -145,8 +159,13 @@ jobs:
           tar -xzf dist-release/ecc-placeopt-*-linux-x86_64-cpu.tar.gz --strip-components=1 -C pkg
           test -s pkg/share/ecc-placeopt/licenses/LICENSE.opensta
           python3 - pkg/share/ecc-placeopt/build-manifest.json <<'PY'
-          import json, sys
+          import json, os, re, sys
+          expected_commit = os.environ["EXPECTED_COMMIT"]
           m = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert re.fullmatch(r"[0-9a-f]{40}", expected_commit), expected_commit
+          assert m.get("git_commit") == expected_commit, m
+          assert m.get("placeopt_commit") == expected_commit, m
+          assert re.fullmatch(r"[0-9a-f]{40}", m.get("ecc_tools_commit", "")), m
           assert m.get("opensta_linked") is True, m
           assert m.get("sta_backend") == "opensta", m
           assert m.get("timing_backend_capabilities") == ["opensta", "ista_inc"], m
@@ -237,19 +256,22 @@ jobs:
           }
           EOF
           docker run --rm \
+            -e EXPECTED_COMMIT \
             -w /smoke \
             -v "$PWD/pkg:/pkg:ro" \
             -v "$PWD/smoke:/smoke" \
             "${{ matrix.image }}" \
             sh -eu -c '
               test ! -e /nix
-              /pkg/bin/ecc-placeopt --version
+              clean_version="$(/pkg/bin/ecc-placeopt --version)"
+              printf "%s\n" "$clean_version" | grep -F "(${EXPECTED_COMMIT},"
               mkdir -p /tmp/poison_ld
               for lib in libtorch_cpu.so libc10.so libstdc++.so.6 libtcl8.6.so libidb.so libcairo.so.2; do
                 printf "NOT_AN_ELF_POISON\n" > "/tmp/poison_ld/$lib"
               done
               version="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --version)"
               printf "%s\n" "$version" | grep "^ecc-placeopt "
+              printf "%s\n" "$version" | grep -F "(${EXPECTED_COMMIT}," >/dev/null
               LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --help >/dev/null
               opensta_log="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt \
                 --mode place_opt_unified \

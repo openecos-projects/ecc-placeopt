@@ -25,7 +25,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 function(_ecc_placeopt_git_commit source_dir output)
   execute_process(
-    COMMAND git -C "${source_dir}" rev-parse HEAD
+    COMMAND git -c "safe.directory=${source_dir}" -C "${source_dir}" rev-parse --verify "HEAD^{commit}"
     OUTPUT_VARIABLE _git_rev
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET
@@ -37,7 +37,8 @@ function(_ecc_placeopt_git_commit source_dir output)
   endif()
 endfunction()
 
-if(NOT ECC_PLACEOPT_GIT_COMMIT)
+set(ECC_PLACEOPT_GIT_COMMIT "" CACHE STRING "Optional ecc-placeopt git commit override for non-git source trees")
+if(NOT ECC_PLACEOPT_GIT_COMMIT OR ECC_PLACEOPT_GIT_COMMIT STREQUAL "unknown")
   _ecc_placeopt_git_commit("${CMAKE_CURRENT_SOURCE_DIR}" ECC_PLACEOPT_GIT_COMMIT)
 endif()
 find_program(PATCHELF_EXECUTABLE patchelf
@@ -98,7 +99,7 @@ if(ECC_TOOLS_SOURCE_DIR AND EXISTS "${ECC_TOOLS_SOURCE_DIR}/CMakeLists.txt")
   if(NOT TARGET EccTools::ieco AND TARGET ieco)
     add_library(EccTools::ieco ALIAS ieco)
   endif()
-  if(NOT ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT)
+  if(NOT ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT OR ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT STREQUAL "unknown")
     _ecc_placeopt_git_commit("${ECC_TOOLS_SOURCE_DIR}" ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT)
   endif()
   get_directory_property(_tools_opensta DIRECTORY "${ECC_TOOLS_SOURCE_DIR}" DEFINITION IECO_HAS_OPENSTA)
@@ -113,7 +114,8 @@ if(ECC_TOOLS_SOURCE_DIR AND EXISTS "${ECC_TOOLS_SOURCE_DIR}/CMakeLists.txt")
   message(STATUS "ECC-Tools joint source build enabled from ${ECC_TOOLS_SOURCE_DIR}")
 else()
   find_package(EccToolsPlaceopt REQUIRED)
-  if(NOT ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT AND DEFINED EccToolsPlaceopt_GIT_COMMIT AND NOT "${EccToolsPlaceopt_GIT_COMMIT}" STREQUAL "")
+  if((NOT ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT OR ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT STREQUAL "unknown")
+     AND DEFINED EccToolsPlaceopt_GIT_COMMIT AND NOT "${EccToolsPlaceopt_GIT_COMMIT}" STREQUAL "")
     set(ECC_PLACEOPT_ECCTOOLS_GIT_COMMIT "${EccToolsPlaceopt_GIT_COMMIT}")
   endif()
   if(EccToolsPlaceopt_OPENSTA_ENABLED)

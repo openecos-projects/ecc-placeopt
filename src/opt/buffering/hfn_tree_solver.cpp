@@ -11,11 +11,14 @@
 #include <unordered_set>
 
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
+#include "ecc_placeopt/opt/buffering/fanout_limits.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
 
 namespace ecc_placeopt::opt {
 
 namespace {
+
+using detail::boundedFanout;
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
@@ -271,8 +274,8 @@ bool buildPrebuiltBulkSuperLeaf(const std::vector<HfnSinkRecord>& sinks,
     return best;
   };
 
-  const size_t raw_leaf_fo = std::max<size_t>(4u, opts.max_leaf_fanout);
-  const size_t raw_trunk_fo = std::max<size_t>(4u, opts.max_trunk_fanout);
+  const size_t raw_leaf_fo = std::max<size_t>(2u, opts.max_leaf_fanout);
+  const size_t raw_trunk_fo = std::max<size_t>(2u, opts.max_trunk_fanout);
   const HfnRepeaterModel* rm_leaf =
       pickBestRep(static_cast<double>(raw_leaf_fo) * avg_sink_cap + leaf_wire_est, false);
   const HfnRepeaterModel* rm_trunk =
@@ -310,10 +313,8 @@ bool buildPrebuiltBulkSuperLeaf(const std::vector<HfnSinkRecord>& sinks,
                  static_cast<double>(rm_leaf->max_cap_f) * cap_hr * 0.90 - eff_leaf_wire);
     safe_leaf_fo = std::clamp<size_t>(
         static_cast<size_t>(std::floor(usable_cap / avg_sink_cap)), 2u, raw_leaf_fo);
-    if (rm_leaf->max_fanout > 0.0f) {
-      safe_leaf_fo = std::min<size_t>(safe_leaf_fo, std::max<size_t>(2u, static_cast<size_t>(rm_leaf->max_fanout)));
-    }
   }
+  safe_leaf_fo = boundedFanout(rm_leaf->max_fanout, safe_leaf_fo);
   size_t safe_trunk_fo = raw_trunk_fo;
   if (rm_trunk->max_cap_f > 0.0f) {
     const double child_cap = std::max<double>(std::max(rm_leaf->in_cap_f, rm_trunk->in_cap_f), 1e-15);
@@ -322,10 +323,9 @@ bool buildPrebuiltBulkSuperLeaf(const std::vector<HfnSinkRecord>& sinks,
                  static_cast<double>(rm_trunk->max_cap_f) * cap_hr * 0.90 - eff_trunk_wire);
     safe_trunk_fo = std::clamp<size_t>(
         static_cast<size_t>(std::floor(usable_cap / child_cap)), 2u, raw_trunk_fo);
-    if (rm_trunk->max_fanout > 0.0f) {
-      safe_trunk_fo = std::min<size_t>(safe_trunk_fo, std::max<size_t>(2u, static_cast<size_t>(rm_trunk->max_fanout)));
-    }
   }
+  safe_trunk_fo = boundedFanout(rm_trunk->max_fanout, safe_trunk_fo);
+  if (safe_leaf_fo < 2 || safe_trunk_fo < 2) return false;
 
   struct SubItem {
     bool is_node = false;
@@ -1139,6 +1139,22 @@ struct AnalyticalNetDelay {
 
 }  // namespace
 
+bool verifyLiveHfnFanout(const ieco::DesignView& design, ieco::TimingView& timing,
+                         ieco::NetId root, const std::vector<ieco::NetId>& children,
+                         uint32_t ceiling, const std::vector<uint32_t>& limits) {
+  // Standalone candidate verification has no pre-bound palette. Synchronize
+  // structure while the edit is still reversible, before reading the new pins.
+  if (limits.empty()) {
+    if (timing.activeBackend() == ieco::TimingBackendKind::kOpenSta) timing.reconcileReclaimedSlots();
+    else timing.updateIncremental();
+  }
+  ceiling = boundedFanout(timing.designMaxFanoutLimit(), ceiling);
+  auto within_limit = [&](ieco::NetId net) {
+    return detail::withinFanout(design, timing, net, ceiling, limits);
+  };
+  return within_limit(root) && std::all_of(children.begin(), children.end(), within_limit);
+}
+
 bool verifyLiveHfnTreePolarity(const ieco::DesignView& design, const ieco::TimingView& timing,
                                ieco::NetId root_net, const std::vector<ieco::PinId>& expected_sinks,
                                uint32_t& out_max_depth) {
@@ -1155,7 +1171,7 @@ bool verifyLiveHfnTreePolarity(const ieco::DesignView& design, const ieco::Timin
 
 bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView& timing,
                          const analysis::TechDesignScale& scale, ieco::MasterId m, bool is_inv,
-                         HfnRepeaterModel& out_model) {
+                         HfnRepeaterModel& out_model, uint32_t max_fanout) {
   out_model = HfnRepeaterModel{};
   if (m == ieco::kInvalidId) return false;
   const float ref_slew = std::max(scale.slew_typ, 20e-12f);
@@ -1168,7 +1184,8 @@ bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView&
                              std::isfinite(cin_f) ? cin_f : 0.0f);
   const float mcap = timing.masterMaxCap(m);
   const float mslew = timing.masterMaxSlew(m);
-  const float mfo = timing.designMaxFanoutLimit();
+  const auto mfo = boundedFanout(timing.designMaxFanoutLimit(), max_fanout);
+  if (mfo < 2) return false;
   const float r_drv = timing.masterDriveResistance(m, ieco::CornerMode::kLate);
   const double area = static_cast<double>(design.masterSize(m).area());
   if (cin <= 0.0f || area <= 0.0 || !std::isfinite(r_drv) || r_drv <= 0.0f) return false;
@@ -1180,7 +1197,7 @@ bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView&
   rm.in_cap_f = cin;
   rm.max_cap_f = (std::isfinite(mcap) && mcap > 0.0f) ? mcap : std::max(scale.max_cap_typ, cin * 16.0f);
   rm.max_slew_s = (std::isfinite(mslew) && mslew > 0.0f) ? mslew : std::max(scale.slew_typ * 4.0f, 200e-12f);
-  rm.max_fanout = (std::isfinite(mfo) && mfo > 0.0f) ? mfo : 0.0f;
+  rm.max_fanout = mfo == std::numeric_limits<uint32_t>::max() ? 0.0f : static_cast<float>(mfo);
   rm.area_dbu2 = area;
 
   const float c_lo = std::max(cin, 0.05f * rm.max_cap_f);
@@ -1249,7 +1266,7 @@ bool fitHfnRepeaterModel(const ieco::DesignView& design, const ieco::TimingView&
 std::vector<HfnRepeaterModel> buildHfnRepeaterPalette(
     const ieco::DesignView& design, const ieco::TimingView& timing,
     const analysis::TechDesignScale& scale, bool allow_inverters, bool compact_area_mode,
-    bool respect_dont_use) {
+    bool respect_dont_use, const std::vector<uint32_t>& limits) {
   std::vector<HfnRepeaterModel> bufs, invs;
 
   for (ieco::MasterId m = 0; m < design.numMasters(); ++m) {
@@ -1262,7 +1279,7 @@ std::vector<HfnRepeaterModel> buildHfnRepeaterPalette(
     if (analysis::isDelayCellName(name)) continue;
 
     HfnRepeaterModel rm;
-    if (!fitHfnRepeaterModel(design, timing, scale, m, is_inv, rm)) continue;
+    if (!fitHfnRepeaterModel(design, timing, scale, m, is_inv, rm, limits.at(m))) continue;
     if (is_inv) invs.push_back(std::move(rm));
     else bufs.push_back(std::move(rm));
   }
@@ -2150,11 +2167,8 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
               const HfnRepeaterModel& rm = palette[ri];
               if (inv_only && !rm.is_inv) continue;
               if (ch.cap_f > rm.max_cap_f * cap_hr) continue;
-              const uint32_t fo_lim =
-                  (rm.max_fanout > 0.0f)
-                      ? std::min<uint32_t>(static_cast<uint32_t>(rm.max_fanout),
-                                           std::max(opts.max_leaf_fanout, opts.max_trunk_fanout))
-                      : std::max(opts.max_leaf_fanout, opts.max_trunk_fanout);
+              const uint32_t fo_lim = boundedFanout(
+                  rm.max_fanout, std::max(opts.max_leaf_fanout, opts.max_trunk_fanout));
               if (ch.fanout > fo_lim) continue;
 
               // Slew feasibility at repeater output & farthest downstream sink (with Effort Assignment!)
@@ -2363,11 +2377,7 @@ std::vector<HfnCandidatePlan> solveHfnBufferTreeAnalytical(
     }
 
     // Evaluate ALL phase==0 root candidates against exact driver arc + exact analytical WNS/TNS/Hold!
-    const uint32_t root_fo_lim =
-        (driver.max_fanout > 0.0f)
-            ? std::min<uint32_t>(static_cast<uint32_t>(driver.max_fanout),
-                                 std::max(opts.max_trunk_fanout, 16u))
-            : std::max(opts.max_trunk_fanout, 16u);
+    const uint32_t root_fo_lim = boundedFanout(driver.max_fanout, opts.max_trunk_fanout);
     for (int32_t rid : frontier[static_cast<size_t>(root_node)][0]) {
       const DpState rst =
           propagateWire(rid, nodes[static_cast<size_t>(root_node)].loc, driver.loc);
@@ -2731,6 +2741,7 @@ int verifyAndCommitBestHfnCandidate(
   auto& design = session.design();
   auto& timing = session.timing();
   const auto orig_nid_rc = parasitics.snapshotNetRc(net);
+  if (!orig_nid_rc.had_rc && timing.hasNetRcTree(net)) return -1;
   const float base_global_wns = timing.globalMetrics().setup_wns;
 
   // Capture pure pre-mutation early hold slacks for EVERY sink (eliminates masked hold regression!).
@@ -2741,7 +2752,7 @@ int verifyAndCommitBestHfnCandidate(
 
   // Pre-clear OpenSTA parasitic network on high-fanout nets BEFORE rewiring pins so
   // sta_->disconnectPin() never triggers O(F^2) ConcreteParasiticNetwork::disconnectPin!
-  if (sinks.size() >= 64u && timing.hasNetRcTree(net)) {
+  if (sinks.size() >= 64u && orig_nid_rc.had_rc && timing.hasNetRcTree(net)) {
     timing.clearNetParasitics(net);
     timing.updateIncremental();
   }
@@ -2759,6 +2770,8 @@ int verifyAndCommitBestHfnCandidate(
     const auto edits = design.applyBufferTree(cand.plan, bio);
     if (!edits.ok) {
       tx->rollback();
+      parasitics.restoreNetRc(orig_nid_rc);
+      if (refresh_sta_on_rollback) timing.updateIncremental();
       return ev;
     }
 
@@ -2781,7 +2794,9 @@ int verifyAndCommitBestHfnCandidate(
     ev.actual_area_dbu2 = delta_area;
     ev.actual_bufs = bufs;
     ev.budget_ok = (live_area_dbu2 + delta_area <= max_area_dbu2 + 1e-6) &&
-                   (rem_buf_budget == 0 || bufs <= rem_buf_budget);
+                   (rem_buf_budget == 0 || bufs <= rem_buf_budget) &&
+                   verifyLiveHfnFanout(design, timing, net, created_nets,
+                                       std::max(opts.max_leaf_fanout, opts.max_trunk_fanout));
 
     auto rollbackAll = [&](bool refresh_now) {
       for (ieco::NetId cn : created_nets) {
@@ -2790,8 +2805,8 @@ int verifyAndCommitBestHfnCandidate(
       }
       timing.clearNetParasitics(net);
       tx->rollback();
+      parasitics.restoreNetRc(orig_nid_rc);
       if (refresh_now) {
-        parasitics.restoreNetRc(orig_nid_rc);
         timing.markDirtyNet(net);
         timing.updateIncremental();
       }
@@ -3022,12 +3037,12 @@ int verifyAndCommitBestHfnCandidate(
     }
     timing.clearNetParasitics(net);
     last_tx->rollback();
+    parasitics.restoreNetRc(orig_nid_rc);
     last_tx.reset();
     last_created_nets.clear();
   }
 
   if (winner < 0) {
-    parasitics.restoreNetRc(orig_nid_rc);
     timing.markDirtyNet(net);
     timing.updateIncremental();
     return -1;

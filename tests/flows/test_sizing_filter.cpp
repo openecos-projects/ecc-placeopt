@@ -13,6 +13,11 @@
 #include <ecc_placeopt/flows/star_tdp.h>
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/non_linear_place.h>
+#include <ecc_placeopt/ops/pin_pos/pin_pos.h>
+#include <ecc_placeopt/ops/routability/fast_egr_adapter.h>
+
+#include "PlaceoptSession.h"
+#include "../tiny_timing_design.hpp"
 
 #include <torch/torch.h>
 
@@ -368,6 +373,63 @@ int main() {
       0.0, cfg, placedb, *placer.data_collections,
       placer.op_collections, stage_cfg);
   placer.refresh_live_timing_topology(cfg, placedb, placer.pos);
+
+  // Use the live technology stack to route the synthetic timing graph.
+  {
+    namespace fs = std::filesystem;
+    fs::create_directories(rdir);
+    test_support::writeTinyTimingDesign(rdir);
+    test_support::addThirdRoutingLayer(rdir);
+    TORCH_CHECK(ecc_placeopt_native::initConfig({rdir / "db.json", "", ""}) &&
+                ecc_placeopt_native::initTechLef(rdir / "tech.lef") &&
+                ecc_placeopt_native::initLef({rdir / "cells.lef"}) &&
+                ecc_placeopt_native::readDef(rdir / "design.def"));
+    auto dp = cfg;
+    dp.io.design_inputs.tech_lef_path = (rdir / "tech.lef").string();
+    dp.io.design_inputs.lef_paths = {rdir / "cells.lef"};
+    dp.gp.detailed_place_timing_weight_flag = true;
+    dp.gp.detailed_place_timing_weight_mode = DetailedPlaceTimingWeightMode::StarTdp;
+    dp.timing.star.exact_egr_rc_calibration = true;
+    const auto table = rdir / "dp.captab";
+    test_support::writeText(table, test_support::kThermalTable);
+    auto& d = dp.discrete;
+    d.s5b1_cone_opt_captbl_file = table.string();
+    d.s5b1_cone_opt_strict_captbl = true;
+    d.s5b1_cone_opt_min_route_layer = 0;
+    d.s5b1_cone_opt_max_route_layer = 1;
+    const auto pins = (*placer.op_collections.pin_pos_op)(placer.pos);
+    const auto cap = torch::full({6}, 0.001, torch::kFloat64);
+    for (const auto [temperature, expected] : {std::pair{0., 27.}, {25., 30.}, {125., 42.}}) {
+      d.s5b1_cone_opt_late_temperature_c = temperature;
+      const auto result = ops::compute_exact_egr_star_tdp_calibration(dp, placedb, pins, {cap, cap, cap}, {});
+      TORCH_CHECK(result.active && result.routed_nets > 0 && !result.seg_rc_cal.segs.empty(),
+                  "missing live StarTdp segments");
+      for (const auto& seg : result.seg_rc_cal.segs) {
+        TORCH_CHECK(std::abs(seg.r_per_um - expected) < 1e-5, "incorrect drawn-width R ", seg.r_per_um);
+      }
+    }
+    auto wave = [&] {
+      return evaluate_star_tdp_adjoints(*model, dp, placedb, *placer.data_collections,
+                                        placer.op_collections, placer.pos, "post_crit_hop_wave");
+    };
+    const auto cold = wave();
+    const auto warm = wave();
+    TORCH_CHECK(cold.egr_calibrated && !cold.egr_cache_hit && warm.egr_cache_hit,
+                "DP did not reuse a compatible ExactEGR calibration");
+    const auto timestamp = fs::last_write_time(table);
+    test_support::writeText(table, std::string(fs::file_size(table), 'x'));
+    fs::last_write_time(table, timestamp);
+    bool failed = false;
+    try {
+      (void)evaluate_detailed_place_guidance(model.get(), dp, placedb, *placer.data_collections,
+                                              placer.op_collections, placer.pos, "post_crit_hop_wave");
+    } catch (const std::runtime_error& error) {
+      failed = std::string_view(error.what()).starts_with("strict_captbl:");
+    }
+    TORCH_CHECK(failed, "DP reused stale calibration or swallowed a strict CapTable failure");
+    invalidate_dp_exact_egr_cache();
+    ecc_placeopt_native::resetData();
+  }
 
   // 2. common_incremental_sta_skip_reason checks
   {

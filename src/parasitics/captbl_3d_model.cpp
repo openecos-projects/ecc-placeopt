@@ -1183,15 +1183,15 @@ double CapTable3DModel::evalLayerCapFf(int32_t layer, double u_self, double s_be
   if (layer < 0 || layer >= static_cast<int32_t>(bound_layers_.size())) return 0.0;
   const auto& bl = bound_layers_[static_cast<size_t>(layer)];
   const double u_raw = std::clamp(u_self, 0.0, 1.0);
-  const double u_eff = is_clock ? (u_raw * u_raw)
-                                : ((u_raw > 0.0) ? std::pow(u_raw, params_.signal_cluster_gamma)
-                                                 : 0.0);
-  const double om = 1.0 - u_eff;
-  const double om2 = om * om;
-  const std::array<double, 5> p = {u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
-
   // Exact 4-plate bilinear electrostatic evaluation when loaded from OPEN_CAPTAB 1.0.
   if (bl.has_plate_tiers) {
+    const double u_pow = (u_raw > 0.0) ? std::pow(u_raw, params_.open_signal_cluster_gamma) : 0.0;
+    const double u_floor = std::clamp(params_.signal_local_cluster_floor, 0.0, 1.0);
+    const double u_eff = is_clock ? (u_raw * u_raw) : (u_floor + (1.0 - u_floor) * u_pow);
+    const double om = 1.0 - u_eff;
+    const double om2 = om * om;
+    const std::array<double, 5> p = {
+        u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
     std::array<double, 4> c_plate{};
     for (size_t q = 0; q < 4; ++q) {
       if (!bl.has_plate[q]) continue;
@@ -1217,12 +1217,24 @@ double CapTable3DModel::evalLayerCapFf(int32_t layer, double u_self, double s_be
         bl.has_plate[kBoth] ? c_plate[kBoth]
                             : (bl.has_plate[kBelow] ? c_below : (bl.has_plate[kAbove] ? c_above : c_open));
 
-    const double sb = std::clamp(s_below, 0.0, 1.0);
+    // Combine routed and background coverage without double counting their overlap.
+    const double sb_raw = std::clamp(s_below, 0.0, 1.0);
+    const double bg_below = std::clamp(params_.open_bg_shield_below, 0.0, 1.0);
+    const double sb = 1.0 - (1.0 - sb_raw) * (1.0 - bg_below);
     const bool can_shield_above = bl.has_plate[kAbove] || bl.has_plate[kBoth];
-    const double sa = can_shield_above ? std::clamp(s_above, 0.0, 1.0) : 0.0;
+    const double sa_raw = can_shield_above ? std::clamp(s_above, 0.0, 1.0) : 0.0;
+    const double bg_above = std::clamp(params_.open_bg_shield_above, 0.0, 1.0);
+    const double sa = can_shield_above ? (1.0 - (1.0 - sa_raw) * (1.0 - bg_above)) : 0.0;
     return (1.0 - sb) * (1.0 - sa) * c_open + sb * (1.0 - sa) * c_below +
            (1.0 - sb) * sa * c_above + sb * sa * c_both;
   }
+
+  const double u_eff = is_clock ? (u_raw * u_raw)
+                                : ((u_raw > 0.0) ? std::pow(u_raw, params_.signal_cluster_gamma)
+                                                 : 0.0);
+  const double om = 1.0 - u_eff;
+  const double om2 = om * om;
+  const std::array<double, 5> p = {u_eff, u_eff * om, u_eff * om2, u_eff * om2 * om, om2 * om2};
 
   double c_frg = 0.0;
   double c_cc = 0.0;
@@ -1438,7 +1450,8 @@ double CapTable3DModel::viaCapF(int32_t lower_layer, int32_t upper_layer, int32_
 double CapTable3DModel::layerResOhmPerM(int32_t layer) const {
   if (!loaded_ || bound_layers_.empty()) return 0.0;
   const int32_t l = std::clamp(layer, 0, static_cast<int32_t>(bound_layers_.size()) - 1);
-  return bound_layers_[static_cast<size_t>(l)].res_ohm_per_m;
+  const double r = bound_layers_[static_cast<size_t>(l)].res_ohm_per_m;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 double CapTable3DModel::layerResOhmPerM(int32_t layer, double temp_c,
@@ -1447,17 +1460,18 @@ double CapTable3DModel::layerResOhmPerM(int32_t layer, double temp_c,
   const int32_t l = std::clamp(layer, 0, static_cast<int32_t>(bound_layers_.size()) - 1);
   const auto& bl = bound_layers_[static_cast<size_t>(l)];
   if (bl.raw_idx < 0 || static_cast<size_t>(bl.raw_idx) >= raw_layers_.size()) {
-    return bl.res_ohm_per_m;
+    return layerResOhmPerM(l);
   }
   const auto& rl = raw_layers_[static_cast<size_t>(bl.raw_idx)];
   const double r_sq = rl.sheet_res.atTemperature(temp_c);
-  if (!(r_sq > 0.0)) return bl.res_ohm_per_m;
+  if (!(r_sq > 0.0)) return layerResOhmPerM(l);
   const double width_um =
       (width_conv == ResistanceWidthConvention::kTechnologyEffectiveWidth && rl.min_width_um > 0.0)
           ? rl.min_width_um
           : ((bl.nom_width_um > 0.0) ? bl.nom_width_um : rl.min_width_um);
-  if (!(width_um > 0.0)) return bl.res_ohm_per_m;
-  return (r_sq / width_um) * 1e6;
+  if (!(width_um > 0.0)) return layerResOhmPerM(l);
+  const double r = (r_sq / width_um) * 1e6;
+  return std::isfinite(r) && r > 0.0 ? r : layerResOhmPerM(l);
 }
 
 double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer) const {
@@ -1470,7 +1484,7 @@ double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer) cons
   for (int32_t l = lo; l < hi; ++l) {
     r += via_res_step_ohm_[static_cast<size_t>(l)];
   }
-  return r;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer, double temp_c) const {
@@ -1490,7 +1504,7 @@ double CapTable3DModel::viaResOhm(int32_t lower_layer, int32_t upper_layer, doub
       r += via_res_step_ohm_[static_cast<size_t>(l)];
     }
   }
-  return r;
+  return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
 }  // namespace ecc_placeopt::parasitics

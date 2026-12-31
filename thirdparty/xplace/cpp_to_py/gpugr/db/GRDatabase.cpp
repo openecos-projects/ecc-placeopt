@@ -406,12 +406,12 @@ void GRDatabase::addFixObs() {
                 int leny = rule.cutSize.second * rule.numCutRows + rule.cutSpacing.second * (rule.numCutRows - 1);
                 int dx = lenx / 2 + rule.botEnclosure.first;
                 int dy = leny / 2 + rule.botEnclosure.second;
-                if (rule.botLayer->rIndex > 0) {
+                if (rule.botLayer && rule.botLayer->rIndex > 0) {
                     fixObs.emplace_back(rule.botLayer->rIndex, via.x - dx, via.y - dy, via.x + dx, via.y + dy);
                 }
                 dx = lenx / 2 + rule.topEnclosure.first;
                 dy = leny / 2 + rule.topEnclosure.second;
-                if (rule.topLayer->rIndex > 0) {
+                if (rule.topLayer && rule.topLayer->rIndex > 0) {
                     fixObs.emplace_back(rule.topLayer->rIndex, via.x - dx, via.y - dy, via.x + dx, via.y + dy);
                 }
             }

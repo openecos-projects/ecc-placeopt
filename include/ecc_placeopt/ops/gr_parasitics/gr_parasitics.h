@@ -18,6 +18,9 @@ struct GRRCParameters {
   std::vector<std::string> layer_names;
   std::vector<double> resistance_per_um, capacitance_per_um, via_resistance;
   std::vector<std::pair<std::string, std::string>> sources;
+  std::vector<double> drawn_width_um;
+  static std::vector<double> widths_from_lefs(const std::vector<std::string>& paths,
+                                               const std::vector<std::string>& layers);
   static GRRCParameters from_lefs(const std::vector<std::string>& paths, const std::vector<std::string>& layers);
 };
 

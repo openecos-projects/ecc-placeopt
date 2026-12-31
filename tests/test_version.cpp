@@ -13,7 +13,7 @@ int main() {
   std::string commit = ecc_placeopt::git_commit();
   const bool expected_cuda = ECC_PLACEOPT_HAS_CUDA != 0;
   auto sum = (torch::arange(4) * 2).sum().item<int64_t>();
-  if (rel_version != "0.1.0" || version.rfind("2.", 0) != 0 || commit.empty()
+  if (rel_version != "0.2.0" || version.rfind("2.", 0) != 0 || commit.empty()
       || ecc_placeopt::cuda_built() != expected_cuda || sum != 12) {
     std::fprintf(stderr, "unexpected version=%s torch_version=%s commit=%s cuda=%d sum=%lld\n",
                  rel_version.c_str(), version.c_str(), commit.c_str(),

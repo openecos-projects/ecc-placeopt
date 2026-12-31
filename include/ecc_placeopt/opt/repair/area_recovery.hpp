@@ -57,6 +57,15 @@ struct AreaRecoveryResult {
 
 namespace detail {
 
+/// Continuous scale-invariant cold-corner VT reserve (`WCL_m40` / `-40C` HVT temperature
+/// inversion protection): forbids downgrading VT (e.g. RVT/LVT -> HVT) on paths with less
+/// than `min(8% * clk_period, 750 ps)` of hot-corner slack headroom, even on setup-clean
+/// designs (`WNS >= 0`) where `failing_design == false`.
+inline float computeAreaRecoveryColdVtReserveS(float eff_clk_period_s) {
+  if (!std::isfinite(eff_clk_period_s) || eff_clk_period_s <= 0.0f) return 0.0f;
+  return std::min(0.08f * eff_clk_period_s, 750.0e-12f);
+}
+
 /// Align AreaRecovery's slack floor to live unclamped `raw_setup_wns` (and non-ICG `reg2reg`
 /// raw setup WNS!) so AreaRecovery never downsizes critical positive-slack frequency headroom
 /// even when another path group (e.g. `reg2icg` or I/O) is negative.

@@ -175,11 +175,16 @@ else
   extra_cmake_args+=("-DECC_PLACEOPT_ENABLE_CUDA=OFF")
 fi
 
-git_commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo "unknown")
+if [ -n "${ECC_PLACEOPT_ABC_SOURCE_DIR:-}" ]; then
+  extra_cmake_args+=("-DECC_PLACEOPT_ABC_SOURCE_DIR=$ECC_PLACEOPT_ABC_SOURCE_DIR")
+fi
+
+git_commit=${ECC_PLACEOPT_GIT_COMMIT:-$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo "unknown")}
 
 echo "==> Configuring standalone release in $build_dir (CUDA=$cuda, BUNDLE_GLIBC=$bundle_glibc, commit=${git_commit:0:7})"
 "$cmake_bin" -S "$repo" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_LIBDIR=lib \
   -DECC_PLACEOPT_GIT_COMMIT="$git_commit" \
   -DTorch_DIR="$torch_dir" \
   -DEccToolsPlaceopt_DIR="$ecc_tools_dir" \

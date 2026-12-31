@@ -26,6 +26,7 @@
 #include <ecc_placeopt/flows/repair_buffering.h>
 #include <ecc_placeopt/flows/route_opt_unified.hpp>
 #include <ecc_placeopt/flows/unified_flow_types.hpp>
+#include <ecc_placeopt/legalizer/placement_checker.hpp>
 #include <ecc_placeopt/opt/repair/remove_buffers.hpp>
 #include <ecc_placeopt/opt/phymap/phymap_resyn.hpp>
 #include <ecc_placeopt/opt/resyn/lowstack_cone_resyn.hpp>
@@ -40,18 +41,30 @@
 #include <ecc_placeopt/nesterov_accelerated_gradient_optimizer.h>
 #include <ecc_placeopt/version.h>
 #include <ecc_placeopt/runtime_profile.h>
+#include <ecc_placeopt/runtime/ecos_runtime.hpp>
 
 #include "PlaceoptSession.h"
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_set>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace ecc_placeopt;
@@ -67,6 +80,8 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "                    [--output-def <out.def>] [--output-verilog <out.v>] [--macro-tcl <out.tcl>]\n"
         "                    [--result-dir <dir>] [--ppa <ppa.json>] [--telemetry-json <telemetry.json>]\n"
         "                    [--stop-after <stage>] [--resume-from <stage>] [--checkpoint-dir <dir>]\n"
+        "                    [--progress-jsonl <path>] [--clock-tree-out-dir <dir>]\n"
+        "                    [--geometry-snapshot-dir <dir> [--geometry-thumbnail <png>]]\n"
         "                    [--set key=<json>]...\n"
         "\n"
         "Timing, Libraries & 3D CapTable RC:\n"
@@ -76,6 +91,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--spef <setup.spef> [--min-spef <hold.spef>]] [--timing-rc-mode <placement|gr|spef>] [--flow-kind <kind>]\n"
         "  [--sizer-config <sizer.json>] [--gr-setup-use-lef-rc <0|1>]\n"
         "  [--captbl <late.captbl>] [--early-captbl <early.captbl>] [--early-res-captbl <early_res.captbl>]\n"
+        "  [--strict-captbl <0|1>] [--clock-policy <auto|ideal|propagated|none>]\n"
         "  [--late-temp-c <celsius>] [--early-temp-c <celsius>]\n"
         "  [--hold-margin <ns>] [--slew-margin <frac|pct>] [--cap-margin <frac|pct>]\n"
         "  [--max-fanout <N>] [--max-utilization <ratio>] (default: 0.96)\n"
@@ -116,6 +132,7 @@ int usage(std::ostream& os = std::cerr, int exit_code = 2) {
         "  [--post-gr-vg-probes <count>] [--post-gr-vg-policy legacy|prefilter|per-net|joint]\n"
         "  [--post-gr-setup-search branches,branch-drivers,drivers,frontier,depth,backup,pin-flow,checkpoint,adaptive,profile]\n"
         "  [--post-gr-setup-sdc <setup.sdc> --post-gr-setup-lib <setup.lib>]...\n"
+        "  [--post-gr-setup-temp-c <celsius>]\n"
         "  [--post-gr-setup-use-hold-rc <0|1>] [--post-gr-setup-only <0|1>]\n"
         "  [--post-gr-setup-worst-tns <0|1>] [--post-gr-setup-passes <count>]\n"
         "  [--post-gr-setup-repair-test-hold <0|1>] [--post-gr-drv-reserve-share <0..1>]\n"
@@ -180,25 +197,237 @@ void ensure_bundled_tcl_library(const char* argv0) {
   }
 }
 
-}  // namespace
+using Args = std::map<std::string, std::string>;
 
-int main(int argc, char** argv) {
-  ensure_bundled_tcl_library(argc > 0 ? argv[0] : nullptr);
-  refresh_runtime_env();
-  RuntimeProfileSession runtime_profile;
-  ECC_PLACEOPT_PROFILE_SCOPE("engine");
-  for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      return usage(std::cout, 0);
+void checkCancellation() {
+  if (runtime::isCancelRequested()) throw std::runtime_error("cancelled by signal");
+}
+
+struct CliRun {
+  runtime::ManagedToolResultBuilder result;
+  std::optional<runtime::ProgressJsonlWriter> progress;
+  bool database_started = false;
+
+  void event(const std::string& stage, const std::string& kind, const std::string& detail = {}) {
+    if (kind == "stage_start" && stage != "run") {
+      result.terminal_stage = stage;
+#if ECC_PLACEOPT_HAS_IECO
+      const auto id = flows::parseUnifiedStage(stage);
+      runtime::setCrashStageId(id == flows::UnifiedStage::kNone ? 10 : static_cast<uint32_t>(id));
+#else
+      runtime::setCrashStageId(10);
+#endif
+    }
+    if (progress) progress->write(stage, kind, detail);
+  }
+
+  void startPlacement(const PlaceOptConfig& cfg, const std::string& stage) {
+    checkCancellation();
+    result.gpu = cfg.device.gpu;
+    event(stage, "stage_start");
+#if ECC_PLACEOPT_HAS_CUDA
+    if (result.gpu && (!torch::cuda::is_available() ||
+                       cfg.device.gpu_id >= static_cast<int64_t>(torch::cuda::device_count()))) {
+      throw std::runtime_error("CUDA placement device unavailable");
+    }
+#endif
+  }
+
+  void writeReport(const std::string& role, const fs::path& path, const std::string& json) {
+    if (path.has_parent_path()) fs::create_directories(path.parent_path());
+    std::ofstream output(path);
+    output << json << '\n';
+    output.close();
+    if (!output) throw std::runtime_error("cannot write " + path.string());
+    result.artifacts.emplace_back(role, path);
+  }
+};
+
+void configureEngine(PlacementEngine& engine, const std::string& subflow) {
+  engine.cancel_requested_fn = runtime::isCancelRequested;
+  engine.iteration_hook = runtime::makeGpReplayIterationHook(&engine.placedb, &engine.cfg, subflow);
+  if (!runtime_env().gp_state_trace_jsonl.empty()) {
+    const std::filesystem::path trace_path = runtime_env().gp_state_trace_jsonl;
+    const auto limit = runtime_env().gp_state_trace_steps;
+    if (trace_path.has_parent_path()) std::filesystem::create_directories(trace_path.parent_path());
+    engine.iteration_hook = [trace_path, limit, replay = std::move(engine.iteration_hook)](
+        const EvalMetrics& metric, const torch::Tensor& pos,
+        const NesterovAcceleratedGradientOptimizer& optimizer) {
+      if (replay) replay(metric, pos, optimizer);
+      if (!metric.iteration || *metric.iteration >= limit) return;
+      const auto values = [](const torch::Tensor& tensor) -> Params::Json {
+        if (!tensor.defined()) return nullptr;
+        auto cpu = tensor.detach().to(torch::kCPU, torch::kFloat64).contiguous();
+        return std::vector<double>(cpu.data_ptr<double>(), cpu.data_ptr<double>() + cpu.numel());
+      };
+      Params::Json record{{"iteration", *metric.iteration}, {"pos", values(pos)},
+          {"objective", values(metric.objective)}, {"gamma", values(metric.gamma)},
+          {"density_weight", values(metric.density_weight)}, {"overflow", values(metric.overflow)},
+          {"u_k", values(optimizer.u_k)}, {"v_k", values(optimizer.v_k)},
+          {"g_k", values(optimizer.g_k)}, {"g_k_1", values(optimizer.g_k_1)},
+          {"a_k", values(optimizer.a_k)}, {"alpha_k", values(optimizer.alpha_k)},
+          {"lr", optimizer.lr_tensor.defined() ? values(optimizer.lr_tensor)
+              : Params::Json::array({optimizer.lr_value.value_or(0.)})},
+          {"obj_eval_count", optimizer.obj_eval_count}};
+      std::ofstream stream(trace_path, std::ios::app);
+      stream.exceptions(std::ios::failbit | std::ios::badbit);
+      stream << record.dump() << '\n';
+    };
+  }
+}
+
+// Both direct serialization and checkpoint reuse replace the directory entry.
+// Writing through an existing destination could modify a sealed sibling inode.
+void materializeFinalArtifact(const fs::path& src, const fs::path& dst,
+                              bool (*direct_save)(const fs::path&, bool)) {
+  if (dst.has_parent_path()) fs::create_directories(dst.parent_path());
+  const bool copy = !src.empty() && dst.extension() != ".gz" && fs::is_regular_file(src);
+  std::error_code ec;
+  if (copy && fs::equivalent(src, dst, ec) && !ec && !fs::is_symlink(dst) &&
+      fs::hard_link_count(dst, ec) == 1 && !ec) return;
+
+  static std::atomic<uint64_t> seq{0};
+  auto tmp = dst.parent_path() / ("." + dst.filename().string() + ".tmp." +
+                                 std::to_string(::getpid()) + "." + std::to_string(seq++));
+  if (!copy) {
+    // Native exporters select compression by suffix.
+    tmp += dst.extension();
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) throw std::runtime_error("cannot create " + tmp.string());
+    ::close(fd);
+  }
+  try {
+    if (copy) {
+      if (!fs::copy_file(src, tmp, fs::copy_options::none, ec) || ec) {
+        throw std::runtime_error("failed to copy " + src.string() + " to " + tmp.string());
+      }
+    } else if (!direct_save(tmp, true)) {
+      throw std::runtime_error("failed to write " + dst.string());
+    }
+    if (!fs::is_regular_file(tmp) || fs::is_symlink(tmp) || fs::hard_link_count(tmp) != 1 ||
+        fs::file_size(tmp) == 0 ||
+        (copy && fs::file_size(tmp) != fs::file_size(src))) {
+      throw std::runtime_error("invalid final artifact " + tmp.string());
+    }
+    fs::rename(tmp, dst);
+  } catch (...) {
+    if (!copy || ec != std::errc::file_exists) fs::remove(tmp, ec);
+    throw;
+  }
+}
+
+void exportDesign(CliRun& run, const Args& args, const fs::path& def = {}, const fs::path& verilog = {}) {
+  if (args.count("output-def")) {
+    materializeFinalArtifact(def, args.at("output-def"), ecc_placeopt::io::exportCleanDef);
+    run.result.artifacts.emplace_back("output-def", args.at("output-def"));
+  }
+  if (args.count("output-verilog")) {
+    materializeFinalArtifact(verilog, args.at("output-verilog"), ecc_placeopt::io::exportCleanVerilog);
+    run.result.artifacts.emplace_back("output-verilog", args.at("output-verilog"));
+  }
+}
+
+void exportSnapshots(CliRun& run, const Args& args) {
+  auto& result = run.result;
+  if (args.count("clock-tree-out-dir")) {
+    const auto& dir = args.at("clock-tree-out-dir");
+    if (!result.clock_tree_exported) {
+      const auto saved = ecc_placeopt_native::saveClockTreeBinary(dir);
+      if (!saved.ok) throw std::runtime_error("clock tree export failed: " + saved.message);
+      result.clock_tree_exported = true;
+    }
+    const fs::path base(dir);
+    for (const char* part : {"meta", "nodes", "edges", "timing", "strings"}) {
+      const fs::path file = base / (std::string("geometry.clock_tree.") + part + ".bin");
+      std::error_code ec;
+      if (fs::is_regular_file(file, ec) && !ec) {
+        result.artifacts.emplace_back(std::string("clock-tree-") + part, file.string());
+      }
     }
   }
+  if (args.count("geometry-snapshot-dir")) {
+    ecc_placeopt_native::GeometrySnapshotOptions options;
+    options.output_dir = args.at("geometry-snapshot-dir");
+    if (args.count("geometry-thumbnail")) options.thumbnail_path = args.at("geometry-thumbnail");
+    if (result.invoked_icts || args.count("clock-tree-out-dir") || result.mode == "ccopt_unified") {
+      options.clock_tree_stage = "cts";
+    }
+    const auto saved = ecc_placeopt_native::saveGeometrySnapshot(options);
+    if (!saved.ok) throw std::runtime_error("geometry snapshot failed: " + saved.message);
+    result.artifacts.emplace_back("geometry-snapshot", saved.manifest_path);
+    if (!options.thumbnail_path.empty()) result.artifacts.emplace_back("geometry-thumbnail", options.thumbnail_path);
+  }
+}
+
+int runCli(int argc, char** argv, CliRun& run) {
+  static const std::unordered_set<std::string> known_options = {
+      "cap-margin", "captbl", "checkpoint-dir", "clock-policy", "clock-tree-out-dir", "cone-opt",
+      "cone-opt-area-budget", "cone-opt-windows", "coneopt-flow-ranking",
+      "coneopt-independent-topology-waves", "coneopt-per-group-band", "coneopt-slack-loss-cones", "config",
+      "cts-config", "cts-work-dir", "db-config", "def", "deferred-midplace-opt", "design",
+      "diff-sizing-config", "disable-gp-routability", "dont-use", "dr-mode", "early-captbl",
+      "early-exact-egr", "early-res-captbl", "early-temp-c", "enable-coarse-fine-split",
+      "enable-detailed-route", "enable-fast-egr", "enable-hold-repair", "enable-midplace-abc-resyn",
+      "enable-midplace-gobi", "enable-midplace-hfn", "enable-midplace-lowstack-resyn",
+      "enable-midplace-resyn", "enable-midplace-resyn-v2", "enable-midplace-resyn-v2-b2b",
+      "enable-midplace-resyn-v2-compact", "enable-midplace-resyn-v2-dual-lib",
+      "enable-midplace-resyn-v2-shadow", "enable-midplace-resyn-v2-wire-load", "enable-post-cts-opt",
+      "enable-post-place-resyn", "enable-post-place-resyn-a1", "enable-post-place-resyn-a2",
+      "enable-pre-cts-useful-skew", "enable-preplace-drv", "enable-preplace-lowstack-resyn",
+      "enable-stage2b-diff-sizing", "enable-two-tier-hfn", "enable-useful-skew", "fail-on-dr-drc",
+      "flow-kind",
+      "geometry-snapshot-dir", "geometry-thumbnail", "gr-router", "gr-setup-use-lef-rc", "help",
+      "hold-margin", "inflation-buffering", "l-shape-pr600-align", "late-temp-c", "lib", "link-lib",
+      "macro-tcl", "max-fanout", "max-route-layer", "max-utilization", "midplace-lowstack-min-delay",
+      "midplace-lowstack-scope", "min-lib", "min-route-layer", "min-sdc", "min-spef", "mode", "output-def",
+      "output-verilog", "phase2-engine", "phase2-max-cones", "phase2-shadow", "phymap-shadow",
+      "post-cts-coneopt-inverter-pair", "post-cts-coneopt-load-isolation",
+      "post-cts-coneopt-max-area-growth", "post-cts-coneopt-only", "post-gr-branch-split",
+      "post-gr-data-only", "post-gr-drv-reserve-share", "post-gr-early-tree", "post-gr-logic-isolation",
+      "post-gr-setup-lib", "post-gr-setup-only", "post-gr-setup-passes", "post-gr-setup-repair-test-hold",
+      "post-gr-setup-sdc", "post-gr-setup-search", "post-gr-setup-temp-c",
+      "post-gr-setup-use-hold-rc", "post-gr-setup-worst-tns",
+      "post-gr-tns-polish", "post-gr-vg-policy", "post-gr-vg-probes", "post-gr-vt-sweep", "ppa",
+      "pre-cts-uskew-max-pull-ps", "pre-cts-uskew-max-push-ps", "prehold-coneopt-unlock-hold",
+      "preplace-lowstack-min-delay", "preplace-lowstack-scope", "progress-jsonl", "result-dir",
+      "resume-from", "rt-config", "rt-temp-dir", "rt-threads", "s4-dmetric-mainline", "s5b1-buffering",
+      "s5b1-cone-opt", "s5b1-cone-opt-area-budget", "s5b1-cone-opt-windows", "sdc", "set", "sizer-config",
+      "slew-margin", "spef", "sta-backend", "sta-delay-calc", "sta-threads", "stop-after", "strict-captbl",
+      "telemetry-json", "test-min-sdc", "test-sdc", "timing-rc-mode", "version",
+  };
+  bool help = false;
+  std::string unknown;
+  std::string progress_path;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) help = true;
+    if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+      if (std::strcmp(argv[i], "--mode") == 0) run.result.mode = argv[i + 1];
+      if (std::strcmp(argv[i], "--progress-jsonl") == 0) progress_path = argv[i + 1];
+    }
+    if (std::strncmp(argv[i], "--", 2) == 0 && !known_options.count(argv[i] + 2) && unknown.empty()) {
+      unknown = argv[i];
+    }
+  }
+  if (unknown.empty() && help) return usage(std::cout, 0);
   if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
     std::cout << "ecc-placeopt " << version() << " (" << git_commit()
               << ", LibTorch " << torch_version() << ", CUDA=" << (cuda_built() ? "on" : "off") << ")\n";
     return 0;
   }
+  // Include CLI validation failures in progress, while preserving exit 2 for
+  // unknown flags even if the requested progress file is unwritable.
+  if (!progress_path.empty()) {
+    try {
+      run.progress.emplace(progress_path);
+      run.result.artifacts.emplace_back("progress-jsonl", progress_path);
+      run.event("run", "stage_start", run.result.mode);
+    } catch (const std::exception&) {
+      if (unknown.empty()) throw;
+    }
+  }
+  if (!unknown.empty()) throw std::invalid_argument("unknown option '" + unknown + "'");
   if (argc % 2 == 0) return usage();
-  std::map<std::string, std::string> args;
+  Args args;
   std::vector<std::string> overrides;
   std::vector<std::string> cli_libs;
   std::vector<std::string> cli_min_libs;
@@ -206,7 +435,8 @@ int main(int argc, char** argv) {
   std::vector<std::string> cli_post_gr_setup_libs;
   std::vector<std::string> cli_dont_use;
   for (int i = 1; i + 1 < argc; i += 2) {
-    if (std::strncmp(argv[i], "--", 2) != 0) return usage();
+    if (std::strncmp(argv[i], "--", 2) != 0 || std::strncmp(argv[i + 1], "--", 2) == 0 ||
+        std::strcmp(argv[i], "--version") == 0) return usage();
     if (std::strcmp(argv[i], "--set") == 0) {
       overrides.emplace_back(argv[i + 1]);
     } else if (std::strcmp(argv[i], "--lib") == 0) {
@@ -232,18 +462,36 @@ int main(int argc, char** argv) {
        mode == "ccopt_unified" || mode == "route_opt_unified");
   if (!is_unified_mode && mode != "placement" && mode != "legalization" &&
       mode != "macro_placement" && mode != "diff_sizing" && mode != "diff_opt") {
-    std::cerr << "ecc-placeopt: unsupported mode '" << mode << "'\n";
-    return 2;
+    throw std::invalid_argument("unsupported mode '" + mode + "'");
   }
   if (!is_unified_mode && !args.count("config")) return usage();
 
-  int status = 0;
+  if (args.count("geometry-thumbnail") && !args.count("geometry-snapshot-dir")) {
+    throw std::invalid_argument("--geometry-thumbnail requires --geometry-snapshot-dir");
+  }
+  for (const char* key : {"clock-tree-out-dir", "geometry-snapshot-dir", "geometry-thumbnail"}) {
+    if (args.count(key) && args.at(key).empty()) {
+      throw std::invalid_argument(std::string("--") + key + " requires a nonempty path");
+    }
+  }
+  if (args.count("early-captbl") && args.count("early-res-captbl")) {
+    throw std::invalid_argument("--early-captbl and --early-res-captbl are mutually exclusive");
+  }
+  if (args.count("strict-captbl") && args["strict-captbl"] != "0" && args["strict-captbl"] != "1") {
+    throw std::invalid_argument("--strict-captbl expects 0 or 1");
+  }
+  checkCancellation();
+  ensure_bundled_tcl_library(argc > 0 ? argv[0] : nullptr);
+  refresh_runtime_env();
+  RuntimeProfileSession runtime_profile;
+  ECC_PLACEOPT_PROFILE_SCOPE("engine");
   try {
     if (args.count("post-gr-vg-policy") && mode != "unified_flow" && mode != "route_opt_unified") {
       throw std::invalid_argument("--post-gr-vg-policy requires unified_flow or route_opt_unified");
     }
     const bool has_post_gr_setup = args.count("post-gr-setup-sdc") ||
                                    !cli_post_gr_setup_libs.empty() ||
+                                   args.count("post-gr-setup-temp-c") ||
                                    args.count("post-gr-setup-only") ||
                                    args.count("post-gr-setup-worst-tns") ||
                                    args.count("post-gr-setup-repair-test-hold") ||
@@ -269,6 +517,14 @@ int main(int argc, char** argv) {
     }
     if (is_unified_mode) {
 #if ECC_PLACEOPT_HAS_IECO
+      flows::UnifiedFlowConfig ucfg;
+      if (args.count("clock-policy")) ucfg.clock_policy = flows::parseClockPolicy(args.at("clock-policy"));
+      if (args.count("clock-tree-out-dir")) ucfg.clock_tree_out_dir = args.at("clock-tree-out-dir");
+      if (args.count("geometry-snapshot-dir")) ucfg.geometry_snapshot_dir = args.at("geometry-snapshot-dir");
+      ucfg.cancel_requested_fn = runtime::isCancelRequested;
+      ucfg.progress_fn = [&](const std::string& stage, const std::string& kind, const std::string& detail) {
+        run.event(stage, kind, detail);
+      };
       auto parseStrictUnifiedStage = [](const std::string& raw, const char* flag) -> flows::UnifiedStage {
         const auto parsed = flows::parseUnifiedStage(raw);
         if (parsed == flows::UnifiedStage::kNone) {
@@ -280,19 +536,39 @@ int main(int argc, char** argv) {
         return parsed;
       };
       auto parseStrictFiniteDouble = [](const std::string& raw, const char* flag) -> double {
+        const auto invalid = [&]() {
+          return std::invalid_argument(std::string(flag) + " must be a finite number, got '" + raw + "'");
+        };
         size_t parsed = 0;
-        const double v = std::stod(raw, &parsed);
-        if (parsed != raw.size() || !std::isfinite(v)) {
-          throw std::invalid_argument(
-              std::string(flag) + " must be a finite number, got '" + raw + "'");
+        double v;
+        try {
+          v = std::stod(raw, &parsed);
+        } catch (const std::invalid_argument&) {
+          throw invalid();
+        } catch (const std::out_of_range&) {
+          throw invalid();
         }
+        if (parsed != raw.size() || !std::isfinite(v)) throw invalid();
         return v;
       };
-      auto requireExistingFile = [](const std::string& raw, const char* flag) {
+      auto requireExistingFile = [&](const std::string& raw, const std::string& flag) {
         std::error_code ec;
         if (raw.empty() || !fs::is_regular_file(fs::path(raw), ec) || ec) {
-          throw std::invalid_argument(
-              std::string(flag) + " file does not exist: '" + raw + "'");
+          if (flag.ends_with("captbl") && args.count("strict-captbl") && args.at("strict-captbl") == "1") {
+            run.result.failure_rule = "placeopt.rc.captbl_load_error";
+            run.result.rc_provenance = "captbl_load_failed";
+            flows::UnifiedFlowTelemetry failure;
+            failure.design_name = args.at("design");
+            failure.ok = false;
+            failure.completed = false;
+            failure.rc_provenance = run.result.rc_provenance;
+            failure.failure_reason = "strict_captbl: " + flag + " file does not exist: '" + raw + "'";
+            for (const char* role : {"telemetry-json", "ppa"}) {
+              if (args.count(role)) run.writeReport(role, args.at(role), failure.toJsonString(2));
+            }
+            throw std::invalid_argument(failure.failure_reason);
+          }
+          throw std::invalid_argument(flag + " file does not exist: '" + raw + "'");
         }
       };
 
@@ -332,28 +608,56 @@ int main(int argc, char** argv) {
       if (args.count("cts-config") && !args["cts-config"].empty()) {
         requireExistingFile(args["cts-config"], "--cts-config");
       }
-      if (args.count("captbl")) requireExistingFile(args["captbl"], "--captbl");
-      if (args.count("early-captbl")) requireExistingFile(args["early-captbl"], "--early-captbl");
-      if (args.count("early-res-captbl")) {
-        requireExistingFile(args["early-res-captbl"], "--early-res-captbl");
+      for (const char* key : {"captbl", "early-captbl", "early-res-captbl"}) {
+        if (args.count(key)) requireExistingFile(args.at(key), std::string("--") + key);
       }
       if (args.count("spef")) requireExistingFile(args["spef"], "--spef");
       if (args.count("min-spef")) requireExistingFile(args["min-spef"], "--min-spef");
+      std::optional<double> cli_late_temp_c, cli_early_temp_c, cli_max_utilization;
+      std::optional<float> cli_max_fanout;
+      if (has_post_gr_setup) {
+        if (args.count("post-gr-setup-temp-c")) {
+          ucfg.post_gr_setup_temp_c =
+              parseStrictFiniteDouble(args.at("post-gr-setup-temp-c"), "--post-gr-setup-temp-c");
+        }
+        if (args.count("post-gr-setup-sdc")) {
+          ucfg.post_gr_setup_sdc_file = args.at("post-gr-setup-sdc");
+        }
+        ucfg.post_gr_setup_lib_paths = std::move(cli_post_gr_setup_libs);
+        if (ucfg.post_gr_setup_sdc_file.empty() || ucfg.post_gr_setup_lib_paths.empty()) {
+          throw std::invalid_argument("additional Post-GR setup requires --post-gr-setup-sdc and "
+                                      "--post-gr-setup-lib");
+        }
+      }
       if (args.count("late-temp-c")) {
-        (void)parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
+        cli_late_temp_c = parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
       }
       if (args.count("early-temp-c")) {
-        (void)parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
+        cli_early_temp_c = parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
       }
       if (args.count("hold-margin")) {
         (void)parseStrictFiniteDouble(args["hold-margin"], "--hold-margin");
       }
       if (args.count("max-fanout")) {
         const double mf = parseStrictFiniteDouble(args["max-fanout"], "--max-fanout");
-        if (mf < 0.0) {
-          throw std::invalid_argument("--max-fanout must be >= 0");
+        if (mf < 0.0 || mf > std::numeric_limits<float>::max()) {
+          throw std::invalid_argument("--max-fanout must be a finite nonnegative float");
+        }
+        cli_max_fanout = static_cast<float>(mf);
+      }
+      if (args.count("max-utilization")) {
+        cli_max_utilization = parseStrictFiniteDouble(args["max-utilization"], "--max-utilization");
+        if (*cli_max_utilization <= 0.0 || *cli_max_utilization > 1.0) {
+          throw std::invalid_argument("--max-utilization expects a fraction in (0, 1]");
         }
       }
+      auto applyCliOverrides = [&](flows::UnifiedFlowConfig& cfg) {
+        if (cli_late_temp_c) cfg.late_temperature_c = *cli_late_temp_c;
+        if (cli_early_temp_c) cfg.early_temperature_c = *cli_early_temp_c;
+        if (cli_max_utilization) cfg.max_utilization = *cli_max_utilization;
+        if (cli_max_fanout) cfg.max_fanout = *cli_max_fanout;
+      };
+      applyCliOverrides(ucfg);
       if (args.count("pre-cts-uskew-max-pull-ps")) {
         (void)parseStrictFiniteDouble(args["pre-cts-uskew-max-pull-ps"],
                                       "--pre-cts-uskew-max-pull-ps");
@@ -379,6 +683,13 @@ int main(int argc, char** argv) {
           phase2.max_cones = static_cast<uint32_t>(std::stoull(n));
         }
       }
+      for (const auto& lib : cli_min_libs) {
+        std::error_code ec;
+        if (!fs::is_regular_file(lib, ec)) {
+          throw std::runtime_error("cannot load min-corner Liberty: " + lib);
+        }
+      }
+      run.event("load_design", "stage_start");
       flows::emitOpenStaNoticeOnce();
       const fs::path db_config_path = args["db-config"];
       std::ifstream db_stream(db_config_path);
@@ -386,12 +697,15 @@ int main(int argc, char** argv) {
       auto db_config = Params::Json::parse(db_stream);
       std::vector<fs::path> lefs;
       for (const auto& lef : db_config["INPUT"]["lef_paths"]) lefs.emplace_back(lef.get<std::string>());
+      run.database_started = true;
       if (!ecc_placeopt_native::initConfig({db_config_path, "", ""})
           || !ecc_placeopt_native::initTechLef(db_config["INPUT"]["tech_lef_path"].get<std::string>())
           || !ecc_placeopt_native::initLef(lefs) || !ecc_placeopt_native::readDef(args["def"])) {
         throw std::runtime_error("failed to load the design for unified flow");
       }
       ecc_placeopt::io::pruneEmptyPowerGroundStubNets();
+      checkCancellation();
+      run.event("load_design", "stage_end");
 
       ecc_placeopt_native::PlaceTimingInputs tin;
       if (!cli_libs.empty()) {
@@ -415,7 +729,6 @@ int main(int argc, char** argv) {
       // ParasiticEstimator::loadSpefFile() via zlib GzLineReader instead of iSTA's plain-text reader.
       tin.timing_mode = "complete";
 
-      flows::UnifiedFlowConfig ucfg;
       ucfg.design_name = args["design"];
       ucfg.stop_after = pre_stop;
       ucfg.resume_from = pre_resume;
@@ -505,6 +818,7 @@ int main(int argc, char** argv) {
         const auto& v = args[key];
         return v != "0" && v != "false" && v != "FALSE" && v != "off" && v != "OFF";
       };
+      if (args.count("strict-captbl")) ucfg.strict_captbl = parseBoolArg("strict-captbl");
       if (args.count("enable-midplace-resyn")) {
         const bool en = parseBoolArg("enable-midplace-resyn");
         ucfg.enable_midplace_abc_resyn = en;
@@ -556,8 +870,8 @@ int main(int argc, char** argv) {
         if (ucfg.enable_post_place_resyn_a2) ucfg.enable_post_place_resyn = true;
       }
       if (args.count("enable-post-cts-opt")) {
-        ucfg.enable_post_cts_opt = (args["enable-post-cts-opt"] != "0" &&
-                                    args["enable-post-cts-opt"] != "false");
+        ucfg.explicit_post_cts_opt = true;
+        ucfg.enable_post_cts_opt = parseBoolArg("enable-post-cts-opt");
       }
       if (args.count("post-cts-coneopt-only")) {
         const auto& value = args.at("post-cts-coneopt-only");
@@ -630,12 +944,6 @@ int main(int argc, char** argv) {
         ucfg.early_captbl_file = args["early-res-captbl"];
         ucfg.early_captbl_resistance_only = true;
       }
-      if (args.count("late-temp-c")) {
-        ucfg.late_temperature_c = parseStrictFiniteDouble(args["late-temp-c"], "--late-temp-c");
-      }
-      if (args.count("early-temp-c")) {
-        ucfg.early_temperature_c = parseStrictFiniteDouble(args["early-temp-c"], "--early-temp-c");
-      }
       if (args.count("hold-margin")) {
         ucfg.hold_margin_s =
             static_cast<float>(parseStrictFiniteDouble(args["hold-margin"], "--hold-margin") * 1e-9);
@@ -657,17 +965,6 @@ int main(int argc, char** argv) {
       }
       if (args.count("cap-margin")) {
         ucfg.cap_margin = parseMarginFraction(args["cap-margin"], "--cap-margin");
-      }
-      if (args.count("max-fanout")) {
-        ucfg.max_fanout = static_cast<float>(parseStrictFiniteDouble(args["max-fanout"], "--max-fanout"));
-      }
-      if (args.count("max-utilization")) {
-        const auto& raw = args["max-utilization"];
-        size_t parsed = 0;
-        ucfg.max_utilization = std::stod(raw, &parsed);
-        if (parsed != raw.size() || !(ucfg.max_utilization > 0.0 && ucfg.max_utilization <= 1.0)) {
-          throw std::invalid_argument("--max-utilization expects a fraction in (0, 1]");
-        }
       }
       ucfg.min_corner_lib_paths = cli_min_libs;
       ucfg.dont_use_patterns = cli_dont_use;
@@ -717,14 +1014,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--post-gr-setup-passes expects a positive 32-bit integer");
           }
         }
-        if (args.count("post-gr-setup-sdc")) {
-          ucfg.post_gr_setup_sdc_file = args.at("post-gr-setup-sdc");
-        }
-        ucfg.post_gr_setup_lib_paths = std::move(cli_post_gr_setup_libs);
-        if (ucfg.post_gr_setup_sdc_file.empty() || ucfg.post_gr_setup_lib_paths.empty() ||
-            ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta) {
-          throw std::invalid_argument("additional Post-GR setup requires --post-gr-setup-sdc, "
-                                      "--post-gr-setup-lib and --sta-backend opensta");
+        if (ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta) {
+          throw std::invalid_argument("additional Post-GR setup requires --sta-backend opensta");
         }
         if (ucfg.post_gr_setup_only) {
           if (ucfg.resume_from == flows::UnifiedStage::kNone) {
@@ -824,14 +1115,21 @@ int main(int argc, char** argv) {
         ucfg.enable_midplace_abc_resyn = false;
       }
 
-      auto attachUnifiedTiming = [&](ieco::EcoSession& sess, bool propagate_clocks = false) -> bool {
+      run.result.sta_backend = ucfg.timing_backend == ieco::TimingBackendKind::kOpenSta ? "opensta" : "ista_inc";
+      auto attachUnifiedTiming = [&](ieco::EcoSession& sess, bool resume_propagated = false) -> bool {
+        const bool propagate_clocks = ucfg.clock_policy == flows::ClockPolicy::kPropagated ||
+            (ucfg.clock_policy == flows::ClockPolicy::kAuto && resume_propagated);
         if (ucfg.timing_backend == ieco::TimingBackendKind::kOpenSta) {
           ieco::OpenStaAttachConfig ocfg = ucfg.opensta_config;
           ocfg.propagate_all_clocks = propagate_clocks;
-          return sess.timing().attachFromOpenSta(ocfg);
+          if (!sess.timing().attachFromOpenSta(ocfg)) return false;
+          run.result.min_corner_active = sess.timing().hasDualCorner();
+          return true;
         }
         ecc_placeopt_native::preparePlaceTiming(tin);
-        return sess.timing().attachFromCurrentIsta();
+        if (!sess.timing().attachFromCurrentIsta()) return false;
+        sess.timing().setPropagatedClock(propagate_clocks);
+        return true;
       };
       auto teardownUnifiedTiming = [&]() {
         if (ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta) {
@@ -888,15 +1186,29 @@ int main(int argc, char** argv) {
       // The split midplace session runs before the post-placement session.
       // Resolve explicit CLI overrides after each session's sizer RC JSON load so
       // CLI flags always take precedence over JSON defaults.
-      auto applyRouteLayers = [&](const ieco::DesignView& dv, flows::UnifiedFlowConfig& cfg) {
-        auto apply = [&](const char* key, int32_t& layer) {
+      std::optional<int32_t> cli_min_layer, cli_max_layer;
+      std::string cli_bottom_name, cli_top_name;
+      bool session_config_resolved = false;
+      auto resolveSessionConfig = [&](const ieco::DesignView& dv, flows::UnifiedFlowConfig& cfg) {
+        if (args.count("sizer-config") &&
+            !flows::loadSizerRcConfigJson(args["sizer-config"], dv, cfg)) {
+          throw std::runtime_error("cannot read sizer configuration: " + args["sizer-config"]);
+        }
+        auto apply = [&](const char* key, int32_t& layer, std::optional<int32_t>& index,
+                         std::string& name) {
           if (!args.count(key)) return;
           const auto idx = resolveLayerIdx(args[key], dv);
-          if (idx < 0) throw std::invalid_argument(std::string("invalid --") + key + " " + args[key]);
+          if (idx < 0 || static_cast<size_t>(idx) >= dv.routingLayers().size()) {
+            throw std::invalid_argument(std::string("invalid --") + key + " " + args[key]);
+          }
           layer = idx;
+          index = idx;
+          name = dv.routingLayers()[static_cast<size_t>(idx)].name;
         };
-        apply("min-route-layer", cfg.min_route_layer);
-        apply("max-route-layer", cfg.max_route_layer);
+        apply("min-route-layer", cfg.min_route_layer, cli_min_layer, cli_bottom_name);
+        apply("max-route-layer", cfg.max_route_layer, cli_max_layer, cli_top_name);
+        if (cli_min_layer) cfg.rt_overrides.try_emplace("-bottom_routing_layer", cli_bottom_name);
+        if (cli_max_layer) cfg.rt_overrides.try_emplace("-top_routing_layer", cli_top_name);
         if (cfg.max_route_layer >= 0 && cfg.max_route_layer < cfg.min_route_layer) {
           throw std::invalid_argument("max-route-layer is below min-route-layer");
         }
@@ -918,50 +1230,30 @@ int main(int argc, char** argv) {
           const std::string lname = layerNameForIdx(cfg.max_route_layer);
           if (!lname.empty()) cfg.rt_overrides["-top_routing_layer"] = lname;
         }
-        if (args.count("late-temp-c")) {
-          cfg.late_temperature_c = std::stod(args["late-temp-c"]);
-        }
-        if (args.count("early-temp-c")) {
-          cfg.early_temperature_c = std::stod(args["early-temp-c"]);
-        }
-        if (args.count("max-utilization")) {
-          cfg.max_utilization = ucfg.max_utilization;
-        }
-        if (args.count("max-fanout")) {
-          cfg.max_fanout = ucfg.max_fanout;
-        }
+        applyCliOverrides(cfg);
+        session_config_resolved = true;
       };
 
-      if (args.count("phymap-shadow")) {
+      auto runPhyMapShadow = [&] {
         const auto& limit = args.at("phymap-shadow");
         if (limit.empty() || limit.find_first_not_of("0123456789") != std::string::npos ||
             std::stoull(limit) == 0 || std::stoull(limit) > UINT32_MAX ||
             ucfg.timing_backend != ieco::TimingBackendKind::kOpenSta || args.count("spef")) {
           throw std::invalid_argument("phymap-shadow requires a positive count, placed DEF and OpenSTA");
         }
+        run.event("phymap-shadow", "stage_start");
         ieco::EcoSession shadow;
         if (!shadow.design().attachFromCurrentIdm() || !attachUnifiedTiming(shadow)) {
           throw std::runtime_error("cannot attach PhyMap shadow session");
         }
         auto& dv = shadow.design();
         auto& tv = shadow.timing();
-        if (args.count("sizer-config") &&
-            !flows::loadSizerRcConfigJson(args["sizer-config"], dv, ucfg)) {
-          throw std::runtime_error("cannot read sizer configuration");
-        }
+        resolveSessionConfig(dv, ucfg);
         flows::applyDontUsePatterns(dv, ucfg.dont_use_patterns);
         if (ucfg.max_fanout > 0) tv.setDesignMaxFanout(ucfg.max_fanout);
-        analysis::ParasiticEstimatorOptions rc;
-        rc.layer_rc_override = ucfg.setup_layer_rc;
-        rc.early_layer_rc_override = ucfg.hold_layer_rc;
-        rc.captbl_file = ucfg.captbl_file;
-        rc.early_captbl_file = ucfg.early_captbl_file;
-        rc.signal_res_ohm_per_m = ucfg.setup_place_res_ohm_per_m;
-        rc.signal_cap_f_per_m = ucfg.setup_place_cap_f_per_m;
-        rc.early_signal_res_ohm_per_m = ucfg.hold_place_res_ohm_per_m;
-        rc.early_signal_cap_f_per_m = ucfg.hold_place_cap_f_per_m;
-        analysis::ParasiticEstimator pe(dv, tv, nullptr, rc);
+        analysis::ParasiticEstimator pe(dv, tv, nullptr, flows::buildParasiticEstimatorOptions(ucfg));
         pe.estimateAllPlacementRc();
+        run.result.rc_provenance = pe.rcProvenance().summary();
         tv.updateIncremental();
         tv.rebuildAllDrvSets();
         const auto hash = dv.computeStructureHash();
@@ -974,6 +1266,8 @@ int main(int argc, char** argv) {
         options.cone_opts.shadow = true;
         options.cone_opts.verbose = true;
         options.cone_opts.max_utilization = ucfg.max_utilization;
+        checkCancellation();
+        run.result.solver_started = true;
         const auto summary = phymap::runPhyMapResyn(shadow, options);
         const auto restored = tv.measuredEndpointPins();
         const auto after = tv.globalMetrics();
@@ -988,6 +1282,7 @@ int main(int argc, char** argv) {
             before.cap_violations == after.cap_violations &&
             before.fanout_violations == after.fanout_violations;
         Params::Json result = {{"mode", "phymap-shadow"}, {"design", ucfg.design_name},
+          {"rc_provenance", run.result.rc_provenance},
           {"ok", summary.ok}, {"error", summary.error}, {"unchanged", unchanged},
           {"cones_tried", summary.cones_tried}, {"cones_accepted", summary.cones_accepted},
           {"cec_passed", summary.cones_cec_passed}, {"passed_guards", summary.cones_passed_guards},
@@ -1000,11 +1295,18 @@ int main(int argc, char** argv) {
           {"sta_wns_after_ps", summary.sta_wns_after_ps}};
         std::clog << "[PHYMAP-SHADOW] " << result.dump() << std::endl;
         if (args.count("telemetry-json")) {
-          std::ofstream output(args["telemetry-json"]);
-          if (!(output << result.dump(2) << "\n")) throw std::runtime_error("cannot write telemetry");
+          run.writeReport("telemetry-json", args["telemetry-json"], result.dump(2));
         }
-        return summary.ok && unchanged && summary.cones_tried > 0 ? 0 : 1;
-      }
+        checkCancellation();
+        if (!summary.ok || !unchanged || !summary.cones_tried) {
+          throw std::runtime_error("PhyMap shadow failed: " + summary.error);
+        }
+        if (args.count("clock-tree-out-dir") || args.count("geometry-snapshot-dir")) {
+          shadow.flushAllAndDetach();
+          exportSnapshots(run, args);
+        }
+        run.event("phymap-shadow", "stage_end");
+      };
 
       // Single-process GP + Midplace Resyn + Fine GP/DP when --config <dreamplace.json>
       // is provided and we start before kLegalize (zero DEF/Verilog file handoffs!).
@@ -1014,18 +1316,45 @@ int main(int argc, char** argv) {
            static_cast<uint8_t>(ucfg.resume_from) <=
                static_cast<uint8_t>(flows::UnifiedStage::kCoarsePlace));
 
-      if (run_full_placement) {
+      using Stage = flows::UnifiedStage;
+      const auto flow_start = std::chrono::steady_clock::now();
+      auto elapsedMs = [](std::chrono::steady_clock::time_point since) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+      };
+      bool executed_gp = false;
+      std::vector<flows::StageTelemetry> pre_stages;
+      flows::UnifiedFlowTelemetry telemetry;
+      telemetry.design_name = ucfg.design_name;
+      telemetry.sta_backend = run.result.sta_backend;
+
+      // Bounded GP can finish without any timing-driven optimization or RC extraction.
+      auto validateBoundedRc = [&](ieco::EcoSession& session, const flows::UnifiedFlowConfig& cfg) {
+        // Midplace always constructs the unified estimator before it can stop.
+        if (cfg.stop_after != Stage::kPreplace && cfg.stop_after != Stage::kCoarsePlace) return;
+        analysis::ParasiticEstimator pe(session.design(), session.timing(), nullptr,
+                                        flows::buildParasiticEstimatorOptions(cfg));
+        telemetry.rc_provenance = pe.rcProvenance().summary();
+      };
+
+      auto runPlacement = [&]() -> Stage {
         // Phase 0: Preplace remove_buffers + optional Low-Stack Top-30% Resyn on live iDB BEFORE GP
         // (Running low-stack decomposition BEFORE Coarse GP ensures all newly split 1-2in gates
         //  are cleanly spread across the die before HFN and Fine GP ever see them!)
-        if ((ucfg.enable_preplace_remove_buffers || ucfg.enable_preplace_lowstack_resyn) &&
+        if ((ucfg.enable_preplace_remove_buffers || ucfg.enable_preplace_lowstack_resyn ||
+             ucfg.stop_after == Stage::kPreplace) &&
             (ucfg.resume_from == flows::UnifiedStage::kNone ||
              ucfg.resume_from == flows::UnifiedStage::kPreplace)) {
+          checkCancellation();
+          run.event("preplace", "stage_start");
+          const auto start = std::chrono::steady_clock::now();
           ieco::EcoSession pre_sess;
           if (pre_sess.design().attachFromCurrentIdm() &&
               attachUnifiedTiming(pre_sess, false)) {
-            if (!ucfg.dont_use_patterns.empty()) {
-              flows::applyDontUsePatterns(pre_sess.design(), ucfg.dont_use_patterns);
+            auto pre_cfg = ucfg;
+            resolveSessionConfig(pre_sess.design(), pre_cfg);
+            validateBoundedRc(pre_sess, pre_cfg);
+            if (!pre_cfg.dont_use_patterns.empty()) {
+              flows::applyDontUsePatterns(pre_sess.design(), pre_cfg.dont_use_patterns);
             }
             if (ucfg.enable_preplace_lowstack_resyn) {
               // Run BEFORE removeRedundantBuffers so synthesis high-fanout buffer trees stay
@@ -1042,7 +1371,7 @@ int main(int argc, char** argv) {
               ls_opts.pick_min_delay = ucfg.preplace_lowstack_min_delay;
               const double pre_util = analysis::computePlaceableUtilization(pre_sess.design());
               ls_opts.max_utilization =
-                  std::min<double>(ucfg.max_utilization - 0.06,
+                  std::min<double>(pre_cfg.max_utilization - 0.06,
                                    std::max<double>(0.84, pre_util + 0.06));
               const auto ls_res = opt::runLowStackConeResyn(pre_sess, ls_opts);
               if (!ls_res.ok) {
@@ -1054,11 +1383,39 @@ int main(int argc, char** argv) {
               rb_opts.respect_dont_touch = ucfg.respect_dont_touch;
               opt::removeRedundantBuffers(pre_sess, nullptr, rb_opts);
             }
-            flows::recoverPreplaceOverUtilization(pre_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+            flows::recoverPreplaceOverUtilization(
+                pre_sess, 0.96, 0.95, pre_cfg.respect_dont_touch, pre_cfg);
             pre_sess.design().reconnectSupplies();
+            if (ucfg.stop_after == Stage::kPreplace) {
+              pre_sess.timing().updateIncremental();
+              pre_stages.push_back(flows::captureStageTelemetry(pre_sess, "preplace", elapsedMs(start)));
+            } else {
+              auto& stage = pre_stages.emplace_back();
+              stage.stage = "preplace";
+              stage.wall_ms = elapsedMs(start);
+            }
             pre_sess.flushAllAndDetach();
+          } else if (ucfg.stop_after == Stage::kPreplace) {
+            throw std::runtime_error("failed to attach preplace iECO session");
           }
           teardownUnifiedTiming();
+          checkCancellation();
+          run.event("preplace", "stage_end");
+        }
+        if (ucfg.stop_after == Stage::kPreplace) return Stage::kPreplace;
+
+        // Resuming directly at coarse GP skips the preplace timing session. Resolve
+        // numeric CLI layers before either FastEGR or ExactEGR sees a layer name.
+        if (!session_config_resolved &&
+            (args.count("sizer-config") || args.count("min-route-layer") || args.count("max-route-layer") ||
+             ucfg.stop_after == Stage::kCoarsePlace)) {
+          ieco::EcoSession probe;
+          if (!probe.design().attachFromCurrentIdm()) {
+            throw std::runtime_error("failed to attach GP design for sizer configuration");
+          }
+          auto gp_cfg = ucfg;
+          resolveSessionConfig(probe.design(), gp_cfg);
+          validateBoundedRc(probe, gp_cfg);
         }
 
         // Phase 1: Coarse GP on live iDB -> Midplace Resyn/HFN -> Fine GP + Legalize + DP
@@ -1097,15 +1454,20 @@ int main(int argc, char** argv) {
             args.count("disable-gp-routability") &&
             (args["disable-gp-routability"] != "0" && args["disable-gp-routability"] != "false");
 
+        // The resolved config already contains flow defaults, so check the raw
+        // input once before configuring any of the placement engines.
+        const bool explicit_td_override = [&] {
+          if (!enforce_s4_mainline) return false;
+          for (const auto& ov : overrides) {
+            if (ov.starts_with("target_density=")) return true;
+          }
+          std::ifstream config(load_req.config_path);
+          if (!config) throw std::runtime_error("cannot read " + load_req.config_path.string());
+          return Params::Json::parse(config).contains("target_density");
+        }();
+
         auto applyS4Mainline = [&](PlaceOptConfig& pcfg, bool log_summary, bool allow_cone_opt) {
           if (enforce_s4_mainline) {
-            bool explicit_td_override = false;
-            for (const auto& ov : overrides) {
-              if (ov.rfind("target_density=", 0) == 0) {
-                explicit_td_override = true;
-                break;
-              }
-            }
             if (!explicit_td_override && pcfg.geometry.target_density < 0.85) {
               pcfg.geometry.target_density = 0.85;
             }
@@ -1174,8 +1536,6 @@ int main(int argc, char** argv) {
             if (args.count("coneopt-independent-topology-waves"))
               pcfg.discrete.s5b1_cone_opt_independent_topology_waves =
                   ucfg.coneopt_independent_topology_waves;
-            pcfg.discrete.s5b1_cone_opt_max_utilization =
-                std::min(pcfg.discrete.s5b1_cone_opt_max_utilization, ucfg.max_utilization);
             pcfg.discrete.s5b1_cone_opt_slack_loss_cones = ucfg.coneopt_slack_loss_cones;
             if (args.count("cone-opt-windows") || args.count("s5b1-cone-opt-windows")) {
               const std::string& raw_wins = args.count("cone-opt-windows")
@@ -1198,24 +1558,6 @@ int main(int argc, char** argv) {
             pcfg.discrete.s5b1_cone_opt_use_opensta =
                 (ucfg.timing_backend == ieco::TimingBackendKind::kOpenSta);
             pcfg.discrete.s5b1_cone_opt_top_module = ucfg.design_name;
-            pcfg.discrete.s5b1_cone_opt_sta_threads =
-                std::max(1, ucfg.opensta_config.thread_count);
-            if (args.count("sizer-config")) {
-              pcfg.discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
-            }
-            if (!ucfg.rt_config_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_rt_config = ucfg.rt_config_file.string();
-            }
-            if (!ucfg.captbl_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
-            }
-            if (!ucfg.early_captbl_file.empty()) {
-              pcfg.discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
-            }
-            pcfg.discrete.s5b1_cone_opt_min_route_layer = ucfg.min_route_layer;
-            pcfg.discrete.s5b1_cone_opt_max_route_layer = ucfg.max_route_layer;
-            pcfg.discrete.s5b1_cone_opt_use_exact_egr =
-                ucfg.use_exact_egr && ucfg.enable_early_exact_egr;
             pcfg.discrete.s5b1_cone_opt_deferred_midplace = ucfg.deferred_midplace_opt;
             if (ucfg.deferred_midplace_opt) {
               pcfg.discrete.s5b1_cone_opt_full_vt_sweep = true;
@@ -1223,7 +1565,6 @@ int main(int argc, char** argv) {
               pcfg.discrete.s5b1_cone_opt_max_buffer_fraction =
                   std::max(pcfg.discrete.s5b1_cone_opt_max_buffer_fraction, 0.12);
             }
-            pcfg.discrete.s5b1_cone_opt_dont_use = ucfg.dont_use_patterns;
             pcfg.discrete.s5b1_cone_opt_slew_margin = ucfg.slew_margin;
             pcfg.discrete.s5b1_cone_opt_cap_margin = ucfg.cap_margin;
             if (!has_inf_buf) {
@@ -1236,29 +1577,34 @@ int main(int argc, char** argv) {
           // Always wire StarTdp 3D ExactEgr calibration & route-layer metadata for Fine GP.
           pcfg.timing.star.exact_egr_rc_calibration =
               ucfg.use_exact_egr && ucfg.enable_early_exact_egr;
-          if (args.count("sizer-config") && pcfg.discrete.s5b1_cone_opt_sizer_config.empty()) {
-            pcfg.discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
+          auto& discrete = pcfg.discrete;
+          discrete.s5b1_cone_opt_min_lib_paths = ucfg.min_corner_lib_paths;
+          discrete.s5b1_cone_opt_link_lib_paths = ucfg.opensta_config.link_lib_paths;
+          discrete.s5b1_cone_opt_delay_calc = ucfg.opensta_config.delay_calc;
+          discrete.s5b1_cone_opt_min_sdc_path = ucfg.opensta_config.min_sdc_path;
+          discrete.s5b1_cone_opt_dont_use = ucfg.dont_use_patterns;
+          discrete.s5b1_cone_opt_max_fanout = cli_max_fanout;
+          discrete.s5b1_cone_opt_cli_max_utilization = cli_max_utilization;
+          discrete.s5b1_cone_opt_sta_threads = std::max(1, ucfg.opensta_config.thread_count);
+          discrete.s5b1_cone_opt_use_exact_egr = pcfg.timing.star.exact_egr_rc_calibration;
+          if (args.count("sizer-config")) discrete.s5b1_cone_opt_sizer_config = args["sizer-config"];
+          if (!ucfg.rt_config_file.empty()) discrete.s5b1_cone_opt_rt_config = ucfg.rt_config_file.string();
+          if (!ucfg.captbl_file.empty()) discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
+          if (!ucfg.early_captbl_file.empty()) {
+            discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
+            discrete.s5b1_cone_opt_early_captbl_resistance_only = ucfg.early_captbl_resistance_only;
           }
-          if (!ucfg.captbl_file.empty() && pcfg.discrete.s5b1_cone_opt_captbl_file.empty()) {
-            pcfg.discrete.s5b1_cone_opt_captbl_file = ucfg.captbl_file.string();
+          discrete.s5b1_cone_opt_late_temperature_c = cli_late_temp_c;
+          discrete.s5b1_cone_opt_early_temperature_c = cli_early_temp_c;
+          discrete.s5b1_cone_opt_strict_captbl = ucfg.strict_captbl;
+          discrete.s5b1_cone_opt_gr_setup_use_lef_rc = ucfg.gr_setup_use_lef_rc;
+          if (cli_min_layer) {
+            pcfg.routability.fast_egr_bottom_routing_layer = cli_bottom_name;
+            discrete.s5b1_cone_opt_min_route_layer = cli_min_layer;
           }
-          if (!ucfg.early_captbl_file.empty() &&
-              pcfg.discrete.s5b1_cone_opt_early_captbl_file.empty()) {
-            pcfg.discrete.s5b1_cone_opt_early_captbl_file = ucfg.early_captbl_file.string();
-          }
-          if (args.count("min-route-layer") &&
-              pcfg.routability.fast_egr_bottom_routing_layer.empty()) {
-            pcfg.routability.fast_egr_bottom_routing_layer = args["min-route-layer"];
-          }
-          if (args.count("max-route-layer") &&
-              pcfg.routability.fast_egr_top_routing_layer.empty()) {
-            pcfg.routability.fast_egr_top_routing_layer = args["max-route-layer"];
-          }
-          if (ucfg.min_route_layer > 0) {
-            pcfg.discrete.s5b1_cone_opt_min_route_layer = ucfg.min_route_layer;
-          }
-          if (ucfg.max_route_layer >= 0) {
-            pcfg.discrete.s5b1_cone_opt_max_route_layer = ucfg.max_route_layer;
+          if (cli_max_layer) {
+            pcfg.routability.fast_egr_top_routing_layer = cli_top_name;
+            discrete.s5b1_cone_opt_max_route_layer = cli_max_layer;
           }
           if (disable_gp_routability) {
             pcfg.routability.routability_opt_flag = false;
@@ -1272,6 +1618,7 @@ int main(int argc, char** argv) {
           if (log_summary) {
             const auto& st = pcfg.timing.star;
             std::clog << "[S4-TDP-MAINLINE] active=" << (enforce_s4_mainline ? 1 : 0)
+                      << " target_density=" << pcfg.geometry.target_density
                       << " surrogate=" << (st.surrogate_mode == ops::StarSurrogateMode::CoalescedSteinerElmore ? "coalesced_steiner" : "star")
                       << " load_geom=" << (st.load_geometry == ops::StarLoadGeometry::CoalescedSteinerLse ? "coalesced_steiner_lse" : "other")
                       << " ignore_deg=" << static_cast<int64_t>(pcfg.geometry.ignore_net_degree)
@@ -1313,65 +1660,80 @@ int main(int argc, char** argv) {
           if (di.lef_paths.empty()) di.lef_paths = lefs;
         };
 
+        auto runCoarse = [&](const char* detail) {
+          const auto start = std::chrono::steady_clock::now();
+          PlaceOptConfig coarse_cfg = load_cli_placeopt_config(load_req);
+          applyS4Mainline(coarse_cfg, /*log_summary=*/false, /*allow_cone_opt=*/false);
+          populateDesignInputs(coarse_cfg);
+          run.startPlacement(coarse_cfg, "coarse_place");
+          PlacementEngine coarse_eng(coarse_cfg);
+          configureEngine(coarse_eng, "coarse_gp");
+          checkCancellation();
+          run.result.solver_started = true;
+          executed_gp = true;
+          const auto cppa = coarse_eng.run_coarse_gp(0.1);
+          checkCancellation();
+          if (cppa.executed && cppa.status != "ok") {
+            telemetry.legal = false;
+            run.result.failure_rule = "placeopt.placement.infeasible";
+            throw std::runtime_error(std::string(detail) + " failed");
+          }
+          auto& stage = pre_stages.emplace_back();
+          stage.stage = "coarse_place";
+          stage.wall_ms = elapsedMs(start);
+          run.event(stage.stage, "stage_end", detail);
+        };
+
         // Keep HFN, undo temporary RD buffering, then run the chosen Phase 2 engine.
         //   Immediately followed below by Coarse GP #2 (spreads all newly split 1-2in gates!) ->
         //   real Midplace (SpatialHFN + RepairDesign + MidplaceSens) -> Fine GP (StarTdp + S5B1)!
         if (ucfg.enable_midplace_lowstack_resyn) {
-          PlaceOptConfig lens_coarse_cfg = load_cli_placeopt_config(load_req);
-          applyS4Mainline(lens_coarse_cfg, /*log_summary=*/false, /*allow_cone_opt=*/false);
-          populateDesignInputs(lens_coarse_cfg);
-          {
-            PlacementEngine lens_coarse_eng(lens_coarse_cfg);
-            const auto cppa = lens_coarse_eng.run_coarse_gp(0.1);
-            if (cppa.executed && cppa.status != "ok") {
-              throw std::runtime_error("unified_flow lens coarse GP #1 failed");
-            }
-          }
+          runCoarse("lens coarse GP");
+          if (ucfg.stop_after == Stage::kCoarsePlace) return Stage::kCoarsePlace;
 #if ECC_PLACEOPT_HAS_CUDA
           if (torch::cuda::is_available()) {
             c10::cuda::CUDACachingAllocator::emptyCache();
           }
 #endif
           {
+            checkCancellation();
+            run.event("physical_lens", "stage_start");
             ieco::EcoSession lens_sess;
             if (lens_sess.design().attachFromCurrentIdm() &&
                 attachUnifiedTiming(lens_sess, false)) {
               flows::UnifiedFlowConfig lens_cfg = ucfg;
-              if (args.count("sizer-config")) {
-                flows::loadSizerRcConfigJson(args["sizer-config"], lens_sess.design(), lens_cfg);
-              }
-              applyRouteLayers(lens_sess.design(), lens_cfg);
+              resolveSessionConfig(lens_sess.design(), lens_cfg);
               if (!flows::runPhysicalLensLowStackResyn(lens_sess, lens_cfg, phase2))
                 throw std::runtime_error("failed to run physical-lens resynthesis");
-              flows::recoverPreplaceOverUtilization(lens_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+              flows::recoverPreplaceOverUtilization(
+                  lens_sess, 0.96, 0.95, lens_cfg.respect_dont_touch, lens_cfg);
               lens_sess.flushAllAndDetach();
             } else {
               throw std::runtime_error("failed to attach physical-lens lowstack iECO session");
             }
           }
           teardownUnifiedTiming();
+          checkCancellation();
+          run.event("physical_lens", "stage_end");
         }
 
-        if (ucfg.enable_coarse_fine_split &&
+        // A bounded run needs a coarse result even when automatic splitting is disabled.
+        if (ucfg.stop_after == Stage::kCoarsePlace) {
+          runCoarse("coarse GP");
+          return Stage::kCoarsePlace;
+        }
+        const bool split_midplace = ucfg.enable_coarse_fine_split &&
             (ucfg.enable_midplace_abc_resyn || ucfg.enable_midplace_lowstack_resyn ||
              ucfg.enable_midplace_resyn_v2 || ucfg.enable_midplace_resyn_v2_shadow ||
-             ucfg.enable_midplace_hfn || ucfg.enable_midplace_gobi)) {
+             ucfg.enable_midplace_hfn || ucfg.enable_midplace_gobi);
+        if (ucfg.stop_after == Stage::kMidplace || split_midplace) {
           // Under deferred_midplace_opt with LowStack Resyn, Coarse GP #1 already ran
           // and Fine GP will immediately cold-start from center to re-spread the entire
           // post-resyn + HFN netlist, so Coarse GP #2 is redundant.
           const bool skip_coarse_gp2 =
               ucfg.deferred_midplace_opt && ucfg.enable_midplace_lowstack_resyn;
           if (!skip_coarse_gp2) {
-            PlaceOptConfig coarse_cfg = load_cli_placeopt_config(load_req);
-            applyS4Mainline(coarse_cfg, /*log_summary=*/false, /*allow_cone_opt=*/false);
-            populateDesignInputs(coarse_cfg);
-            {
-              PlacementEngine coarse_eng(coarse_cfg);
-              const auto cppa = coarse_eng.run_coarse_gp(0.1);
-              if (cppa.executed && cppa.status != "ok") {
-                throw std::runtime_error("unified_flow coarse GP failed");
-              }
-            }
+            runCoarse("coarse GP");
           } else {
             std::clog << "[iECO-FLOW] deferred_midplace_opt=1: skipping redundant Coarse GP #2 before cold Fine GP\n";
           }
@@ -1382,29 +1744,35 @@ int main(int argc, char** argv) {
 #endif
           // Midplace Resyn + HFN directly on live iDB at coarse GP coordinates!
           {
+            checkCancellation();
             ieco::EcoSession mp_sess;
             if (mp_sess.design().attachFromCurrentIdm() &&
                 attachUnifiedTiming(mp_sess, false)) {
               flows::UnifiedFlowConfig mp_cfg = ucfg;
-              if (args.count("sizer-config")) {
-                flows::loadSizerRcConfigJson(args["sizer-config"], mp_sess.design(), mp_cfg);
-              }
-              applyRouteLayers(mp_sess.design(), mp_cfg);
-              ucfg.min_route_layer = mp_cfg.min_route_layer;
-              ucfg.max_route_layer = mp_cfg.max_route_layer;
+              resolveSessionConfig(mp_sess.design(), mp_cfg);
               mp_cfg.resume_from = flows::UnifiedStage::kMidplace;
               mp_cfg.stop_after = flows::UnifiedStage::kMidplace;
-              flows::runFullUnifiedFlow(mp_sess, mp_cfg);
-              flows::recoverPreplaceOverUtilization(mp_sess, 0.96, 0.95, ucfg.respect_dont_touch);
+              mp_cfg.telemetry_json_path.clear();
+              const auto mp_tel = flows::runFullUnifiedFlow(mp_sess, mp_cfg);
+              pre_stages.insert(pre_stages.end(), mp_tel.stages.begin(), mp_tel.stages.end());
+              if (!mp_tel.ok || ucfg.stop_after == Stage::kMidplace) {
+                telemetry = mp_tel;
+                telemetry.stages.clear();  // Already in pre_stages.
+              }
+              if (!mp_tel.ok) {
+                throw std::runtime_error("split midplace failed: " + mp_tel.failure_reason);
+              }
+              checkCancellation();
+              flows::recoverPreplaceOverUtilization(
+                  mp_sess, 0.96, 0.95, mp_cfg.respect_dont_touch, mp_cfg);
               mp_sess.flushAllAndDetach();
             } else {
               throw std::runtime_error("failed to attach split midplace iECO session");
             }
           }
           teardownUnifiedTiming();
-          if (ucfg.stop_after == flows::UnifiedStage::kMidplace) {
-            return 0;
-          }
+          checkCancellation();
+          if (ucfg.stop_after == Stage::kMidplace) return Stage::kMidplace;
         }
 
         // Fine GP + Routability + Legalization + Detailed Placement directly on live iDB!
@@ -1416,11 +1784,24 @@ int main(int argc, char** argv) {
           setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8", 0);
         }
         {
+          const auto start = std::chrono::steady_clock::now();
+          run.startPlacement(fine_cfg, "fine_gp");
           PlacementEngine fine_eng(fine_cfg);
+          configureEngine(fine_eng, "fine_gp");
+          checkCancellation();
+          run.result.solver_started = true;
+          executed_gp = true;
           const auto fppa = fine_eng.run();
+          checkCancellation();
           if (fppa.executed && fppa.status != "ok") {
+            telemetry.legal = false;
+            run.result.failure_rule = "placeopt.placement.infeasible";
             throw std::runtime_error("unified_flow placement failed");
           }
+          auto& stage = pre_stages.emplace_back();
+          stage.stage = "fine_gp";
+          stage.wall_ms = elapsedMs(start);
+          run.event(stage.stage, "stage_end");
         }
         // Destroy any iSTA snapshot cached during fine_eng so Stage 2b diff_sizing
         // always builds a fresh netlist-consistent iSTA graph after S5B1 / midplace edits!
@@ -1452,8 +1833,14 @@ int main(int argc, char** argv) {
             PlaceOptConfig ds_cfg = load_cli_placeopt_config(ds_req);
             populateDesignInputs(ds_cfg);
             {
+              checkCancellation();
+              run.event("diff_sizing", "stage_start");
               PlacementEngine ds_eng(ds_cfg);
+              ds_eng.cancel_requested_fn = runtime::isCancelRequested;
               const auto dsr = flows::run_diff_sizing(ds_eng);
+              checkCancellation();
+              run.event("diff_sizing", "stage_end", dsr.status);
+              if (dsr.status != "ok") throw std::runtime_error("unified_flow diff_sizing failed");
               std::clog << "[iECO-STAGE] diff_sizing status=" << dsr.status
                         << " iters=" << dsr.iteration << std::endl;
             }
@@ -1467,10 +1854,25 @@ int main(int argc, char** argv) {
         }
         // Advance unified flow resume_from to kLegalize (post-placement opt -> CTS -> post-CTS -> GR -> post-GR -> DR)
         ucfg.resume_from = flows::UnifiedStage::kLegalize;
-      }
+        return Stage::kNone;
+      };
 
-      flows::UnifiedFlowTelemetry telemetry;
-      {
+      const auto runUnified = [&] {
+        const auto stopped = run_full_placement ? runPlacement() : Stage::kNone;
+        if (stopped != Stage::kNone) {
+          telemetry.ok = true;
+          telemetry.completed = false;
+          telemetry.stopped_after = flows::unifiedStageName(stopped);
+          telemetry.terminal_stage = telemetry.stopped_after;
+          telemetry.min_corner_active = run.result.min_corner_active || telemetry.min_corner_active;
+          if (stopped == Stage::kPreplace && !pre_stages.empty()) {
+            telemetry.legal = pre_stages.back().legal;
+            telemetry.legal_violations = pre_stages.back().legal_violations;
+            telemetry.metrics_stage = "preplace";
+          }
+          return;
+        }
+        checkCancellation();
         ieco::EcoSession session;
         const bool resume_propagated =
             static_cast<uint8_t>(ucfg.resume_from) >=
@@ -1479,76 +1881,114 @@ int main(int argc, char** argv) {
             !attachUnifiedTiming(session, resume_propagated)) {
           throw std::runtime_error("failed to attach iECO session");
         }
-        if (args.count("sizer-config")) {
-          flows::loadSizerRcConfigJson(args["sizer-config"], session.design(), ucfg);
-        }
-        applyRouteLayers(session.design(), ucfg);
-        telemetry = flows::runFullUnifiedFlow(session, ucfg);
+        resolveSessionConfig(session.design(), ucfg);
+        checkCancellation();
+        run.result.solver_started = true;
+        // Only publish the final report with the split stages and export results included.
+        auto final_cfg = ucfg;
+        final_cfg.telemetry_json_path.clear();
+        telemetry = flows::runFullUnifiedFlow(session, final_cfg);
         if (session.design().isAttached() || session.timing().isAttached() ||
             session.routing().isAttached()) {
           session.flushAllAndDetach();
         }
+      };
+
+      auto finalizeTelemetry = [&] {
+        telemetry.stages.insert(telemetry.stages.begin(), pre_stages.begin(), pre_stages.end());
+        telemetry.executed_gp = executed_gp;
+        telemetry.total_wall_ms = elapsedMs(flow_start);
+        if (telemetry.terminal_stage.empty()) telemetry.terminal_stage = run.result.terminal_stage;
+        auto& result = run.result;
+        result.terminal_stage = telemetry.terminal_stage;
+        result.executed_gp = telemetry.executed_gp;
+        result.invoked_icts = telemetry.invoked_icts;
+        result.legal = telemetry.legal;
+        result.legal_violations = telemetry.legal_violations;
+        result.sta_backend = telemetry.sta_backend;
+        result.rc_provenance = telemetry.rc_provenance;
+        result.metrics_stage = telemetry.metrics_stage;
+        result.min_corner_active = telemetry.min_corner_active;
+        result.cancelled = telemetry.cancelled;
+        result.clock_tree_exported = telemetry.clock_tree_exported;
+        if (!telemetry.stages.empty() && !telemetry.metrics_stage.empty()) {
+          const auto& last = telemetry.stages.back();
+          result.setup_wns_ps = last.setup_wns_ps;
+          result.setup_tns_ps = last.setup_tns_ps;
+          result.hold_wns_ps = last.hold_wns_ps;
+          result.gr_overflow = last.gr_overflow;
+        }
+        if (!telemetry.ok && telemetry.terminal_stage == "detailed_route_failed") {
+          result.failure_rule = "placeopt.routing.incomplete";
+        } else if (!telemetry.ok && telemetry.terminal_stage == "legalize" &&
+                   telemetry.failure_reason == "place_opt_unified_failed") {
+          result.failure_rule = telemetry.legal ? "placeopt.placement.infeasible" : "placeopt.placement.illegal";
+        }
+      };
+      auto writeReports = [&] {
+        if (!ucfg.telemetry_json_path.empty()) {
+          run.writeReport("telemetry-json", ucfg.telemetry_json_path, telemetry.toJsonString(2));
+        }
+        if (args.count("ppa")) run.writeReport("ppa", args["ppa"], telemetry.toJsonString(2));
+      };
+
+      try {
+        if (args.count("phymap-shadow")) {
+          runPhyMapShadow();
+          return 0;
+        }
+        runUnified();
+        checkCancellation();
+      } catch (const std::exception& error) {
+        // Preserve the shadow solver's own diagnostic report on non-RC failures.
+        if (args.count("phymap-shadow") && !std::string_view(error.what()).starts_with("strict_captbl:")) {
+          throw;
+        }
+        telemetry.ok = false;
+        telemetry.completed = false;
+        telemetry.cancelled = runtime::isCancelRequested() || telemetry.cancelled;
+        if (telemetry.failure_reason.empty()) telemetry.failure_reason = error.what();
+        if (telemetry.failure_reason.starts_with("strict_captbl:")) {
+          telemetry.rc_provenance = "captbl_load_failed";
+        }
+        finalizeTelemetry();
+        writeReports();
+        throw;
       }
-      if (args.count("ppa")) {
-        std::ofstream(args["ppa"]) << telemetry.toJsonString(2) << "\n";
-      }
-      if (!telemetry.ok) {
+      finalizeTelemetry();
+      if (!telemetry.ok || (!telemetry.completed && telemetry.stopped_after.empty())) {
+        writeReports();
         throw std::runtime_error("unified flow failed: " + telemetry.failure_reason);
       }
-      // Avoid duplicate full DEF / Verilog serialization when the final stage
-      // already wrote checkpoint_dir/final.{def,v} with zero subsequent edits.
-      // Never hardlink/copy uncompressed checkpoints into a .gz destination.
-      auto materializeFinalArtifact = [&](const std::string& ckpt_src,
-                                          const fs::path& dst,
-                                          auto&& direct_save) -> bool {
-        const std::string dst_str = dst.string();
-        const bool dst_is_gz =
-            dst_str.size() >= 3 && dst_str.compare(dst_str.size() - 3, 3, ".gz") == 0;
-        if (!ckpt_src.empty() && !dst_is_gz) {
-          std::error_code ec;
-          const fs::path src(ckpt_src);
-          if (fs::exists(src, ec) && !ec) {
-            if (fs::exists(dst, ec) && !ec && fs::equivalent(src, dst, ec) && !ec) {
-              return true;
-            }
-            if (dst.has_parent_path()) {
-              fs::create_directories(dst.parent_path(), ec);
-            }
-            fs::remove(dst, ec);
-            ec.clear();
-            fs::create_hard_link(src, dst, ec);
-            if (!ec) return true;
-            ec.clear();
-            if (fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec) && !ec) {
-              return true;
-            }
-          }
-        }
-        return direct_save(dst);
-      };
+
+      // Split midplace may recover utilization after the checkpoint. Serialize
+      // the live database for that stop so the exported design includes those edits.
       std::string final_ckpt_def;
       std::string final_ckpt_verilog;
-      if (!telemetry.stages.empty() &&
-          (telemetry.completed || !telemetry.stopped_after.empty())) {
-        const auto& last_st = telemetry.stages.back();
-        if (last_st.stage == "detailed_route" || last_st.stage == "detailed_route_handoff" ||
+      if (!telemetry.stages.empty() && !(run_full_placement && telemetry.stopped_after == "midplace")) {
+        const auto& last = telemetry.stages.back();
+        if (last.stage == "detailed_route" || last.stage == "detailed_route_handoff" ||
             !telemetry.stopped_after.empty()) {
-          final_ckpt_def = last_st.checkpoint_def;
-          final_ckpt_verilog = last_st.checkpoint_verilog;
+          final_ckpt_def = last.checkpoint_def;
+          final_ckpt_verilog = last.checkpoint_verilog;
         }
       }
-      if (args.count("output-def") &&
-          !materializeFinalArtifact(final_ckpt_def, args["output-def"],
-                                    [](const fs::path& p) { return ecc_placeopt::io::exportCleanDef(p); })) {
-        throw std::runtime_error("failed to write " + args["output-def"]);
+      try {
+        exportDesign(run, args, final_ckpt_def, final_ckpt_verilog);
+        checkCancellation();
+        exportSnapshots(run, args);
+      } catch (const std::exception& error) {
+        telemetry.ok = false;
+        telemetry.cancelled = runtime::isCancelRequested();
+        telemetry.failure_reason = error.what();
+        telemetry.clock_tree_exported = run.result.clock_tree_exported;
+        writeReports();
+        throw;
       }
-      if (args.count("output-verilog") &&
-          !materializeFinalArtifact(final_ckpt_verilog, args["output-verilog"],
-                                    [](const fs::path& p) { return ecc_placeopt::io::exportCleanVerilog(p); })) {
-        throw std::runtime_error("failed to write " + args["output-verilog"]);
-      }
-      ecc_placeopt_native::resetData();
-      return telemetry.completed || !telemetry.stopped_after.empty() ? 0 : 1;
+      telemetry.clock_tree_exported = run.result.clock_tree_exported;
+      telemetry.clock_tree_out_dir = ucfg.clock_tree_out_dir.string();
+      writeReports();
+      return 0;
 #else
       throw std::runtime_error("unified_flow requires EccTools::ieco");
 #endif
@@ -1564,13 +2004,24 @@ int main(int argc, char** argv) {
     if (args.count("timing-rc-mode")) load_req.timing_rc_mode_override = args["timing-rc-mode"];
     if (args.count("flow-kind")) load_req.flow_kind_override = args["flow-kind"];
     load_req.set_overrides = overrides;
+    if (mode == "placement" && args.count("clock-policy")) {
+      std::string policy = args.at("clock-policy");
+      std::transform(policy.begin(), policy.end(), policy.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (policy == "none") {
+        load_req.clock_policy_none = true;
+      }
+    }
 
+    const auto standalone_start = std::chrono::steady_clock::now();
     PlaceOptConfig cfg = load_cli_placeopt_config(load_req);
     if (cfg.device.deterministic_flag) {
       setenv("CUDA_LAUNCH_BLOCKING", "1", 0);
       setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8", 0);
     }
 
+    run.result.gpu = cfg.device.gpu;
+    run.event("load_design", "stage_start");
     // ECC create_db_engine: config, tech LEF, LEFs, then the DEF input.
 #if ECC_PLACEOPT_HAS_IECO
     flows::emitOpenStaNoticeOnce();
@@ -1581,6 +2032,7 @@ int main(int argc, char** argv) {
     auto db_config = Params::Json::parse(db_stream);
     std::vector<fs::path> lefs;
     for (const auto& lef : db_config["INPUT"]["lef_paths"]) lefs.emplace_back(lef.get<std::string>());
+    run.database_started = true;
     if (!ecc_placeopt_native::initConfig({db_config_path, "", ""})
         || !ecc_placeopt_native::initTechLef(db_config["INPUT"]["tech_lef_path"].get<std::string>())
         || !ecc_placeopt_native::initLef(lefs) || !ecc_placeopt_native::readDef(args["def"])) {
@@ -1588,80 +2040,151 @@ int main(int argc, char** argv) {
     }
     ecc_placeopt::io::pruneEmptyPowerGroundStubNets();
 
+    run.event("load_design", "stage_end");
+    run.startPlacement(cfg, mode);
     PlacementEngine engine(cfg);
-    if (!runtime_env().gp_state_trace_jsonl.empty()) {
-      const std::filesystem::path trace_path = runtime_env().gp_state_trace_jsonl;
-      const auto limit = runtime_env().gp_state_trace_steps;
-      if (trace_path.has_parent_path()) std::filesystem::create_directories(trace_path.parent_path());
-      engine.iteration_hook = [trace_path, limit](const EvalMetrics& metric, const torch::Tensor& pos,
-                                                const NesterovAcceleratedGradientOptimizer& optimizer) {
-        if (!metric.iteration || *metric.iteration >= limit) return;
-        const auto values = [](const torch::Tensor& tensor) -> Params::Json {
-          if (!tensor.defined()) return nullptr;
-          auto cpu = tensor.detach().to(torch::kCPU, torch::kFloat64).contiguous();
-          return std::vector<double>(cpu.data_ptr<double>(), cpu.data_ptr<double>() + cpu.numel());
-        };
-        Params::Json record{{"iteration", *metric.iteration}, {"pos", values(pos)},
-            {"objective", values(metric.objective)}, {"gamma", values(metric.gamma)},
-            {"density_weight", values(metric.density_weight)}, {"overflow", values(metric.overflow)},
-            {"u_k", values(optimizer.u_k)}, {"v_k", values(optimizer.v_k)},
-            {"g_k", values(optimizer.g_k)}, {"g_k_1", values(optimizer.g_k_1)},
-            {"a_k", values(optimizer.a_k)}, {"alpha_k", values(optimizer.alpha_k)},
-            {"lr", optimizer.lr_tensor.defined() ? values(optimizer.lr_tensor)
-                : Params::Json::array({optimizer.lr_value.value_or(0.)})},
-            {"obj_eval_count", optimizer.obj_eval_count}};
-        std::ofstream stream(trace_path, std::ios::app);
-        stream.exceptions(std::ios::failbit | std::ios::badbit);
-        stream << record.dump() << '\n';
-      };
-    }
+    configureEngine(engine, "global_place");
+    checkCancellation();
+    run.result.solver_started = true;
+    bool save_design = true;
+    bool standalone_executed = true;
+    bool standalone_legal = true;
+    int64_t standalone_legal_violations = 0;
     if (mode == "diff_sizing") {
-      // DreamplaceModule._run: PlacementEngine.run -> run_diff_sizing, then
-      // the output DEF/Verilog.
       const auto result = flows::run_diff_sizing(engine);
-      if (args.count("ppa")) std::ofstream(args["ppa"]) << result.to_json().dump(2) << "\n";
-      if (args.count("output-def")) engine.write_back(args["output-def"]);
-      if (args.count("output-verilog")) engine.write_verilog(args["output-verilog"]);
-      ecc_placeopt_native::resetData();
-      return 0;
-    }
-    if (mode == "diff_opt") {
+      if (args.count("ppa")) run.writeReport("ppa", args["ppa"], result.to_json().dump(2));
+      if (result.status != "ok") throw std::runtime_error("diff_sizing failed");
+    } else if (mode == "diff_opt") {
       const auto result = flows::run_diff_opt(engine);
-      if (args.count("ppa")) std::ofstream(args["ppa"]) << result.dump(2) << "\n";
-      if (result.value("status", std::string("failed")) != "ok") {
-        std::cerr << "ecc-placeopt: diff_opt failed\n";
-        status = 1;
-      } else {
-        if (args.count("output-def")) engine.write_back(args["output-def"]);
-        if (args.count("output-verilog")) engine.write_verilog(args["output-verilog"]);
-      }
-      ecc_placeopt_native::resetData();
-      return status;
-    }
-    const auto ppa = engine.run();
-    if (args.count("ppa")) std::ofstream(args["ppa"]) << ppa.to_json().dump(2) << "\n";
-    if (!ppa.executed) {
-      // skipped_empty_macro_placement: success without outputs
-    } else if (ppa.status != "ok") {
-      // DreamplaceModule._run: a status other than ok fails the step
-      std::cerr << "ecc-placeopt: dreamplace failed\n";
-      status = 1;
+      if (args.count("ppa")) run.writeReport("ppa", args["ppa"], result.dump(2));
+      if (result.value("status", std::string("failed")) != "ok") throw std::runtime_error("diff_opt failed");
     } else {
-      if (args.count("output-def")) engine.write_back(args["output-def"]);
-      if (args.count("output-verilog")) engine.write_verilog(args["output-verilog"]);
+      run.result.executed_gp = engine.cfg.gp.global_place_flag;
+      const auto ppa = engine.run();
+      standalone_executed = ppa.executed;
+      run.result.executed_gp = run.result.executed_gp && ppa.executed;
+      checkCancellation();
+      if (args.count("ppa")) run.writeReport("ppa", args["ppa"], ppa.to_json().dump(2));
+      if (ppa.executed && ppa.status != "ok") {
+        run.result.legal = false;
+        run.result.failure_rule = mode == "legalization" ? "placeopt.placement.illegal"
+                                                        : "placeopt.placement.infeasible";
+        throw std::runtime_error(mode + " failed");
+      }
+      save_design = ppa.executed || args.count("output-def") || args.count("output-verilog");
+#if ECC_PLACEOPT_HAS_IECO
+      if (mode == "placement" || mode == "legalization") {
+        ieco::EcoSession check_sess;
+        if (check_sess.design().attachFromCurrentIdm()) {
+          const auto rep = legalizer::checkPlacement(check_sess.design());
+          standalone_legal = rep.legal();
+          standalone_legal_violations =
+              rep.unplaced_count + rep.off_row_count + rep.off_site_count +
+              rep.wrong_orient_count + rep.out_of_row_span_count +
+              rep.overlap_count + rep.blockage_overlap_count;
+          check_sess.design().detach();
+        }
+      }
+#endif
+      run.result.legal = standalone_legal;
+      run.result.legal_violations = standalone_legal_violations;
     }
-    // run_macro_placement: ecc_module.tcl_save(macro_location), also when skipped
-    if (status == 0 && mode == "macro_placement" && args.count("macro-tcl")
-        && !ecc_placeopt_native::saveMacroTcl(args["macro-tcl"])) {
-      throw std::runtime_error("failed to write " + args["macro-tcl"]);
+    checkCancellation();
+    if (save_design) exportDesign(run, args);
+    if (mode == "macro_placement" && args.count("macro-tcl")) {
+      if (!ecc_placeopt_native::saveMacroTcl(args["macro-tcl"])) {
+        throw std::runtime_error("failed to write " + args["macro-tcl"]);
+      }
+      run.result.artifacts.emplace_back("macro-tcl", args["macro-tcl"]);
     }
-  } catch (const std::invalid_argument& e) {
-    std::cerr << "ecc-placeopt: error: " << e.what() << "\n";
-    status = 2;
-  } catch (const std::exception& e) {
-    std::cerr << "ecc-placeopt: " << e.what() << "\n";
-    status = 1;
+    exportSnapshots(run, args);
+    if (args.count("telemetry-json")) {
+      const double wall_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - standalone_start)
+                                 .count();
+      Params::Json tel = {
+          {"design_name", args["design"]},
+          {"mode", mode},
+          {"ok", true},
+          {"completed", true},
+          {"executed", standalone_executed},
+          {"executed_gp", run.result.executed_gp},
+          {"invoked_icts", false},
+          {"terminal_stage", mode},
+          {"stopped_after", mode},
+          {"legal", standalone_legal},
+          {"legal_violations", standalone_legal_violations},
+          {"sta_backend", "none"},
+          {"rc_provenance", ""},
+          {"cancelled", false},
+          {"clock_tree_exported", run.result.clock_tree_exported},
+          {"total_wall_ms", wall_ms},
+          {"stages",
+           Params::Json::array({{
+               {"stage", mode},
+               {"wall_ms", wall_ms},
+               {"executed_gp", run.result.executed_gp},
+               {"legal", standalone_legal},
+               {"legal_violations", standalone_legal_violations},
+           }})},
+      };
+      run.writeReport("telemetry-json", args["telemetry-json"], tel.dump(2));
+    }
+    run.event(mode, "stage_end");
+    return 0;
+  } catch (const Params::Json::parse_error& e) {
+    throw std::invalid_argument(e.what());
   }
-  ecc_placeopt_native::resetData();
-  return status;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  runtime::installCrashAndCancelHandlers();
+  CliRun run;
+  auto& result = run.result;
+  try {
+    result.exit_code = runCli(argc, argv, run);
+    if (result.exit_code == 2) result.failure_reason = "invalid command line";
+  } catch (const std::invalid_argument& e) {
+    result.failure_reason = e.what();
+    result.exit_code = 2;
+    std::cerr << "ecc-placeopt: error: " << e.what() << '\n';
+  } catch (const std::exception& e) {
+    result.failure_reason = e.what();
+    result.exit_code = 1;
+    std::cerr << "ecc-placeopt: " << e.what() << '\n';
+  } catch (...) {
+    result.failure_reason = "unknown runtime error";
+    result.exit_code = 1;
+    std::cerr << "ecc-placeopt: " << result.failure_reason << '\n';
+  }
+  if (run.database_started) {
+    try {
+      ecc_placeopt_native::resetData();
+    } catch (...) {
+      std::cerr << "ecc-placeopt: database cleanup failed\n";
+      if (!result.exit_code) {
+        result.exit_code = 1;
+        result.failure_reason = "database cleanup failed";
+      }
+    }
+  }
+  if (const int signal = runtime::cancelSignal()) {
+    result.cancelled = true;
+    result.failure_reason = "cancelled by signal " + std::to_string(signal);
+    result.exit_code = 128 + signal;
+  }
+  try {
+    run.event("run", result.cancelled ? "cancelled" : result.exit_code ? "error" : "stage_end",
+              result.failure_reason);
+  } catch (const std::exception& e) {
+    std::cerr << "ecc-placeopt: " << e.what() << '\n';
+    if (!result.exit_code) {
+      result.failure_reason = e.what();
+      result.exit_code = 1;
+    }
+  }
+  if (!runtime::publishManagedToolResult(result) && !result.exit_code) return 1;
+  return result.exit_code;
 }

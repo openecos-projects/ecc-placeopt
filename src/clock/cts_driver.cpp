@@ -173,15 +173,15 @@ CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
       res.message = "CTS config_file is empty";
       return res;
     }
-    // Propagate clocks cleanly in-place without calling external iCTS.
-    if (session.timing().isAttached()) {
+    if (opts.propagate_clocks && session.timing().isAttached()) {
       session.timing().setPropagatedClock(true);
       session.timing().updateIncremental();
     }
     res.ok = true;
     res.invoked_icts = false;
     res.insts_after = res.insts_before;
-    res.message = "skipped external iCTS (no config_file); clocks marked propagated";
+    res.message = "skipped external iCTS (no config_file)";
+    if (opts.propagate_clocks) res.message += "; clocks marked propagated";
     res.elapsed_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t0)
                          .count();
@@ -254,28 +254,34 @@ CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
 
   const auto cts_status = ecc_placeopt_native::runNativeCts(effective_config_file, opts.work_dir);
   res.invoked_icts = true;
+  res.has_clock_tree = cts_status.has_clock_tree;
 
   // Always re-attach DesignView & TimingView from current iDM/STA so the session
   // remains usable even if iCTS returned a warning/error.
   const bool d_ok = session.design().attachFromCurrentIdm();
   bool t_ok = false;
+  bool min_corner_failed = false;
   if (d_ok) {
     if (opts.timing_backend == ieco::TimingBackendKind::kOpenSta) {
       ieco::OpenStaAttachConfig reattach_cfg = opts.opensta_config;
       if (reattach_cfg.min_lib_paths.empty() && !opts.min_corner_lib_paths.empty()) {
         reattach_cfg.min_lib_paths = opts.min_corner_lib_paths;
       }
-      reattach_cfg.propagate_all_clocks = true;
+      reattach_cfg.propagate_all_clocks = opts.propagate_clocks;
       t_ok = session.timing().attachFromOpenSta(reattach_cfg);
+      min_corner_failed = t_ok && !reattach_cfg.min_lib_paths.empty() &&
+                          !session.timing().hasDualCorner();
     } else {
       t_ok = session.timing().attachFromCurrentIsta();
       if (t_ok && !opts.min_corner_lib_paths.empty()) {
-        session.timing().loadMinCornerLiberty(opts.min_corner_lib_paths);
+        min_corner_failed = !session.timing().loadMinCornerLiberty(opts.min_corner_lib_paths) ||
+                            !session.timing().hasDualCorner();
       }
     }
   }
+  if (min_corner_failed) t_ok = false;
   if (t_ok) {
-    session.timing().setPropagatedClock(true);
+    session.timing().setPropagatedClock(opts.propagate_clocks);
     session.timing().updateIncremental();
   }
   if (d_ok) {
@@ -284,7 +290,9 @@ CtsDriverResult runCtsWithLifecycle(ieco::EcoSession& session,
 
   res.ok = cts_status.ok && d_ok && t_ok;
   res.message = cts_status.message;
-  if (cts_status.ok && (!d_ok || !t_ok)) {
+  if (min_corner_failed) {
+    res.message = "failed to load min-corner Liberty after iCTS";
+  } else if (cts_status.ok && (!d_ok || !t_ok)) {
     res.message = "iCTS succeeded but iECO re-attach failed";
   }
   res.elapsed_ms = std::chrono::duration<double, std::milli>(

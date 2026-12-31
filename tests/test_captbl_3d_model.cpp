@@ -3,6 +3,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -224,6 +225,30 @@ void testElectrostaticPhysicsAndGridIntegration() {
   check(m3_mid_clk < m3_mid_sig50 - 0.01,
         "Clock net (u^2 clearance) must have strictly lower lateral coupling cap than signal net (u^0.90)");
 
+  const auto defaults = model.params();
+  auto changed = defaults;
+  constexpr CapTable3DParams positional{0.85, 0.75, 0.12};
+  static_assert(positional.signal_cluster_gamma == 0.85 && positional.bottom_layer_shield == 0.75 &&
+                positional.via_cut_cap_ff == 0.12 && positional.open_signal_cluster_gamma == 0.70 &&
+                positional.signal_local_cluster_floor == 0.20 && positional.open_bg_shield_below == 0.50 &&
+                positional.open_bg_shield_above == 0.25);
+  changed.open_signal_cluster_gamma = 0.35;
+  changed.signal_local_cluster_floor = 0.65;
+  changed.open_bg_shield_below = 0.10;
+  changed.open_bg_shield_above = 0.95;
+  model.setParams(changed);
+  check(defaults.signal_cluster_gamma == 0.90 &&
+            model.capPerMicronForUtilFf(2, 0.05, 0.05, 0.05, false) == m3_sparse_sig &&
+            model.capPerMicronForUtilFf(2, 0.45, 0.45, 0.45, false) == m3_mid_sig &&
+            model.capPerMicronForUtilFf(2, 0.90, 0.90, 0.90, false) == m3_dense_sig,
+        "OPEN_CAPTAB parameters must leave legacy M3 capacitance unchanged");
+  changed = defaults;
+  changed.signal_cluster_gamma = 0.35;
+  model.setParams(changed);
+  check(model.capPerMicronForUtilFf(2, 0.45, 0.45, 0.45, false) > m3_mid_sig,
+        "Reducing legacy signal_cluster_gamma must increase legacy signal coupling");
+  model.setParams(defaults);
+
   // Top open-plate layer M5 must stay lower than interior dual-plate M4 at equal utilization
   const double m4_mid = model.capPerMicronForUtilFf(3, 0.50, 0.50, 0.50, false);
   const double m5_mid = model.capPerMicronForUtilFf(4, 0.50, 0.50, 0.00, false);
@@ -362,6 +387,14 @@ END_BASIC_CAP_TABLE
   check(approx(m2.sheet_res.thermal_c1_per_c, 3.126e-3, 1e-9) &&
             approx(m2.sheet_res.thermal_c2_per_c2, 2.349e-6, 1e-12),
         "Per-layer ThermalC1 and ThermalC2 must parse cleanly");
+
+  const double extreme = std::numeric_limits<double>::max();
+  CapTableViaData via;
+  via.resistance_ohm = 4.0;
+  via.thermal_c2_per_c2 = 1e-6;
+  check(m2.sheet_res.atTemperature(extreme) == 0.0 && via.resistanceAtTemperature(extreme) == 0.0 &&
+            std::isfinite(model.layerResOhmPerM(1, extreme)) &&
+            std::isfinite(model.viaResOhm(0, 1, extreme)), "thermal overflow must not propagate");
 
   // At T = 25 C: drawn width 0.10um => 0.1175 / 0.10 = 1.175 Ohm/um = 1.175e6 Ohm/m
   const double r_drawn_25 = model.layerResOhmPerM(1, 25.0, ResistanceWidthConvention::kDrawnWidth);
@@ -578,6 +611,39 @@ void testOpenCapTab10ParsingAndPhysics() {
   model.bindLayerGeometry(geom);
   check(model.numBoundLayers() == 4u, "OPEN_CAPTAB must bind all 4 design layers");
 
+  // Neighbor utilization is converted to grating coverage. Force full shielding
+  // directly to evaluate the both-plate table at the same lateral occupancy.
+  auto both = model;
+  auto both_params = model.params();
+  both_params.open_bg_shield_below = 1.0;
+  both_params.open_bg_shield_above = 1.0;
+  both.setParams(both_params);
+
+  auto early = model;
+  auto early_params = model.params();
+  early_params.open_signal_cluster_gamma = 0.90;
+  early_params.signal_local_cluster_floor = 0.0;
+  early_params.open_bg_shield_below = 0.0;
+  early_params.open_bg_shield_above = 0.0;
+  early.setParams(early_params);
+  for (int32_t layer : {1, 2}) {
+    const double c_both = both.capPerMicronForUtilFf(layer, 0.10, 0.10, 0.10, false);
+    check(model.capPerMicronForUtilFf(layer, 0.10, 0.10, 0.10, false) >= 0.75 * c_both,
+          "Sparse OPEN_CAPTAB signals must retain at least 75% of full dual-plate cap");
+    double previous = 0.0;
+    for (int percent = 0; percent <= 100; ++percent) {
+      const double u = percent / 100.0;
+      const double late_cap = model.capPerMicronForUtilFf(layer, u, u, u, false);
+      const double early_cap = early.capPerMicronForUtilFf(layer, u, u, u, false);
+      check(late_cap > previous, "OPEN_CAPTAB interior signal cap must increase strictly");
+      check(early_cap <= late_cap, "Early cap must stay bounded by late cap");
+      if (percent >= 10 && percent <= 40) {
+        check(early_cap < late_cap, "Sparse early cap must be strictly below late cap");
+      }
+      previous = late_cap;
+    }
+  }
+
   // Per-via R_via, C_via, and thermal via resistance scaling.
   check(approx(model.viaResOhm(0, 2), 4.0, 1e-9), "V1+V2 resistance must sum to 4.0 Ohm");
   check(approx(model.viaResOhm(0, 3), 4.3, 1e-9), "V1+V2+VT resistance must sum to 4.3 Ohm");
@@ -611,7 +677,7 @@ void testOpenCapTab10ParsingAndPhysics() {
         "OPEN_CAPTAB M2 signal cap/um must strictly increase from sparse -> mid -> dense");
   const double m2_mid_clk = model.capPerMicronForUtilFf(1, 0.50, 0.50, 0.50, true);
   check(m2_mid_clk < m2_mid - 0.005,
-        "OPEN_CAPTAB clock net (u^2) must have strictly lower cap than signal net (u^0.90)");
+        "OPEN_CAPTAB clock net (u^2) must have strictly lower cap than clustered signal net");
 
   // Exact open-top TOP layer shielding: u_above has no effect, u_below strictly increases cap.
   const double top_u0_lo = model.capPerMicronForUtilFf(3, 0.20, 0.00, 0.00, false);

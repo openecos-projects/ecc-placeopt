@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <filesystem>
 #include <limits>
@@ -476,34 +478,54 @@ RCValues GRParasitics::forward(const torch::Tensor& base, const torch::Tensor& r
   return result;
 }
 
-GRRCParameters GRRCParameters::from_lefs(const std::vector<std::string>& paths, const std::vector<std::string>& names) {
+static GRRCParameters parse_lefs(const std::vector<std::string>& paths,
+                                 const std::vector<std::string>& names, bool widths_only) {
   GRRCParameters result;
   std::map<std::string, std::array<double, 4>> layers;
   std::vector<std::pair<std::vector<std::string>, double>> vias;
+  auto upper = [](std::string name) {
+    for (auto& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return name;
+  };
   const auto flags = std::regex::ECMAScript | std::regex::multiline;
-  const std::regex layer_re(R"(^LAYER\s+(\S+)\s*\n([\s\S]*?)^END\s+\1\s*$)", flags);
+  const std::regex layer_re(R"(^[ \t]*LAYER\s+([^\s;]+)\s+(TYPE\s+ROUTING\s*;[\s\S]*?)\bEND\s+\1\s*$)", flags);
   const std::regex via_re(R"(^VIA\s+(\S+)\s+DEFAULT\s*\n([\s\S]*?)^END\s+\1\s*$)", flags);
   const std::regex via_layers(R"(\bLAYER\s+(\S+)\s*;)");
   const double nan = std::numeric_limits<double>::quiet_NaN();
   for (const auto& path : paths) {
     std::ifstream input(path);
+    if (!input && widths_only) continue;
     if (!input) throw std::runtime_error("Cannot read GR RC LEF: " + path);
     std::string text((std::istreambuf_iterator<char>(input)), {});
-    result.sources.emplace_back(std::filesystem::weakly_canonical(path).string(), sha256_file(path));
-    text = std::regex_replace(text, std::regex(R"(#[^\n]*)"), "");
+    if (!widths_only) result.sources.emplace_back(std::filesystem::weakly_canonical(path).string(), sha256_file(path));
+    text = upper(std::regex_replace(text, std::regex(R"((#|//)[^\n]*)"), ""));
     for (auto it = std::sregex_iterator(text.begin(), text.end(), layer_re); it != std::sregex_iterator(); ++it) {
       const auto name = (*it)[1].str(), body = (*it)[2].str();
-      if (!std::regex_search(body, std::regex(R"(\bTYPE\s+ROUTING\s*;)"))) continue;
       std::array<double, 4> values;
       const std::array<const char*, 4> fields{"WIDTH", "RESISTANCE RPERSQ", "CAPACITANCE CPERSQDIST", "EDGECAPACITANCE"};
-      for (size_t i = 0; i < fields.size(); ++i) {
+      values.fill(nan);
+      for (size_t i = 0; i < (widths_only ? 1 : fields.size()); ++i) {
         std::smatch match;
         const std::regex field("(?:^|;)\\s*" + std::string(fields[i]) + "\\s+([^\\s;]+)\\s*;");
-        values[i] = std::regex_search(body, match, field) ? std::stod(match[1]) : nan;
+        if (std::regex_search(body, match, field)) {
+          if (widths_only) {
+            const auto width = std::strtod(match[1].str().c_str(), nullptr);
+            if (std::isfinite(width) && width > 0) values[i] = width;
+          } else {
+            values[i] = std::stod(match[1]);
+          }
+        }
       }
-      if (layers.count(name) && layers.at(name) != values) throw std::runtime_error("Conflicting LEF RC definitions for layer " + name);
-      layers[name] = values;
+      if (widths_only && !(values[0] > 0)) continue;
+      const auto [pos, inserted] = layers.try_emplace(name, values);
+      if (!inserted && !widths_only &&
+          !std::equal(values.begin(), values.end(), pos->second.begin(), [](double a, double b) {
+            return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) <= 1e-12;
+          })) {
+        throw std::runtime_error("Conflicting LEF RC definitions for layer " + name);
+      }
     }
+    if (widths_only) continue;
     for (auto it = std::sregex_iterator(text.begin(), text.end(), via_re); it != std::sregex_iterator(); ++it) {
       const auto body = (*it)[2].str();
       std::smatch value;
@@ -514,13 +536,16 @@ GRRCParameters GRRCParameters::from_lefs(const std::vector<std::string>& paths, 
     }
   }
   result.layer_names = names;
+  result.drawn_width_um.assign(names.size(), nan);
   result.resistance_per_um.assign(names.size(), nan);
   result.capacitance_per_um.assign(names.size(), nan);
   result.via_resistance.assign(names.empty() ? 0 : names.size() - 1, nan);
   for (size_t i = 0; i < names.size(); ++i) {
-    if (!layers.count(names[i])) continue;
-    const auto& v = layers.at(names[i]);
-    if (v[0] > 0) {
+    const auto layer = layers.find(upper(names[i]));
+    if (layer == layers.end()) continue;
+    const auto& v = layer->second;
+    if (std::isfinite(v[0]) && v[0] > 0) {
+      result.drawn_width_um[i] = v[0];
       result.resistance_per_um[i] = v[1] / v[0];
       result.capacitance_per_um[i] = v[2] * v[0] + 2 * v[3];
     }
@@ -528,10 +553,20 @@ GRRCParameters GRRCParameters::from_lefs(const std::vector<std::string>& paths, 
   for (size_t i = 0; i < result.via_resistance.size(); ++i) {
     std::vector<double> candidates;
     for (const auto& [used, value] : vias) {
-      if (std::find(used.begin(), used.end(), names[i]) != used.end() && std::find(used.begin(), used.end(), names[i+1]) != used.end()) candidates.push_back(value);
+      if (std::find(used.begin(), used.end(), upper(names[i])) != used.end() && std::find(used.begin(), used.end(), upper(names[i+1])) != used.end()) candidates.push_back(value);
     }
     if (!candidates.empty() && std::all_of(candidates.begin(), candidates.end(), [&](double value) { return std::isfinite(value) && value == candidates[0]; })) result.via_resistance[i] = candidates[0];
   }
   return result;
+}
+
+GRRCParameters GRRCParameters::from_lefs(const std::vector<std::string>& paths,
+                                         const std::vector<std::string>& names) {
+  return parse_lefs(paths, names, false);
+}
+
+std::vector<double> GRRCParameters::widths_from_lefs(const std::vector<std::string>& paths,
+                                                     const std::vector<std::string>& names) {
+  return parse_lefs(paths, names, true).drawn_width_um;
 }
 }  // namespace ecc_placeopt::ops

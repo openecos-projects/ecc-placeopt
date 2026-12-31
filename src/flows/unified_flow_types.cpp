@@ -4,11 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <unistd.h>
 
 #include "PlaceoptSession.h"
@@ -101,6 +104,58 @@ uint32_t applyDontUsePatterns(ieco::DesignView& design,
   return marked;
 }
 
+analysis::ParasiticEstimatorOptions buildParasiticEstimatorOptions(const UnifiedFlowConfig& cfg) {
+  analysis::ParasiticEstimatorOptions pe_opts;
+  pe_opts.layer_rc_override = cfg.setup_layer_rc;
+  pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
+  pe_opts.strict_captbl = cfg.strict_captbl;
+  pe_opts.captbl_file = cfg.captbl_file;
+  pe_opts.early_captbl_file = cfg.early_captbl_file;
+  pe_opts.early_captbl_resistance_only = cfg.early_captbl_resistance_only;
+  pe_opts.late_temperature_c = cfg.late_temperature_c;
+  pe_opts.early_temperature_c = cfg.early_temperature_c;
+  pe_opts.gr_setup_use_lef_rc = cfg.gr_setup_use_lef_rc;
+  pe_opts.signal_res_ohm_per_m = cfg.setup_place_res_ohm_per_m;
+  pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
+  pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
+  pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
+  return pe_opts;
+}
+
+void applySizerCapTableConfig(const nlohmann::json& j, UnifiedFlowConfig& cfg) {
+  if (cfg.captbl_file.empty() && j.contains("captbl") && j["captbl"].is_string()) {
+    cfg.captbl_file = j["captbl"].get<std::string>();
+  }
+  if (cfg.early_captbl_file.empty() && j.contains("early_captbl") && j["early_captbl"].is_string()) {
+    cfg.early_captbl_file = j["early_captbl"].get<std::string>();
+    cfg.early_captbl_resistance_only = false;
+  }
+  if (cfg.early_captbl_file.empty() && j.contains("early_res_captbl") &&
+      j["early_res_captbl"].is_string()) {
+    cfg.early_captbl_file = j["early_res_captbl"].get<std::string>();
+    cfg.early_captbl_resistance_only = true;
+  }
+  auto readTempC = [](const nlohmann::json& obj, const char* k1, const char* k2, double& dst) {
+    for (const char* key : {k1, k2}) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) continue;
+      const double value = it->get<double>();
+      if (std::isfinite(value)) {
+        dst = value;
+        return;
+      }
+    }
+  };
+  readTempC(j, "late_temp_c", "late_temperature_c", cfg.late_temperature_c);
+  readTempC(j, "early_temp_c", "early_temperature_c", cfg.early_temperature_c);
+  if (j.contains("setup_stage") && j["setup_stage"].is_object()) {
+    readTempC(j["setup_stage"], "late_temp_c", "temperature_c", cfg.late_temperature_c);
+  }
+  if (j.contains("hold_stage") && j["hold_stage"].is_object()) {
+    readTempC(j["hold_stage"], "early_temp_c", "temperature_c", cfg.early_temperature_c);
+  }
+}
+
 bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
                            const ieco::DesignView& design,
                            UnifiedFlowConfig& cfg) {
@@ -182,39 +237,20 @@ bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
   }
   if (j.contains("dont_use") && j["dont_use"].is_array()) {
     for (const auto& item : j["dont_use"]) {
-      if (item.is_string()) cfg.dont_use_patterns.push_back(item.get<std::string>());
+      if (!item.is_string()) continue;
+      const auto& pattern = item.get_ref<const std::string&>();
+      auto& patterns = cfg.dont_use_patterns;
+      if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) {
+        patterns.push_back(pattern);
+      }
     }
   }
-  if (cfg.captbl_file.empty() && j.contains("captbl") && j["captbl"].is_string()) {
-    cfg.captbl_file = j["captbl"].get<std::string>();
-  }
-  if (cfg.early_captbl_file.empty() && j.contains("early_captbl") && j["early_captbl"].is_string()) {
-    cfg.early_captbl_file = j["early_captbl"].get<std::string>();
-    cfg.early_captbl_resistance_only = false;
-  }
-  if (cfg.early_captbl_file.empty() && j.contains("early_res_captbl") &&
-      j["early_res_captbl"].is_string()) {
-    cfg.early_captbl_file = j["early_res_captbl"].get<std::string>();
-    cfg.early_captbl_resistance_only = true;
-  }
-  auto readTempC = [](const nlohmann::json& obj, const char* k1, const char* k2, double& dst) {
-    if (obj.contains(k1) && obj[k1].is_number()) {
-      dst = obj[k1].get<double>();
-    } else if (obj.contains(k2) && obj[k2].is_number()) {
-      dst = obj[k2].get<double>();
-    }
-  };
-  readTempC(j, "late_temp_c", "late_temperature_c", cfg.late_temperature_c);
-  readTempC(j, "early_temp_c", "early_temperature_c", cfg.early_temperature_c);
-  if (j.contains("setup_stage") && j["setup_stage"].is_object()) {
-    readTempC(j["setup_stage"], "late_temp_c", "temperature_c", cfg.late_temperature_c);
-  }
-  if (j.contains("hold_stage") && j["hold_stage"].is_object()) {
-    readTempC(j["hold_stage"], "early_temp_c", "temperature_c", cfg.early_temperature_c);
-  }
+  applySizerCapTableConfig(j, cfg);
   if (cfg.max_fanout <= 0.0f && j.contains("max_fanout") && j["max_fanout"].is_number()) {
-    const float mf = j["max_fanout"].get<float>();
-    if (std::isfinite(mf) && mf > 0.0f) cfg.max_fanout = mf;
+    const double mf = j["max_fanout"].get<double>();
+    if (std::isfinite(mf) && mf > 0.0 && mf <= std::numeric_limits<float>::max()) {
+      cfg.max_fanout = static_cast<float>(mf);
+    }
   }
   if (j.contains("max_utilization") && j["max_utilization"].is_number()) {
     const double mu = j["max_utilization"].get<double>();
@@ -230,6 +266,10 @@ bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
       for (const auto& rl : rlayers) {
         if (rl.name == name) return rl.layer_index;
       }
+      int32_t idx = -1;
+      const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), idx);
+      if (ec == std::errc{} && end == name.data() + name.size() &&
+          idx >= 0 && static_cast<size_t>(idx) < rlayers.size()) return idx;
     }
     return -1;
   };
@@ -242,6 +282,59 @@ bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,
     if (idx >= 0) cfg.max_route_layer = idx;
   }
   return true;
+}
+
+std::string clockPolicyName(ClockPolicy policy) {
+  switch (policy) {
+    case ClockPolicy::kAuto: return "auto";
+    case ClockPolicy::kIdeal: return "ideal";
+    case ClockPolicy::kPropagated: return "propagated";
+    case ClockPolicy::kNone: return "none";
+  }
+  throw std::invalid_argument("invalid clock policy");
+}
+
+ClockPolicy parseClockPolicy(const std::string& raw) {
+  std::string name = raw;
+  for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (name == "auto") return ClockPolicy::kAuto;
+  if (name == "ideal") return ClockPolicy::kIdeal;
+  if (name == "propagated") return ClockPolicy::kPropagated;
+  if (name == "none") return ClockPolicy::kNone;
+  throw std::invalid_argument("invalid clock policy: " + raw);
+}
+
+bool FlowStageProgress::start() const {
+  if (cfg.progress_fn) cfg.progress_fn(stage, "stage_start", "");
+  return !cancelled();
+}
+
+bool FlowStageProgress::cancelled() const {
+  if (telemetry.cancelled) return true;
+  if (!cfg.cancel_requested_fn || !cfg.cancel_requested_fn()) return false;
+  telemetry.cancelled = true;
+  telemetry.ok = false;
+  telemetry.completed = false;
+  telemetry.failure_reason = "cancelled_by_signal";
+  telemetry.terminal_stage = stage == "detailed_route" ? "detailed_route_failed" : stage;
+  if (cfg.progress_fn) cfg.progress_fn(stage, "cancelled", telemetry.failure_reason);
+  return true;
+}
+
+bool FlowStageProgress::finish(const std::string& failure) const {
+  const bool dr = stage == "detailed_route" || stage == "detailed_route_handoff";
+  if (!failure.empty()) {
+    telemetry.ok = false;
+    telemetry.completed = false;
+    telemetry.failure_reason = failure;
+    telemetry.terminal_stage = dr ? "detailed_route_failed" : stage;
+  } else {
+    telemetry.terminal_stage = stage;
+    telemetry.metrics_stage = dr ? "pre_dr" : stage;
+  }
+  if (cancelled()) return false;
+  if (cfg.progress_fn) cfg.progress_fn(stage, "stage_end", failure);
+  return !cancelled() && failure.empty();
 }
 
 std::string unifiedStageName(UnifiedStage stage) {
@@ -282,7 +375,20 @@ UnifiedStage parseUnifiedStage(const std::string& name) {
 std::string UnifiedFlowTelemetry::toJsonString(int indent) const {
   nlohmann::json j;
   j["design_name"] = design_name;
+  j["ok"] = ok;
   j["completed"] = completed;
+  j["terminal_stage"] = terminal_stage;
+  j["executed_gp"] = executed_gp;
+  j["invoked_icts"] = invoked_icts;
+  j["legal"] = legal;
+  j["legal_violations"] = legal_violations;
+  j["sta_backend"] = sta_backend;
+  j["rc_provenance"] = rc_provenance;
+  j["metrics_stage"] = metrics_stage;
+  j["min_corner_active"] = min_corner_active;
+  j["cancelled"] = cancelled;
+  j["clock_tree_exported"] = clock_tree_exported;
+  if (!clock_tree_out_dir.empty()) j["clock_tree_out_dir"] = clock_tree_out_dir;
   if (!failure_reason.empty()) j["failure_reason"] = failure_reason;
   j["stopped_after"] = stopped_after;
   j["total_wall_ms"] = total_wall_ms;
@@ -572,7 +678,11 @@ bool saveStageCheckpoint(ieco::EcoSession& session, const std::filesystem::path&
       reuse_cache.bus_ptr == &session.eventBus() &&
       reuse_cache.dir == norm_dir && reuse_cache.stage_name == "pre_dr" &&
       cachedFileFresh(reuse_cache.v_path, reuse_cache.v_size, reuse_cache.v_mtime)) {
-    v_ok = linkOrCopyAtomic(reuse_cache.v_path, v_path, ".v");
+    // Final outputs must stay independent even when replacing an old hard link.
+    v_ok = atomicWriteFile(v_path, ".v", [&](const std::filesystem::path& p) {
+      std::error_code copy_ec;
+      return std::filesystem::copy_file(reuse_cache.v_path, p, copy_ec);
+    });
   }
   if (!v_ok) {
     v_ok = atomicWriteFile(v_path, ".v", [design_attached](const std::filesystem::path& p) {
@@ -637,7 +747,8 @@ void syncStageParasitics(ieco::EcoSession& session,
   if (!session.design().isAttached() || !session.timing().isAttached()) return;
   auto& routing = session.routing();
   auto& timing = session.timing();
-  const bool prop_clk = include_clocks || timing.isPropagatedClock();
+  // Extracting clock RC must not change the timing clock policy.
+  const bool prop_clk = timing.isPropagatedClock();
   if (routing.isAttached()) {
     if (routing.dirtyNetCount() > 0) {
       routing.updateDirtyNets(max_ovf_iters);
@@ -649,7 +760,7 @@ void syncStageParasitics(ieco::EcoSession& session,
     timing.updateIncremental();
     return;
   }
-  parasitics.estimateAllPlacementRc(prop_clk);
+  parasitics.estimateAllPlacementRc(include_clocks || prop_clk);
   timing.updateIncremental();
 }
 
@@ -659,6 +770,11 @@ EarlyExactEgrScope::EarlyExactEgrScope(ieco::EcoSession& session,
                                        bool route_clock_nets,
                                        const char* stage_tag)
     : session_(session), parasitics_(parasitics), route_clock_nets_(route_clock_nets) {
+  if (cfg.clock_policy == ClockPolicy::kPropagated) {
+    route_clock_nets_ = true;
+  } else if (cfg.clock_policy == ClockPolicy::kIdeal || cfg.clock_policy == ClockPolicy::kNone) {
+    route_clock_nets_ = false;
+  }
   if (!cfg.use_exact_egr || !cfg.enable_early_exact_egr) return;
   if (!session_.design().isAttached() || !session_.timing().isAttached()) return;
   if (session_.routing().isAttached()) return;
@@ -671,15 +787,16 @@ EarlyExactEgrScope::EarlyExactEgrScope(ieco::EcoSession& session,
   rcfg.use_exact_egr = true;
   rcfg.bottom_layer = cfg.min_route_layer;
   rcfg.top_layer = cfg.max_route_layer;
-  rcfg.route_clock_nets = route_clock_nets;
+  rcfg.route_clock_nets = route_clock_nets_;
   rcfg.max_overflow_iters = std::min<uint32_t>(cfg.gr_max_overflow_iters, 3u);
   rcfg.max_routable_signal_fanout = parasitics_.options().max_detailed_rc_fanout;
-  if (cfg.gr_setup_use_lef_rc || !cfg.setup_layer_rc.empty() || !cfg.hold_layer_rc.empty()) {
+  if (cfg.gr_setup_use_lef_rc || !cfg.setup_layer_rc.empty() || !cfg.hold_layer_rc.empty() ||
+      cfg.early_captbl_resistance_only) {
     parasitics_.configureRoutingRc(rcfg);
   }
+  rcfg.rt_overrides = cfg.rt_overrides;
   if (!cfg.rt_config_file.empty()) {
     rcfg.rt_config_file = cfg.rt_config_file.string();
-    rcfg.rt_overrides = cfg.rt_overrides;
   }
   if (!rcfg.rt_overrides.count("-thread_number") && cfg.opensta_config.thread_count > 0) {
     rcfg.rt_overrides["-thread_number"] = std::to_string(cfg.opensta_config.thread_count);
@@ -695,13 +812,13 @@ EarlyExactEgrScope::EarlyExactEgrScope(ieco::EcoSession& session,
     parasitics_.setRoutingView(&session_.routing());
     parasitics_.estimateAllGlobalRouteRc();
     parasitics_.setSource(analysis::ParasiticsSrc::kGlobalRouting);
-    if (route_clock_nets || session_.timing().isPropagatedClock()) {
+    if (session_.timing().isPropagatedClock()) {
       session_.timing().setPropagatedClock(true);
     }
     session_.timing().updateIncremental();
     const auto m = session_.timing().globalMetrics();
     std::clog << "[iECO-EARLY-GR] stage=" << (stage_tag ? stage_tag : "unknown")
-              << " router=exact_egr clocks=" << (route_clock_nets ? 1 : 0)
+              << " router=exact_egr clocks=" << (route_clock_nets_ ? 1 : 0)
               << " ovf=" << session_.routing().totalOverflow()
               << " wns=" << (m.setup_wns * 1e12f) << "ps"
               << " tns=" << (m.setup_tns * 1e9f) << "ns\n";

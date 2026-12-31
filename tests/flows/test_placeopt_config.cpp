@@ -288,6 +288,48 @@ int main() {
     expect_invalid({{"s5b1_cone_opt_max_utilization", 0.3}}, "s5b1_cone_opt_max_utilization<0.5");
   }
 
+  // 8. CLI loader clears timing_placement_carrier for macro_placement and clock_policy_none
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "ecc_placeopt_test_cli_noclk";
+    std::filesystem::create_directories(tmp_dir);
+    const auto cfg_path = tmp_dir / "placement.json";
+    {
+      std::ofstream out(cfg_path);
+      out << Params::Json{
+          {"place_io_engine", "ecc"},
+          {"gpu", 0},
+          {"with_sta", 1},
+          {"timing_eval_flag", 1},
+          {"diff_timing_driven_placement", 1},
+          {"differentiable_timing_obj", 1},
+          {"timing_opt_enabled", 1},
+          {"timing_placement_carrier", "star_pin_pair"},
+          {"l_shape_routability_flag", 1},
+          {"l_shape_use_ggr_topology", 0},
+          {"global_place_stages", {{{"num_bins_x", 64}, {"num_bins_y", 64}, {"iteration", 100}}}},
+      }.dump(2);
+    }
+    CliConfigLoadRequest macro_req;
+    macro_req.mode = "macro_placement";
+    macro_req.config_path = cfg_path;
+    macro_req.def_input = tmp_dir / "top.def";
+    macro_req.design_name = "top";
+    macro_req.result_dir = (tmp_dir / "res").string();
+    const auto macro_cfg = load_cli_placeopt_config(macro_req);
+    if (macro_cfg.timing.with_sta || !macro_cfg.gp.macro_only || !macro_cfg.gp.macro_place_flag) {
+      throw std::runtime_error("macro_placement should disable STA even when timing_placement_carrier is set");
+    }
+
+    CliConfigLoadRequest noclk_req = macro_req;
+    noclk_req.mode = "placement";
+    noclk_req.clock_policy_none = true;
+    const auto noclk_cfg = load_cli_placeopt_config(noclk_req);
+    if (noclk_cfg.timing.with_sta || noclk_cfg.timing.diff_timing_driven_placement ||
+        noclk_cfg.discrete.timing_opt_enabled || noclk_cfg.l_shape.l_shape_use_ggr_topology) {
+      throw std::runtime_error("clock_policy_none should disable STA/timing_opt cleanly");
+    }
+  }
+
   std::cout << "test_placeopt_config PASSED\n";
   return 0;
 }

@@ -812,21 +812,11 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
             ieco::TimingView::isOpenStaAvailable() &&
             !cfg_.io.design_inputs.lib_paths.empty() &&
             !cfg_.io.design_inputs.sdc_path.empty()) {
-          ieco::OpenStaAttachConfig ocfg;
-          for (const auto& lp : cfg_.io.design_inputs.lib_paths) {
-            ocfg.max_lib_paths.push_back(lp.string());
-          }
-          ocfg.sdc_path = cfg_.io.design_inputs.sdc_path;
-          ocfg.top_module_name = !cfg_.discrete.s5b1_cone_opt_top_module.empty()
-                                     ? cfg_.discrete.s5b1_cone_opt_top_module
-                                     : cfg_.io.base_design_name;
-          ocfg.thread_count = std::max(1, cfg_.discrete.s5b1_cone_opt_sta_threads);
-          ocfg.propagate_all_clocks = false;
-          hfn_timing_ok = hfn_sess.timing().attachFromOpenSta(ocfg);
+          hfn_timing_ok = hfn_sess.timing().attachFromOpenSta(buildS5b1OpenStaConfig(cfg_));
           hfn_used_opensta = hfn_timing_ok;
         }
         if (!hfn_timing_ok) {
-          hfn_timing_ok = hfn_sess.timing().attachFromCurrentIsta();
+          hfn_timing_ok = attachS5b1Ista(hfn_sess.timing(), cfg_.discrete);
         }
         if (hfn_timing_ok) {
           auto& hdes = hfn_sess.design();
@@ -840,38 +830,14 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
               }
             }
           }
-          if (!cfg_.discrete.s5b1_cone_opt_dont_use.empty()) {
-            applyDontUsePatterns(hdes, cfg_.discrete.s5b1_cone_opt_dont_use);
-          }
-          analysis::ParasiticEstimatorOptions pe_opts;
-          UnifiedFlowConfig rc_cfg;
-          if (!cfg_.discrete.s5b1_cone_opt_sizer_config.empty() &&
-              loadSizerRcConfigJson(cfg_.discrete.s5b1_cone_opt_sizer_config, hdes, rc_cfg)) {
-            pe_opts.layer_rc_override = rc_cfg.setup_layer_rc;
-            pe_opts.early_layer_rc_override = rc_cfg.hold_layer_rc;
-            pe_opts.captbl_file = rc_cfg.captbl_file;
-            pe_opts.early_captbl_file = rc_cfg.early_captbl_file;
-            pe_opts.signal_res_ohm_per_m = rc_cfg.setup_place_res_ohm_per_m;
-            pe_opts.signal_cap_f_per_m = rc_cfg.setup_place_cap_f_per_m;
-            pe_opts.early_signal_res_ohm_per_m = rc_cfg.hold_place_res_ohm_per_m;
-            pe_opts.early_signal_cap_f_per_m = rc_cfg.hold_place_cap_f_per_m;
-          }
-          if (!cfg_.discrete.s5b1_cone_opt_captbl_file.empty()) {
-            pe_opts.captbl_file = cfg_.discrete.s5b1_cone_opt_captbl_file;
-          }
-          if (!cfg_.discrete.s5b1_cone_opt_early_captbl_file.empty()) {
-            pe_opts.early_captbl_file = cfg_.discrete.s5b1_cone_opt_early_captbl_file;
+          const auto hfn_gr_cfg = buildDiscreteRcFlowConfig(cfg_.discrete, hdes);
+          applyDontUsePatterns(hdes, hfn_gr_cfg.dont_use_patterns);
+          if (hfn_gr_cfg.max_fanout > 0.0f) {
+            hfn_sess.timing().setDesignMaxFanout(hfn_gr_cfg.max_fanout);
           }
           (void)syncClockNetFlagsFromTiming(hdes, hfn_sess.timing());
-          analysis::ParasiticEstimator hfn_pe(hdes, hfn_sess.timing(), nullptr, pe_opts);
-          UnifiedFlowConfig hfn_gr_cfg = rc_cfg;
-          hfn_gr_cfg.use_exact_egr = cfg_.discrete.s5b1_cone_opt_use_exact_egr;
-          hfn_gr_cfg.enable_early_exact_egr = cfg_.discrete.s5b1_cone_opt_use_exact_egr;
-          hfn_gr_cfg.min_route_layer = cfg_.discrete.s5b1_cone_opt_min_route_layer;
-          hfn_gr_cfg.max_route_layer = cfg_.discrete.s5b1_cone_opt_max_route_layer;
-          hfn_gr_cfg.rt_config_file = cfg_.discrete.s5b1_cone_opt_rt_config;
-          hfn_gr_cfg.opensta_config.thread_count =
-              std::max(1, cfg_.discrete.s5b1_cone_opt_sta_threads);
+          analysis::ParasiticEstimator hfn_pe(hdes, hfn_sess.timing(), nullptr,
+                                               buildParasiticEstimatorOptions(hfn_gr_cfg));
           EarlyExactEgrScope hfn_early_gr(
               hfn_sess, hfn_pe, hfn_gr_cfg, /*route_clock_nets=*/false, "s5b1_w1_hfn");
           if (!hfn_early_gr.active()) {
@@ -881,9 +847,7 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
           const uint32_t alive_pre_hfn = hdes.aliveInstCount();
           const double util_now = analysis::computePlaceableUtilization(hdes);
           const bool dense_w1 = (util_now >= 0.80);
-          const double max_u = cfg_.discrete.s5b1_cone_opt_max_utilization > 0.0
-                                   ? cfg_.discrete.s5b1_cone_opt_max_utilization
-                                   : 0.94;
+          const double max_u = hfn_gr_cfg.max_utilization;
           const auto hfn_cts_res = computePreCtsUtilizationReserve(
               hdes, hfn_sess.timing(), std::min(0.98, max_u + 0.02));
           const double hfn_growth_ceiling = std::min(max_u, hfn_cts_res.growth_ceiling);
@@ -891,9 +855,13 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
           hfn_opts.compact_area_mode = dense_w1;
           hfn_opts.enable_two_tier_area_hfn = true;
           hfn_opts.allow_inverter_tree = true;
-          hfn_opts.hfn_fanout_threshold = 32;
-          hfn_opts.leaf_max_fanout = dense_w1 ? 24u : 16u;
-          hfn_opts.trunk_max_fanout = dense_w1 ? 12u : 8u;
+          const uint32_t fanout = hfn_gr_cfg.max_fanout > 0.0f
+              ? static_cast<uint32_t>(std::clamp(hfn_gr_cfg.max_fanout, 2.0f, 32.0f)) : 32u;
+          hfn_opts.hfn_fanout_threshold = fanout;
+          hfn_opts.leaf_max_fanout = std::min(fanout, dense_w1 ? 24u : 16u);
+          hfn_opts.trunk_max_fanout = std::min(fanout, dense_w1 ? 12u : 8u);
+          hfn_opts.noncrit_leaf_max_fanout = std::min(fanout, hfn_opts.noncrit_leaf_max_fanout);
+          hfn_opts.noncrit_trunk_max_fanout = std::min(fanout, hfn_opts.noncrit_trunk_max_fanout);
           hfn_opts.max_utilization =
               std::min(hfn_growth_ceiling, std::max(util_now + 0.06, std::min(0.88, hfn_growth_ceiling)));
           hfn_opts.respect_dont_use = true;

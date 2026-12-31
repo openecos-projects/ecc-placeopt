@@ -32,6 +32,7 @@ set_target_properties(ecc_parasitics PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQ
 
 add_library(ecc_placeopt_core STATIC
   runtime_profile.cpp
+  runtime/ecos_runtime.cpp
   config/runtime_env.cpp
   config/json_compat.cpp
   config/config_loader.cpp
@@ -166,16 +167,6 @@ target_include_directories(ecc_placeopt_core PUBLIC
   ${ECC_PLACEOPT_OPS_DIR}/timing_propagation/src)
 set_source_files_properties(version.cpp PROPERTIES
   COMPILE_DEFINITIONS "ECC_PLACEOPT_VERSION_STR=\"${PROJECT_VERSION}\";ECC_PLACEOPT_GIT_COMMIT_STR=\"${ECC_PLACEOPT_GIT_COMMIT}\"")
-# ops/gpugr/xplace_idb_adapter.cpp reads live idm/iDB headers (which use C++20 features).
-get_target_property(_ecc_iface_incs EccTools::placeopt_native INTERFACE_INCLUDE_DIRECTORIES)
-foreach(_inc IN LISTS _ecc_iface_incs)
-  if(_inc MATCHES "(.*/src)/platform/data_manager$")
-    set(_ecc_src_root "${CMAKE_MATCH_1}")
-    set_source_files_properties(macro_place_db/macro_place_db.cpp ops/gpugr/xplace_idb_adapter.cpp ops/native_gpugr/routing_maps.cpp analysis/parasitic_estimator.cpp io/export_sanitizer.cpp PROPERTIES
-      COMPILE_OPTIONS "-std=gnu++20"
-      INCLUDE_DIRECTORIES "${_ecc_src_root};${_ecc_src_root}/database/data/design/db_design;${_ecc_src_root}/database/data/design/db_layout;${_ecc_src_root}/database/data/design/db_property;${_ecc_src_root}/database/basic;${_ecc_src_root}/database/basic/geometry;${_ecc_src_root}/database/data/geometry;${_ecc_src_root}/database/manager/builder;${_ecc_src_root}/database/manager/builder/def_builder;${_ecc_src_root}/database/manager/builder/lef_builder;${_ecc_src_root}/database/manager/builder/verilog_builder;${_ecc_src_root}/database/manager/builder/json_builder;${_ecc_src_root}/database/manager/builder/gds_builder;${_ecc_src_root}/database/manager/builder/data_builder;${_ecc_src_root}/database/manager/builder/geometry_builder;${_ecc_src_root}/database/manager/service/def_service;${_ecc_src_root}/database/manager/service/lef_service;${_ecc_src_root}/database/manager/parser;${_ecc_src_root}/database/manager/parser/json;${_ecc_src_root}/database/manager/parser/liberty;${_ecc_src_root}/database/manager/parser/spef;${_ecc_src_root}/database/manager/parser/vcd;${_ecc_src_root}/platform/data_manager/config;${_ecc_src_root}/platform/data_manager/checker;${_ecc_src_root}/operation;${_ecc_src_root}/operation/iSTA/interface;${_ecc_src_root}/interface/tcl/tcl_engine;${_ecc_src_root}/utility;${_ecc_src_root}/utility/json;${_ecc_src_root}/third_party;${_ecc_src_root}/third_party/json;${_ecc_src_root}/third_party/lefdef/def;${_ecc_src_root}/third_party/lefdef/def/def;${_ecc_src_root}/third_party/lefdef/def/defzlib;${_ecc_src_root}/third_party/lefdef/lef;${_ecc_src_root}/third_party/parser/liberty")
-  endif()
-endforeach()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_sources(ecc_placeopt_core PRIVATE numpy_argsort_avx2.cpp numpy_argsort_avx512.cpp)
   set_source_files_properties(numpy_argsort.cpp PROPERTIES COMPILE_DEFINITIONS ECC_PLACEOPT_X86_ARGSORT)
@@ -228,7 +219,7 @@ if(TARGET EccTools::ieco)
     analysis/physical_field_port.cpp
     analysis/critical_cone_graph.cpp)
   target_include_directories(ecc_analysis PUBLIC ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(ecc_analysis PUBLIC EccTools::ieco ecc_legalize ecc_parasitics PRIVATE ecc_steiner ecc_spef_tree)
+  target_link_libraries(ecc_analysis PUBLIC EccTools::ieco ecc_legalize ecc_parasitics PRIVATE EccTools::placeopt_native ecc_steiner ecc_spef_tree)
   set_target_properties(ecc_analysis PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 
   add_library(ecc_abc_bridge STATIC
@@ -280,7 +271,7 @@ if(TARGET EccTools::ieco)
     opt/phymap/phymap_mapper.cpp
     opt/phymap/phymap_resyn.cpp)
   target_include_directories(ecc_opt PUBLIC ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(ecc_opt PUBLIC EccTools::ieco ecc_legalize ecc_analysis ecc_abc_bridge)
+  target_link_libraries(ecc_opt PUBLIC EccTools::ieco ecc_legalize ecc_analysis ecc_abc_bridge PRIVATE EccTools::placeopt_native)
   set_target_properties(ecc_opt PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
   if(ECC_PLACEOPT_ENABLE_CUDA)
     add_library(ecc_opt_cuda_kernels STATIC

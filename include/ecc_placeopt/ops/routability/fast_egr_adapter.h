@@ -10,6 +10,9 @@
 #include <ecc_placeopt/ops/star_tdp/coalesced_steiner.h>
 #include <ecc_placeopt/ops/rc_timing/rc_timing.h>
 #include <ecc_placeopt/ops/routability/l_shape_routability.h>
+#include <ecc_placeopt/ops/routability/exact_egr_rc.h>
+#include <ecc_placeopt/ops/gr_parasitics/gr_parasitics.h>
+#include <ecc_placeopt/parasitics/captbl_3d_model.hpp>
 
 #include <torch/torch.h>
 
@@ -106,6 +109,12 @@ torch::Tensor forward_fast_egr_area_adjust(
     const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
     PinPos& pin_pos_op, const torch::Tensor& pos,
     std::map<std::string, double>& last_metrics);
+
+/// Common per-layer parameters for the GR teacher and segment calibration.
+GRRCParameters build_star_gr_rc(const DesignInputsConfig& design,
+                                const std::vector<parasitics::LayerGeometry>& layers,
+                                const nlohmann::json& sizer, const ExactEgrRcInputs& inputs,
+                                parasitics::CapTable3DModel& model, double fallback_r, double fallback_c);
 
 /// Output of one live 3D ExactEgr calibration pass for Fine GP StarTdp:
 ///   - `teacher_rc`: 3D layer-assigned RCValues (loads/delays/impulses) for STA & adjoints

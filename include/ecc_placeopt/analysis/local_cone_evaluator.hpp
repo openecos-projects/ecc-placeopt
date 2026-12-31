@@ -8,6 +8,7 @@
 //   - ParasiticEstimator local net Steiner RC refresh + exact RC restoration
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -34,6 +35,7 @@ struct EvaluationValidity {
   uint32_t measured_hold_endpoints = 0;
   uint32_t expected_watched_pins = 0;
   uint32_t measured_watched_pins = 0;
+  bool full_incremental = false;
 
   bool ok(bool require_hold = false) const {
     return setup_valid && (!require_hold || hold_valid) &&
@@ -74,6 +76,13 @@ struct LocalConeMetrics {
   float worst_cap_ratio = 0.0f;
   float worst_fanout_ratio = 0.0f;
   EvaluationValidity validity;
+
+  bool validFullHoldTrial() const {
+    return validity.full_incremental && validity.ok(/*require_hold=*/true) &&
+           validity.requireds_complete && validity.drv_complete &&
+           std::isfinite(raw_setup_wns) && std::isfinite(raw_hold_wns) &&
+           std::isfinite(global_tns) && std::isfinite(global_hold_tns);
+  }
 
   uint32_t totalLocalDrv() const {
     return local_slew_vios + local_cap_vios + local_fanout_vios;

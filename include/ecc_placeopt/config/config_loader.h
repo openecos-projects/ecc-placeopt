@@ -23,6 +23,7 @@ struct CliConfigLoadRequest {
   std::optional<std::string> timing_rc_mode_override;
   std::optional<std::string> flow_kind_override;
   std::vector<std::string> set_overrides;
+  bool clock_policy_none = false;
 };
 
 /// Convert an already-resolved Params bag into a strongly-typed PlaceOptConfig.

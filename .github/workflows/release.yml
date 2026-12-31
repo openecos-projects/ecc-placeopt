@@ -13,10 +13,10 @@ on:
       ecc_tools_ref:
         description: Git ref of openecos-projects/ecc-tools
         required: false
-        default: main
+        default: 8943f3ce322df7d9dae92a1d0fd24baef5d59b24
 
 permissions:
-  contents: write
+  contents: read
 
 defaults:
   run:
@@ -37,20 +37,20 @@ jobs:
 
       - name: Verify tag matches CMakeLists.txt version
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            full_tag="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            full_tag="$INPUT_TAG"
           else
             full_tag="${GITHUB_REF_NAME}"
           fi
-          case "$full_tag" in
-            v[0-9]*) ;;
-            *)
-              echo "::error::Release tag must start with 'v<major>' (got '${full_tag}')"
-              exit 1
-              ;;
-          esac
+          if [[ ! "$full_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
+            echo "::error::Release tag must match SemVer v<major>.<minor>.<patch> (got '${full_tag}')"
+            exit 1
+          fi
           cmake_ver="$(sed -n 's/^project(ecc-placeopt VERSION \([0-9A-Za-z._-]*\).*/\1/p' CMakeLists.txt)"
           tag_core="${full_tag#v}"
           tag_base="${tag_core%%-*}"
@@ -79,25 +79,27 @@ jobs:
         id: cpu
         uses: ./.github/actions/package-cpu-release
         with:
-          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'main' }}
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || '8943f3ce322df7d9dae92a1d0fd24baef5d59b24' }}
           run_tests: "true"
           build_tarball: "true"
           dist_dir: dist
 
       - name: Align archive filename with release tag
+        env:
+          FULL_TAG: ${{ needs.check-version.outputs.full_tag }}
+          ACTUAL_NAME: ${{ steps.cpu.outputs.package_name }}
+          ARCHIVE_PATH: ${{ steps.cpu.outputs.archive_path }}
         run: |
           set -euo pipefail
-          full_tag="${{ needs.check-version.outputs.full_tag }}"
-          expected_name="ecc-placeopt-${full_tag}-linux-x86_64-cpu"
-          actual_name="${{ steps.cpu.outputs.package_name }}"
+          expected_name="ecc-placeopt-${FULL_TAG}-linux-x86_64-cpu"
           mkdir -p dist-release
-          if [ "$actual_name" = "$expected_name" ]; then
-            cp "${{ steps.cpu.outputs.archive_path }}" "dist-release/${expected_name}.tar.gz"
+          if [ "$ACTUAL_NAME" = "$expected_name" ]; then
+            cp "$ARCHIVE_PATH" "dist-release/${expected_name}.tar.gz"
           else
             repack_dir="$(mktemp -d)"
             trap 'rm -rf "$repack_dir"' EXIT
-            tar -xzf "${{ steps.cpu.outputs.archive_path }}" -C "$repack_dir"
-            mv "${repack_dir}/${actual_name}" "${repack_dir}/${expected_name}"
+            tar -xzf "$ARCHIVE_PATH" -C "$repack_dir"
+            mv "${repack_dir}/${ACTUAL_NAME}" "${repack_dir}/${expected_name}"
             tar -C "$repack_dir" -czf "dist-release/${expected_name}.tar.gz" "$expected_name"
           fi
           (
@@ -109,17 +111,187 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ecc-placeopt-release-cpu
+          name: ecc-placeopt-linux-x86_64-cpu
           path: |
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
+  verify-clean-containers:
+    name: Clean Container Release Smoke (${{ matrix.image }})
     needs:
       - check-version
       - build-cpu
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:stable
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ecc-placeopt-linux-x86_64-cpu
+          path: dist-release
+
+      - name: Verify release tarball in clean non-Nix container
+        run: |
+          set -euo pipefail
+          (cd dist-release && sha256sum -c *.tar.gz.sha256)
+          mkdir -p pkg smoke
+          tar -xzf dist-release/ecc-placeopt-*-linux-x86_64-cpu.tar.gz --strip-components=1 -C pkg
+          test -s pkg/share/ecc-placeopt/licenses/LICENSE.opensta
+          python3 - pkg/share/ecc-placeopt/build-manifest.json <<'PY'
+          import json, sys
+          m = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert m.get("opensta_linked") is True, m
+          assert m.get("sta_backend") == "opensta", m
+          assert m.get("timing_backend_capabilities") == ["opensta", "ista_inc"], m
+          assert m.get("profile") == "cpu-opensta", m
+          PY
+          cat > smoke/tech.lef <<'EOF'
+          VERSION 5.8 ;
+          BUSBITCHARS "[]" ;
+          DIVIDERCHAR "/" ;
+          UNITS DATABASE MICRONS 1000 ; END UNITS
+          SITE core CLASS CORE ; SYMMETRY Y ; SIZE 0.200 BY 1.000 ; END core
+          LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.200 ; WIDTH 0.100 ; END M1
+          END LIBRARY
+          EOF
+          cat > smoke/cells.lef <<'EOF'
+          VERSION 5.8 ;
+          BUSBITCHARS "[]" ;
+          DIVIDERCHAR "/" ;
+          MACRO BUFX1
+            CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+            PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+            PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+          END BUFX1
+          END LIBRARY
+          EOF
+          cat > smoke/cells.lib <<'EOF'
+          library (smoke_lib) {
+            delay_model : table_lookup;
+            time_unit : "1ns";
+            voltage_unit : "1V";
+            current_unit : "1mA";
+            capacitive_load_unit (1, pf);
+            pulling_resistance_unit : "1kohm";
+            lu_table_template (t2x2) {
+              variable_1 : input_net_transition;
+              variable_2 : total_output_net_capacitance;
+              index_1 ("0.01, 0.20");
+              index_2 ("0.001, 0.10");
+            }
+            cell (BUFX1) {
+              area : 0.4;
+              pin (A) { direction : input; capacitance : 0.005; }
+              pin (Y) {
+                direction : output; function : "A"; max_capacitance : 0.10; max_transition : 0.30;
+                timing () {
+                  related_pin : "A"; timing_sense : positive_unate;
+                  cell_rise (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                  rise_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+                  cell_fall (t2x2) { values ("0.02, 0.05", "0.03, 0.08"); }
+                  fall_transition (t2x2) { values ("0.02, 0.06", "0.03, 0.09"); }
+                }
+              }
+            }
+          }
+          EOF
+          cat > smoke/design.def <<'EOF'
+          VERSION 5.8 ;
+          DIVIDERCHAR "/" ;
+          BUSBITCHARS "[]" ;
+          DESIGN smoke ;
+          UNITS DISTANCE MICRONS 1000 ;
+          DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+          ROW R0 core 1000 1000 N DO 10 BY 1 STEP 200 0 ;
+          COMPONENTS 1 ;
+            - u0 BUFX1 + PLACED ( 1200 1000 ) N ;
+          END COMPONENTS
+          PINS 2 ;
+            - in + NET n_in + DIRECTION INPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 1000 ) N ;
+            - out + NET n_out + DIRECTION OUTPUT + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 4000 1000 ) N ;
+          END PINS
+          NETS 2 ;
+            - n_in ( PIN in ) ( u0 A ) ;
+            - n_out ( u0 Y ) ( PIN out ) ;
+          END NETS
+          END DESIGN
+          EOF
+          cat > smoke/design.sdc <<'EOF'
+          create_clock -name clk -period 10.0
+          set_max_transition 0.30 [current_design]
+          EOF
+          cat > smoke/db.json <<'EOF'
+          {
+            "INPUT": {
+              "tech_lef_path": "/smoke/tech.lef",
+              "lef_paths": ["/smoke/cells.lef"],
+              "def_path": "/smoke/design.def"
+            }
+          }
+          EOF
+          docker run --rm \
+            -w /smoke \
+            -v "$PWD/pkg:/pkg:ro" \
+            -v "$PWD/smoke:/smoke" \
+            "${{ matrix.image }}" \
+            sh -eu -c '
+              test ! -e /nix
+              /pkg/bin/ecc-placeopt --version
+              mkdir -p /tmp/poison_ld
+              for lib in libtorch_cpu.so libc10.so libstdc++.so.6 libtcl8.6.so libidb.so libcairo.so.2; do
+                printf "NOT_AN_ELF_POISON\n" > "/tmp/poison_ld/$lib"
+              done
+              version="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --version)"
+              printf "%s\n" "$version" | grep "^ecc-placeopt "
+              LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt --help >/dev/null
+              opensta_log="$(LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt \
+                --mode place_opt_unified \
+                --sta-backend opensta \
+                --stop-after preplace \
+                --db-config /smoke/db.json \
+                --def /smoke/design.def \
+                --design smoke \
+                --lib /smoke/cells.lib \
+                --sdc /smoke/design.sdc \
+                --telemetry-json /smoke/telemetry_opensta.json \
+                --output-def /smoke/out_opensta.def 2>&1)"
+              printf "%s\n" "$opensta_log"
+              printf "%s\n" "$opensta_log" | grep -F "Notice: linked with OpenSTA (GPLv3)." >/dev/null
+              if printf "%s\n" "$opensta_log" | grep -F "find a usable init.tcl" >/dev/null; then
+                exit 1
+              fi
+              test -s /smoke/out_opensta.def
+              test -s /smoke/telemetry_opensta.json
+              LD_LIBRARY_PATH=/tmp/poison_ld /pkg/bin/ecc-placeopt \
+                --mode place_opt_unified \
+                --sta-backend ista_inc \
+                --stop-after preplace \
+                --db-config /smoke/db.json \
+                --def /smoke/design.def \
+                --design smoke \
+                --lib /smoke/cells.lib \
+                --sdc /smoke/design.sdc \
+                --telemetry-json /smoke/telemetry_ista.json \
+                --output-def /smoke/out_ista.def
+              test -s /smoke/out_ista.def
+              test -s /smoke/telemetry_ista.json
+            '
+
+  publish-release:
+    name: Publish GitHub Release
+    permissions:
+      contents: write
+    needs:
+      - check-version
+      - build-cpu
+      - verify-clean-containers
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -131,7 +303,7 @@ jobs:
       - name: Download release artifact
         uses: actions/download-artifact@v4
         with:
-          name: ecc-placeopt-release-cpu
+          name: ecc-placeopt-linux-x86_64-cpu
           path: dist-release
 
       - name: Verify artifact checksum
@@ -150,16 +322,17 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
 
       - name: Compose release notes
+        env:
+          FULL_TAG: ${{ needs.check-version.outputs.full_tag }}
         run: |
           set -euo pipefail
-          full_tag="${{ needs.check-version.outputs.full_tag }}"
-          archive="ecc-placeopt-${full_tag}-linux-x86_64-cpu.tar.gz"
+          archive="ecc-placeopt-${FULL_TAG}-linux-x86_64-cpu.tar.gz"
           {
             cat release-changelog.md
             echo ""
             echo "## Artifacts"
             echo ""
-            echo "- \`${archive}\`: Standalone portable Linux \`x86_64\` CPU archive (zero Python runtime dependency, bundled runtime libraries and Tcl 8.6 scripts)."
+            echo "- \`${archive}\`: Standalone portable Linux \`x86_64\` CPU archive (\`cpu-opensta\` profile: OpenSTA primary + \`ista_inc\` fallback, bundled OpenSTA GPLv3 license/notice under \`share/ecc-placeopt/licenses/\`, zero Python runtime dependency, bundled runtime libraries and Tcl 8.6 scripts)."
             echo "- \`${archive}.sha256\`: SHA-256 checksum."
             echo ""
             echo "## Checksums"
@@ -173,25 +346,25 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          FULL_TAG: ${{ needs.check-version.outputs.full_tag }}
         run: |
           set -euo pipefail
-          full_tag="${{ needs.check-version.outputs.full_tag }}"
-          archive="dist-release/ecc-placeopt-${full_tag}-linux-x86_64-cpu.tar.gz"
+          archive="dist-release/ecc-placeopt-${FULL_TAG}-linux-x86_64-cpu.tar.gz"
           sha_file="${archive}.sha256"
 
           prerelease_args=()
-          case "$full_tag" in
+          case "$FULL_TAG" in
             *-*) prerelease_args+=(--prerelease) ;;
           esac
 
-          if gh release view "$full_tag" >/dev/null 2>&1; then
-            gh release upload "$full_tag" "$archive" "$sha_file" --clobber
-            gh release edit "$full_tag" \
-              --title "ecc-placeopt ${full_tag}" \
+          if gh release view "$FULL_TAG" >/dev/null 2>&1; then
+            gh release upload "$FULL_TAG" "$archive" "$sha_file" --clobber
+            gh release edit "$FULL_TAG" \
+              --title "ecc-placeopt ${FULL_TAG}" \
               --notes-file release-notes.md
           else
-            gh release create "$full_tag" \
-              --title "ecc-placeopt ${full_tag}" \
+            gh release create "$FULL_TAG" \
+              --title "ecc-placeopt ${FULL_TAG}" \
               --notes-file release-notes.md \
               "${prerelease_args[@]}" \
               "$archive" "$sha_file"

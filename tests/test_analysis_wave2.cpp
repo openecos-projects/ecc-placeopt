@@ -1019,6 +1019,114 @@ int main() {
       check(open_early_r > early_r_base + 1e-3,
             "OPEN_CAPTAB 1.0 early-res-captbl must apply early temperature-corrected metal+via R");
 
+      // A newly routed net can be absent from both estimator caches. Compare its
+      // rollback snapshot with a fresh extraction on the same grid, corner by corner.
+      {
+        using ecc_placeopt::analysis::ParasiticEstimator;
+        auto full = open_dual_opts;
+        full.early_layer_rc_override.clear();
+        full.early_captbl_resistance_only = false;
+        ParasiticEstimator pe(dv, tv, &session.routing(), full);
+        pe.setSource(ecc_placeopt::analysis::ParasiticsSrc::kGlobalRouting);
+        const auto miss = pe.snapshotNetRc(n2);
+        check(miss.had_rc && miss.has_early_rc, "GR cache miss lost a CapTable corner");
+        check(pe.estimateNetGlobalRouteRc(n2), "full early GR extraction failed");
+        const auto hit = pe.snapshotNetRc(n2);
+        auto sameRc = [](const ieco::NetRcTree& a, const ieco::NetRcTree& b) {
+          if (a.segments.empty() || a.segments.size() != b.segments.size() ||
+              a.node_cap_f != b.node_cap_f) return false;
+          for (size_t i = 0; i < a.segments.size(); ++i) {
+            if (a.segments[i].resistance_ohm != b.segments[i].resistance_ohm ||
+                a.segments[i].capacitance_f != b.segments[i].capacitance_f) return false;
+          }
+          return true;
+        };
+        check(sameRc(miss.tree, hit.tree) && sameRc(miss.early_tree, hit.early_tree) &&
+                  !sameRc(hit.tree, hit.early_tree), "GR rollback bypassed corner-specific extraction");
+
+        const auto route = session.routing().netRouteTree(n2);
+        // One timing library, equal temperatures and no early overrides must still
+        // produce a separate linear hold tree for both placement and global routing.
+        check(!tv.hasDualCorner() && route.valid(), "Expected single-library routed fixture");
+        ecc_placeopt::analysis::ParasiticEstimatorOptions linear_opts;
+        linear_opts.enable_occupancy_coupling_cap = false;
+        linear_opts.early_temperature_c = linear_opts.late_temperature_c;
+        ParasiticEstimator linear(dv, tv, &session.routing(), linear_opts);
+        auto late_only_opts = linear_opts;
+        late_only_opts.captbl_file = late_open_captab;
+        ParasiticEstimator late_only(dv, tv, &session.routing(), late_only_opts);
+        late_only.updateCapTableUtilizationGrid(dense_u);
+        auto wireCap = [](const ieco::NetRcTree& tree) {
+          double cap = 0.0;
+          for (const auto& seg : tree.segments) cap += seg.capacitance_f;
+          return cap;
+        };
+        for (bool routed : {false, true}) {
+          auto extract = [&](ParasiticEstimator& estimator) {
+            check(routed ? estimator.estimateNetGlobalRouteRc(n2)
+                         : estimator.estimateNetPlacementRc(n2),
+                  "Single-library RC extraction failed");
+            return estimator.snapshotNetRc(n2);
+          };
+          const auto reference = extract(linear);
+          const auto split = extract(late_only);
+          check(split.has_early_rc && sameRc(split.early_tree, reference.tree) &&
+                    wireCap(split.tree) > wireCap(split.early_tree),
+                routed ? "Late OPEN_CAPTAB leaked into single-library GR hold RC"
+                       : "Late OPEN_CAPTAB leaked into single-library placement hold RC");
+        }
+
+        ecc_placeopt::analysis::ParasiticEstimatorOptions raw;
+        raw.enable_occupancy_coupling_cap = true;
+        ParasiticEstimator coupled(dv, tv, &session.routing(), raw);
+        coupled.setSource(ecc_placeopt::analysis::ParasiticsSrc::kGlobalRouting);
+        const auto uncached = coupled.snapshotNetRc(n2);
+        check(coupled.estimateNetGlobalRouteRc(n2), "raw LEF GR extraction failed");
+        const auto cached = coupled.snapshotNetRc(n2);
+        raw.enable_occupancy_coupling_cap = false;
+        ParasiticEstimator isolated(dv, tv, &session.routing(), raw);
+        check(isolated.estimateNetGlobalRouteRc(n2), "isolated GR extraction failed");
+        const auto uninflated = isolated.snapshotNetRc(n2);
+        check(cached.has_early_rc && sameRc(cached.early_tree, uninflated.tree) &&
+                  wireCap(cached.early_tree) < wireCap(cached.tree),
+              "Occupancy coupling must inflate only the single-library late tree");
+        check(sameRc(uncached.tree, cached.tree) && uncached.has_early_rc &&
+                  sameRc(uncached.early_tree, cached.early_tree),
+              "GR cache miss lost occupancy coupling");
+        check(coupled.estimateAllGlobalRouteRc() > 0, "bulk occupancy extraction failed");
+        const auto bulk = coupled.snapshotNetRc(n2);
+        check(bulk.has_early_rc && sameRc(bulk.early_tree, uninflated.tree) &&
+                  sameRc(bulk.tree, cached.tree), "bulk GR extraction mixed setup and hold coupling");
+        for (const auto* source : {&pe, &open_dual_est, &setup_only_cap}) {
+          const auto alt = source->holdCornerSetupOptions();
+          check(!alt.gr_setup_use_lef_rc && alt.late_temperature_c == full.early_temperature_c &&
+                    alt.captbl_file == (source == &pe ? early_open_captab : fs::path{}),
+                "additional setup retained late CapTable or temperature");
+          ParasiticEstimator setup(dv, tv, &session.routing(), alt);
+          check(sameRc(setup.extractRouteTreeRc(route, ieco::CornerMode::kLate),
+                       source->extractRouteTreeRc(route, ieco::CornerMode::kEarly)),
+                "additional setup RC differs from resolved hold RC");
+        }
+
+        // No hold layer or scalar override. Each full table must supply its own
+        // placement baseline, including the baseline used for partial SPEF.
+        check(pe.estimateNetPlacementRc(n2), "full early placement extraction failed");
+        const auto placement = pe.snapshotNetRc(n2);
+        check(placement.has_early_rc && !sameRc(placement.tree, placement.early_tree) &&
+                  sameRc(placement.early_tree, pe.extractRouteTreeRc(pe.buildSteinerRoute(n2),
+                                                                   ieco::CornerMode::kEarly)),
+              "placement ignored full early table");
+        pe.importSpefNetRc(n2, placement.tree, &placement.early_tree);
+        const auto sf = pe.spefScaleForNet(n2, ieco::CornerMode::kEarly);
+        check(sf.valid && std::abs(sf.r_scale - 1.0) < 1e-9 && std::abs(sf.c_scale - 1.0) < 1e-9,
+              "early SPEF calibration used the wrong baseline");
+        const auto n1_id = dv.findNet("n1");
+        const auto expected = pe.extractRouteTreeRc(pe.buildSteinerRoute(n1_id), ieco::CornerMode::kEarly);
+        check(pe.loadSpefFile(work_dir / "setup.spef", 1.0, true, work_dir / "hold.spef") == 2 &&
+                  sameRc(pe.snapshotNetRc(n1_id).early_tree, expected),
+              "missing early SPEF annotation used late placement RC");
+      }
+
       // Placement-stage non-vacuum utilization grid & SPECIALNETS PG stripe occupancy:
       // 1) Placement-stage ParasiticEstimator (routing == nullptr) must NEVER evaluate CapTable3D
       //    at u=0.0 isolated vacuum when cells/nets exist!

@@ -377,6 +377,10 @@ std::string makeCleanDef() {
 
 int main() {
   try {
+    if (!ieco::TimingView::isOpenStaAvailable()) {
+      std::cout << "[SKIP] OpenSTA backend not built (IECO_ENABLE_OPENSTA=OFF)\n";
+      return 77;
+    }
     const fs::path tmp = fs::temp_directory_path() /
                          ("ecc_resyn_p0_test_" + std::to_string(static_cast<long>(::getpid())));
     fs::create_directories(tmp);

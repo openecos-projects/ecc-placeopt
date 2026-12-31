@@ -253,6 +253,8 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
 
   // Stage 1: Preplace (RemoveBuffers -> RepairDesign pre_placement)
   if (shouldRunStage(UnifiedStage::kPreplace, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "preplace"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     if (cfg.enable_preplace_remove_buffers) {
       opt::RemoveBuffersOptions rb_opts;
@@ -286,6 +288,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       session.timing().updateIncremental();
     }
     telemetry.stages.push_back(std::move(st));
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kPreplace, cfg)) {
       res.ok = true;
       res.stopped_early = true;
@@ -300,6 +303,8 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
   // returns false on Coarse GP overlaps and rejects 100% of HFN/GOBI trials!
   // Fine GP + Legalize run immediately after Stage 2 to re-spread & legalize everything.
   if (shouldRunStage(UnifiedStage::kMidplace, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "midplace"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     // Lightweight HFN-only deferred Midplace runs pure spatial clustering before cold Fine GP
     // and does not consume 3D ExactEgr RC; skip redundant 3D GR attach unless Midplace resyn/RD runs.
@@ -448,6 +453,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
         // Tier 1 FIRST: pure zero-area, zero-C_in-jump same-drive faster-VT swaps.
         uint32_t vt_done = 0;
         for (int vp = 0; vp < 2; ++vp) {
+          if (stage_progress.cancelled()) return;
           const auto zp = opt::runZeroDispSameFootprintPolish(
               sens_eval, sens_cands, /*hold_margin_s=*/-1.0f, vt_cap, 0.0f,
               /*vt_only_pin_identical=*/true);
@@ -470,6 +476,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
 
         uint32_t sens_done = 0;
         for (int round = 0; round < 3 && sens_done < kMaxSensSafetyCap; ++round) {
+          if (stage_progress.cancelled()) return;
           if (computeRawUtil() - util_start >= max_area_growth) break;
           const double rem_budget_um2 = std::max(0.0, total_budget_um2 - used_budget_um2);
           if (total_budget_um2 > 0.0 && rem_budget_um2 <= 1e-6) break;
@@ -531,6 +538,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
     //   2) Module B Deep-Cone Resyn Verifier (commit or shadow, BEFORE MidSens!)
     //   3) MidSens VT + Bonn-ROI sizing (co-sizes newly restructured cones!)
     runMidplacePass(/*initial_pass=*/true);
+    if (stage_progress.cancelled()) return res;
 
     if (cfg.enable_midplace_resyn_v2 || cfg.enable_midplace_resyn_v2_shadow) {
       opt::MidplaceVerifierOptions mv_opts;
@@ -569,6 +577,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
 
     if (!cfg.deferred_midplace_opt) {
       runMidplaceSens(/*initial_pass=*/res.abc_cones_committed == 0);
+      if (stage_progress.cancelled()) return res;
       if (cfg.trace_phase2) tracePhase2Sta(session, "post_sens");
     } else {
       std::clog << "[iECO-MIDPLACE] deferred_midplace_opt=1: deferring SpatialHFN + RD/VT/SensOpt "
@@ -600,7 +609,9 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       session.design().reconnectSupplies();
       early_gr.sync(/*max_ovf_iters=*/1);
       runMidplacePass(/*initial_pass=*/false);
+      if (stage_progress.cancelled()) return res;
       runMidplaceSens(/*initial_pass=*/false);
+      if (stage_progress.cancelled()) return res;
     }
 
     field_port.buildFromDesign(session.design(), 32, 32);
@@ -623,6 +634,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       early_gr.sync(/*max_ovf_iters=*/1);
     }
     telemetry.stages.push_back(std::move(st));
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kMidplace, cfg)) {
       res.ok = true;
       res.stopped_early = true;
@@ -633,12 +645,15 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
 
   // Stage 3: Legalize + Post-Placement ConeOpt + AreaRecovery
   if (shouldRunStage(UnifiedStage::kLegalize, cfg)) {
+    const FlowStageProgress stage_progress{cfg, telemetry, "legalize"};
+    if (!stage_progress.start()) return res;
     const auto t0 = std::chrono::steady_clock::now();
     // Release any upstream GPU placement cache before discrete post-placement opt.
     if (cfg.release_gpu_cache_fn) cfg.release_gpu_cache_fn();
 
     const auto leg = legalizer::legalizeRepairPlacement(session.design());
     res.placement_legal = leg.ok;
+    if (stage_progress.cancelled()) return res;
 
     legalizer::IncrementalAbacus abacus;
     if (abacus.init(session.design())) {
@@ -843,6 +858,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       }
     }
 
+    if (stage_progress.cancelled()) return res;
     if (cfg.enable_post_place_cone_opt) {
       const double pre_co_util = analysis::computePlaceableUtilization(session.design());
       const double co_headroom = std::max(0.0, pre_cts_growth_ceiling - pre_co_util);
@@ -939,6 +955,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
 
     const double pre_ar_util = analysis::computePlaceableUtilization(session.design());
     const bool over_cts_ceiling = (pre_ar_util > pre_cts_growth_ceiling);
+    if (stage_progress.cancelled()) return res;
     if (cfg.enable_post_place_area_recovery || over_cts_ceiling) {
       opt::AreaRecoveryOptions ar_opts;
       ar_opts.clk_period_s = scale.clk_period;
@@ -989,6 +1006,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       early_gr.sync(/*max_ovf_iters=*/2);
     }
     telemetry.stages.push_back(std::move(st));
+    if (!stage_progress.finish()) return res;
     if (shouldStopAfter(UnifiedStage::kLegalize, cfg)) {
       res.ok = res.placement_legal;
       res.stopped_early = true;
@@ -1017,16 +1035,7 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
 
   (void)syncClockNetFlagsFromTiming(design, timing);
 
-  analysis::ParasiticEstimatorOptions pe_opts;
-  pe_opts.layer_rc_override = cfg.setup_layer_rc;
-  pe_opts.early_layer_rc_override = cfg.hold_layer_rc;
-  pe_opts.captbl_file = cfg.captbl_file;
-  pe_opts.early_captbl_file = cfg.early_captbl_file;
-  pe_opts.signal_res_ohm_per_m = cfg.setup_place_res_ohm_per_m;
-  pe_opts.signal_cap_f_per_m = cfg.setup_place_cap_f_per_m;
-  pe_opts.early_signal_res_ohm_per_m = cfg.hold_place_res_ohm_per_m;
-  pe_opts.early_signal_cap_f_per_m = cfg.hold_place_cap_f_per_m;
-  analysis::ParasiticEstimator parasitics(design, timing, nullptr, pe_opts);
+  analysis::ParasiticEstimator parasitics(design, timing, nullptr, buildParasiticEstimatorOptions(cfg));
   // Attach live 3D ExactEgr BEFORE Phase-2 SpatialHFN so HFN anchor placement sees the
   // real routing-congestion overflow field (instead of routing == nullptr) and clock nets
   // are already aligned via syncClockNetFlagsFromTiming().
@@ -1224,7 +1233,8 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
       const auto phase2_cts_res =
           computePreCtsUtilizationReserve(design, timing, cfg.max_utilization);
       const double phase2_max_util =
-          std::clamp(phase2_cts_res.growth_ceiling, 0.01, cfg.max_utilization);
+          std::clamp(phase2_cts_res.growth_ceiling, std::min(0.01, cfg.max_utilization),
+                     cfg.max_utilization);
       const double cur_phase2_util = analysis::computePlaceableUtilization(design);
       // Drive Phase-2 cone scope continuously from the active failing-cone frontier
       // and live CTS-reserved pre-CTS utilization headroom (preserving explicit user

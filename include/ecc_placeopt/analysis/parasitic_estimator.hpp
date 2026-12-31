@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -252,6 +253,21 @@ struct ParasiticEstimatorOptions {
   // use an O(P) depth-2 bounded star/lumped RC network instead of deep Steiner/GR chains
   // (0 = disabled). Nets at or below the threshold take the untouched original path.
   uint32_t max_detailed_rc_fanout = 4096;
+  bool strict_captbl = false;
+  // holdCornerSetupOptions preserves placement values separately from routed
+  // layer_rc_override, including inherited scalars and partial thermal overlays.
+  std::vector<ieco::LayerRcEntry> hold_setup_placement_rc;
+};
+
+struct RcProvenance {
+  std::string late_source = "tech_lef_or_default";
+  std::string early_source = "same_as_late";
+  bool late_captbl_requested = false;
+  bool late_captbl_loaded = false;
+  bool early_captbl_requested = false;
+  bool early_captbl_loaded = false;
+  bool fell_back_to_tech_lef = false;
+  std::string summary() const;
 };
 
 /// Pure geometry/track-occupancy lateral coupling capacitance multiplier for raw Tech LEF 3D GR
@@ -280,7 +296,8 @@ class ParasiticEstimator {
                      ParasiticEstimatorOptions opts = {});
 
   ParasiticsSrc source() const { return src_; }
-  void setSource(ParasiticsSrc src) { src_ = src; }
+  void setSource(ParasiticsSrc src);
+  const RcProvenance& rcProvenance() const { return rc_provenance_; }
   void setRoutingView(ieco::RoutingView* routing) {
     if (routing_ != routing) {
       trial_gr_cache_.clear();
@@ -307,7 +324,7 @@ class ParasiticEstimator {
   bool estimateNetPlacementRc(ieco::NetId net, bool apply_spef_scale = true);
 
   /// Estimate placement Steiner RC for all alive signal (and optionally clock) nets.
-  uint32_t estimateAllPlacementRc(bool include_clocks = false);
+  uint32_t estimateAllPlacementRc(bool include_clocks = false, bool preserve_backend_only = false);
 
   /// Extract 3D GR parasitics from attached RoutingView for a single net or all nets.
   bool estimateNetGlobalRouteRc(ieco::NetId net);
@@ -350,6 +367,9 @@ class ParasiticEstimator {
   /// Refresh a single net using the currently active ParasiticsSrc.
   bool refreshNet(ieco::NetId net, bool force_reestimate_spef = false);
 
+  /// True when TimingView owns parasitics that snapshotNetRc cannot reconstruct.
+  bool hasBackendOnlyRc(ieco::NetId net) const;
+
   /// Snapshot & restore exact net RC trees (used by LocalConeEvaluator rollbacks).
   SavedNetRc snapshotNetRc(ieco::NetId net) const;
   void restoreNetRc(const SavedNetRc& saved);
@@ -376,6 +396,9 @@ class ParasiticEstimator {
   double effectiveEarlySignalCapFPerM() const;
 
   const ParasiticEstimatorOptions& options() const { return opts_; }
+  /// Map the resolved hold corner onto an additional post-GR setup analysis.
+  ParasiticEstimatorOptions holdCornerSetupOptions(
+      double override_setup_temp_c = std::numeric_limits<double>::quiet_NaN()) const;
   ieco::DesignView& design() { return design_; }
   ieco::TimingView& timing() { return timing_; }
   ieco::RoutingView* routing() { return routing_; }
@@ -410,6 +433,7 @@ class ParasiticEstimator {
                                         std::vector<double>& pg_track_len,
                                         std::vector<double>& fixed_area_dbu2,
                                         std::vector<double>& pin_access_len) const;
+  void extractGlobalRouteRc(const ieco::RouteTree3D& tree, SavedNetRc& out) const;
   bool applyGlobalRouteTreeRc(ieco::NetId net, const ieco::RouteTree3D& gr_tree,
                               bool update_source);
   bool isUltraHighFanoutNet(ieco::NetId net) const;
@@ -426,6 +450,7 @@ class ParasiticEstimator {
   ieco::TimingView& timing_;
   ieco::RoutingView* routing_ = nullptr;
   ParasiticEstimatorOptions opts_;
+  RcProvenance rc_provenance_;
   ParasiticsSrc src_ = ParasiticsSrc::kNone;
 
   // Derived LEF + override layer RC table and scalar signal defaults

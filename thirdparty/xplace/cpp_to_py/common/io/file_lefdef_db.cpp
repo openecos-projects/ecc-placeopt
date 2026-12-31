@@ -992,6 +992,7 @@ int readLefVia(lefrCallbackType_e c, lefiVia* lvia, lefiUserData ud) {
         Layer* layer = db->getLayer(layername);
         if (!layer) {
             logger.error("layer not found: %s", layername.c_str());
+            continue;
         }
         for (int j = 0; j < lvia->lefiVia::numRects(i); ++j) {
             via->addRect(*layer,
@@ -1131,9 +1132,11 @@ int readLefPin(lefrCallbackType_e c, lefiPin* pin, lefiUserData ud) {
                 break;
             case lefiGeomLayerE:
                 layer = db->getLayer(string(geom->getLayer(i)));
-                assert(layer);
                 break;
             case lefiGeomRectE:
+                if (!layer) {
+                    break;
+                }
                 rect = geom->getRect(i);
                 pintype->addShape(*layer,
                                   lround(rect->xl * convertFactor),
@@ -1142,6 +1145,9 @@ int readLefPin(lefrCallbackType_e c, lefiPin* pin, lefiUserData ud) {
                                   lround(rect->yh * convertFactor));
                 break;
             case lefiGeomPolygonE:
+                if (!layer) {
+                    break;
+                }
                 polygon = geom->getPolygon(i);
                 poly.clear();
                 bj = 0;
@@ -1635,6 +1641,7 @@ int readDefPin(defrCallbackType_e c, defiPin* dpin, defiUserData ud) {
     if (dpin->hasLayer()) {
         for (int i = 0; i < dpin->numLayer(); i++) {
             Layer* layer = db->getLayer(string(dpin->layer(i)));
+            if (!layer) continue;
             int lx, ly, hx, hy;
             dpin->bounds(i, &lx, &ly, &hx, &hy);
             iopin->type->addShape(*layer, lx, ly, hx, hy);
@@ -1661,6 +1668,7 @@ int readDefPin(defrCallbackType_e c, defiPin* dpin, defiUserData ud) {
 
             for (int i = 0; i < port->numLayer(); i++) {
                 Layer* layer = db->getLayer(string(port->layer(i)));
+                if (!layer) continue;
                 int lx, ly, hx, hy;
                 port->bounds(i, &lx, &ly, &hx, &hy);
                 iopin->type->addShape(*layer, lx, ly, hx, hy);

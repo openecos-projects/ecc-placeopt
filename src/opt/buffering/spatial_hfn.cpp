@@ -14,6 +14,7 @@
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/buffering/hfn_tree_solver.hpp"
+#include "ecc_placeopt/opt/buffering/fanout_limits.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
 #include "ieco/eco_transaction.hpp"
@@ -232,12 +233,18 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     }
   };
 
+  const auto kHfnNetThreshold = detail::boundedFanout(
+      timing.designMaxFanoutLimit(), opts.hfn_fanout_threshold);
+  if (kHfnNetThreshold < 2) return res;
+  const auto limits = detail::repeaterFanoutLimits(
+      design, timing, opts.allow_inverter_tree, opts.respect_dont_use, kHfnNetThreshold);
+
   // 1. Physics-based BUF & INV master selection (technology-agnostic).
   auto collectRepeaterChoices = [&](bool want_inverter) -> std::vector<BufChoice> {
     std::vector<BufChoice> raw;
     const uint32_t nm = design.numMasters();
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
-      if (!design.isMasterCore(mid)) continue;
+      if (!design.isMasterCore(mid) || limits[mid] < 2) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
       if (want_inverter) {
         if (!timing.isMasterInverter(mid)) continue;
@@ -304,9 +311,12 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   };
 
   const int64_t row_h = std::max<int64_t>(1, design.rowHeightDbu());
-  const size_t kHfnNetThreshold = std::max<size_t>(8u, opts.hfn_fanout_threshold);
-  const size_t kLeafMaxFanout = std::max<size_t>(4u, opts.leaf_max_fanout);
-  const size_t kTrunkMaxFanout = std::max<size_t>(4u, opts.trunk_max_fanout);
+  // The entry threshold also bounds every split, including compact trees.
+  const auto fanoutLimit = [&](uint32_t value) {
+    return std::clamp(value, 2u, kHfnNetThreshold);
+  };
+  const size_t kLeafMaxFanout = fanoutLimit(opts.leaf_max_fanout);
+  const size_t kTrunkMaxFanout = fanoutLimit(opts.trunk_max_fanout);
   const size_t kCascadeHfnThreshold = std::max<size_t>(8u, opts.cascade_hfn_threshold);
   const int64_t kLeafMaxHpwl = int64_t(285) * row_h;
   const int64_t kTrunkMaxHpwl = int64_t(500) * row_h;
@@ -556,7 +566,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     return s0 == arcSig(cand_mid);
   };
   const double icg_max_area_dbu2 =
-      std::min(0.95, std::max(opts.max_utilization, res.util_before + 0.015)) * core_area;
+      std::min(0.95, opts.max_utilization) * core_area;
 
   // Pre-collect clock-gating masters once and batch non-SDC ICG upsizes in a read-only scan
   // BEFORE mutating DesignView so OpenSTA runs O(1) incremental timing refresh.
@@ -610,6 +620,10 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     ieco::PinId drv = ieco::kInvalidId;
     if (!collectDriverAndLoads(design, nid, drv, loads, &timing)) continue;
     if (timing.isClockPin(drv)) continue;
+    // Rewiring alone can invalidate backend RC. Filter before compact, analytical,
+    // fast or batched edits, including nets below the 64-sink pre-clear threshold.
+    if ((loads.size() > kHfnNetThreshold || loads.size() >= kMinDrvSinks) &&
+        parasitics.hasBackendOnlyRc(nid)) continue;
     bool is_non_sdc_icg = false;
     if (!design.pinIsIoPort(drv)) {
       const ieco::InstId di = design.pinInst(drv);
@@ -690,10 +704,12 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     }
   }
 
-  // Batch-apply all planned non-SDC ICG upsizes with a SINGLE timing refresh!
+  // Reconcile linked pins per candidate, then refresh timing once for accepted edits.
   if (!pending_icg_upsizes.empty()) {
     for (const auto& up : pending_icg_upsizes) {
-      if (design.isInstAlive(up.inst) && design.replaceMaster(up.inst, up.new_mid)) {
+      if (live_area + up.delta_area <= icg_max_area_dbu2 && design.isInstAlive(up.inst) &&
+          design.instMaster(up.inst) == up.orig_mid &&
+          detail::tryResizeWithFanoutGuard(design, timing, up.inst, up.new_mid, kHfnNetThreshold)) {
         live_area += up.delta_area;
         ++icg_upsized;
         for (ieco::PinId ip : design.instPins(up.inst)) {
@@ -729,7 +745,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     if (icg_upsized > 0) {
       design.reconnectSupplies();
       if (parasitics.source() != analysis::ParasiticsSrc::kGlobalRouting) {
-        parasitics.estimateAllPlacementRc();
+        parasitics.estimateAllPlacementRc(/*include_clocks=*/false, /*preserve_backend_only=*/true);
       }
       timing.updateIncremental();
       res.util_after = live_area / core_area;
@@ -809,14 +825,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   const uint32_t buf_cap =
       (opts.max_buffers > 0) ? opts.max_buffers : std::numeric_limits<uint32_t>::max();
   const double max_area_dbu2 = opts.max_utilization * core_area;
-  // Cap even the very first rebuilt HFN net so a giant net cannot blindly blow past util ceiling;
-  // tighten headroom on ultra-dense (>=88%) chips to avoid legalization/routing cliffs.
-  const double hard_first_net_area_dbu2 =
-      ultra_dense
-          ? std::max(max_area_dbu2,
-                     std::min(0.95, std::max(opts.max_utilization, res.util_before + 0.015)) *
-                         core_area)
-          : std::max(max_area_dbu2, std::min(0.96, opts.max_utilization + 0.02) * core_area);
 
   // Complexity-based mode selection for very large SoCs where sequential per-net OpenSTA
   // verification scales as O(N_insts * N_hfn) into >15-75 min runtimes:
@@ -846,7 +854,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   // Build unified dual-polarity repeater palette once for the entire chip!
   std::vector<HfnRepeaterModel> palette = buildHfnRepeaterPalette(
       design, timing, scale, opts.allow_inverter_tree, effective_compact_mode,
-      opts.respect_dont_use);
+      opts.respect_dont_use, limits);
   // Ensure BalancedRef (and Tier-2 compact masters in batched SoC mode) are present in `palette`.
   auto ensureMasterInPalette = [&](const BufChoice& bc, bool is_inv) {
     if (bc.master == ieco::kInvalidId) return;
@@ -855,7 +863,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     }
     HfnRepeaterModel rm;
     if (use_batched_soc_mode &&
-        fitHfnRepeaterModel(design, timing, scale, bc.master, is_inv, rm)) {
+        fitHfnRepeaterModel(design, timing, scale, bc.master, is_inv, rm, limits[bc.master])) {
       palette.push_back(std::move(rm));
       return;
     }
@@ -866,8 +874,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     rm.max_cap_f = (bc.max_cap > 0.0) ? static_cast<float>(bc.max_cap) : std::max(scale.max_cap_typ, rm.in_cap_f * 16.0f);
     const float mslew = timing.masterMaxSlew(bc.master);
     rm.max_slew_s = (std::isfinite(mslew) && mslew > 0.0f) ? mslew : std::max(scale.slew_typ * 4.0f, 200e-12f);
-    const float mfo = timing.designMaxFanoutLimit();
-    rm.max_fanout = (std::isfinite(mfo) && mfo > 0.0f) ? mfo : 0.0f;
+    rm.max_fanout = static_cast<float>(limits[bc.master]);
     rm.area_dbu2 = bc.area_dbu2;
     rm.delay_int_late[0] = rm.delay_int_late[1] = static_cast<float>(bc.intrinsic);
     rm.res_late[0] = rm.res_late[1] = static_cast<float>(bc.r_drv);
@@ -933,6 +940,11 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     ieco::BufferTreePlan plan;
     plan.net = nid;
     out_depth = 0;
+    const auto root_limit = detail::boundedFanout(timing.pinMaxFanoutLimit(driver), kHfnNetThreshold);
+    if (!root_limit) return plan;
+    leaf_fo = std::min<size_t>(leaf_fo, limits[(prefer_inv ? i_leaf : b_leaf).master]);
+    trunk_fo = std::min<size_t>(trunk_fo, limits[(prefer_inv ? i_trunk : b_trunk).master]);
+    if (leaf_fo < 2 || trunk_fo < 2) return plan;
 
     auto nudgeAnchorIfHot = [&](ieco::PointDbu base, int32_t bmin_x, int32_t bmax_x,
                                 int32_t bmin_y, int32_t bmax_y) -> ieco::PointDbu {
@@ -1150,7 +1162,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const bool need_root_buf =
           opts.postcts_timing_aware ? ((root_fo > 6 && weak_drv) || root_fo > 10)
                                     : (root_fo > 2 && (weak_drv || root_fo > 6));
-      if (need_root_buf) {
+      if (root_fo > root_limit || need_root_buf) {
+        if (root_fo > limits[b_trunk.master]) return ieco::BufferTreePlan{};
         const auto dloc = design.pinLocation(driver);
         (void)addPlanCluster(level_nodes, b_trunk, dloc, 0u);
         ++out_depth;
@@ -1176,20 +1189,14 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   //      any upstream-interfered net defers to Pass 2 once Pass-1 upstream nets are frozen,
   //      plus a chip-level global WNS/TNS monotone safety guard!
   float chip_wns_s = timing.globalMetrics().setup_wns;
-  const size_t kNoncritLeafFo = std::max<size_t>(
-      kLeafMaxFanout,
-      static_cast<size_t>(ultra_dense ? std::max<uint32_t>(opts.noncrit_leaf_max_fanout, 32u)
-                                      : opts.noncrit_leaf_max_fanout));
-  const size_t kNoncritTrunkFo = std::max<size_t>(
-      kTrunkMaxFanout,
-      static_cast<size_t>(ultra_dense ? std::max<uint32_t>(opts.noncrit_trunk_max_fanout, 18u)
-                                      : opts.noncrit_trunk_max_fanout));
+  const size_t kNoncritLeafFo = fanoutLimit(opts.noncrit_leaf_max_fanout);
+  const size_t kNoncritTrunkFo = fanoutLimit(opts.noncrit_trunk_max_fanout);
 
   bool sta_synced_at_end = true;
   if (!use_batched_soc_mode) {
     // Exact sequential isolated per-net OpenSTA synthesis (100% zero-regression QoR!):
     //  - Pre-scans unconstrained nets while STA is clean so unconstrained nets never trigger
-    //    lazy OpenSTA updates and batch-pre-clears unconstrained F >= 64 parasitics once.
+    //    lazy OpenSTA updates. Leave RC intact until a plan is ready to apply.
     //  - Uses BalancedRef-last open-transaction commit + deferred rollback STA in
     //    verifyAndCommitBestHfnCandidate (2.5-3x faster, 100% bit-identical QoR!).
     //  - Pre-clears OpenSTA ConcreteParasiticNetwork on F >= 64 nets before applyBufferTree
@@ -1199,7 +1206,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
 
     std::vector<uint8_t> init_has_constrained(hfn_nets.size(), 0u);
     {
-      bool cleared_uncon_giant = false;
       std::vector<ieco::PinId> scan_loads;
       scan_loads.reserve(64);
       for (size_t idx = 0; idx < hfn_nets.size(); ++idx) {
@@ -1216,13 +1222,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           }
         }
         init_has_constrained[idx] = has_con ? 1u : 0u;
-        if (!has_con && scan_loads.size() >= 64u && timing.hasNetRcTree(nid)) {
-          timing.clearNetParasitics(nid);
-          cleared_uncon_giant = true;
-        }
-      }
-      if (cleared_uncon_giant) {
-        timing.updateIncremental();
       }
     }
 
@@ -1301,8 +1300,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const bool is_tier2_noncrit =
           dense_auto_two_tier && (!has_constrained_timing || pos_abundant || neg_chip_rel_noncrit);
 
-      const double net_area_cap =
-          (res.nets_rebuilt == 0) ? hard_first_net_area_dbu2 : max_area_dbu2;
       const uint32_t rem_bufs =
           (opts.max_buffers > 0) ? (buf_cap - res.buffers_inserted) : 0u;
 
@@ -1326,7 +1323,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
             }
           }
           const auto orig_rc = parasitics.snapshotNetRc(nid);
-          if (net_loads.size() >= 64u && timing.hasNetRcTree(nid)) {
+          if (net_loads.size() >= 64u && orig_rc.had_rc && timing.hasNetRcTree(nid)) {
             timing.clearNetParasitics(nid);
             timing.updateIncremental();
           }
@@ -1351,8 +1348,9 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
                 created_nets.push_back(ins.output_net);
               }
             }
-            if (live_area + actual_area > net_area_cap + 1e-6 ||
-                (rem_bufs > 0 && actual_bufs > rem_bufs)) {
+            if (live_area + actual_area > max_area_dbu2 + 1e-6 ||
+                (rem_bufs > 0 && actual_bufs > rem_bufs) ||
+                !verifyLiveHfnFanout(design, timing, nid, created_nets, kHfnNetThreshold, limits)) {
               cmp_ok = false;
             }
           }
@@ -1434,7 +1432,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const double est_area = est_leaves * active_leaf.area_dbu2 +
                               std::ceil(est_leaves / static_cast<double>(kTrunkMaxFanout)) *
                                   active_trunk.area_dbu2;
-      if (live_area + est_area > net_area_cap) continue;
+      if (live_area + est_area > max_area_dbu2) continue;
 
       uint32_t bal_depth = 0;
       HfnCandidatePlan bal_cand;
@@ -1454,7 +1452,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         }
 
         HfnSolverOptions net_sopts = sopts;
-        net_sopts.max_area_budget_dbu2 = std::max(0.0, net_area_cap - live_area);
+        net_sopts.max_area_budget_dbu2 = std::max(0.0, max_area_dbu2 - live_area);
         net_sopts.max_buffers_budget = rem_bufs;
         if (ultra_dense && std::isfinite(min_sink_late_slack) &&
             (!std::isfinite(chip_wns_s) || min_sink_late_slack > chip_wns_s + 6.0f * d_fo4)) {
@@ -1490,7 +1488,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           if (finalists.size() > 1u) {
             HfnVerifiedEval win_eval;
             const int widx = verifyAndCommitBestHfnCandidate(
-                session, parasitics, nid, sinks, finalists, net_sopts, live_area, net_area_cap,
+                session, parasitics, nid, sinks, finalists, net_sopts, live_area, max_area_dbu2,
                 rem_bufs, win_eval);
             if (widx >= 0) {
               recordInsertedInstsInField(win_eval.inserted_buffers);
@@ -1516,7 +1514,10 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       }
       if (committed_via_verifier) continue;
 
+      std::optional<analysis::SavedNetRc> saved_rc;
       if (net_loads.size() >= 64u && timing.hasNetRcTree(nid)) {
+        saved_rc = parasitics.snapshotNetRc(nid);
+        if (!saved_rc->had_rc) continue;
         timing.clearNetParasitics(nid);
         timing.updateIncremental();
         sta_dirty_from_fast_commits = false;
@@ -1528,6 +1529,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const auto edits = design.applyBufferTree(bal_cand.plan, bio);
       if (!edits.ok || edits.insertions.empty()) {
         net_tx.rollback();
+        if (saved_rc) parasitics.restoreNetRc(*saved_rc);
         continue;
       }
       double actual_area = 0.0;
@@ -1543,9 +1545,11 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           created_nets.push_back(ins.output_net);
         }
       }
-      if (live_area + actual_area > net_area_cap + 1e-6 ||
-          (rem_bufs > 0 && actual_bufs > rem_bufs)) {
+      if (live_area + actual_area > max_area_dbu2 + 1e-6 ||
+          (rem_bufs > 0 && actual_bufs > rem_bufs) ||
+          !verifyLiveHfnFanout(design, timing, nid, created_nets, kHfnNetThreshold, limits)) {
         net_tx.rollback();
+        if (saved_rc) parasitics.restoreNetRc(*saved_rc);
         continue;
       }
       net_tx.commit();
@@ -1719,6 +1723,21 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     for (ieco::NetId cn : sub_nets) accum(cn);
   };
 
+  // Pre-clearing lives outside EcoTransaction. Pair each batch entry with
+  // the exact late/early snapshot until its edit commits or is abandoned.
+  std::unordered_map<ieco::NetId, analysis::SavedNetRc> cleared_rc;
+  auto preClear = [&](ieco::NetId net) {
+    if (!timing.hasNetRcTree(net) || cleared_rc.contains(net)) return;
+    auto saved_rc = parasitics.snapshotNetRc(net);
+    if (!saved_rc.had_rc) return;
+    cleared_rc.emplace(net, std::move(saved_rc));
+    timing.clearNetParasitics(net);
+  };
+  auto finishClear = [&](ieco::NetId net, bool committed) {
+    auto saved = cleared_rc.extract(net);
+    if (!committed && !saved.empty()) parasitics.restoreNetRc(saved.mapped());
+  };
+
   auto dissolveAndReplaceTree = [&](ieco::NetId root_net, const std::vector<ieco::PinId>& loads,
                                     const std::vector<ieco::InstId>& old_bufs,
                                     const std::vector<ieco::NetId>& old_nets,
@@ -1734,7 +1753,12 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     out_new_area = 0.0;
     out_new_buf_cnt = 0u;
     out_new_depth = 0u;
-    if (new_plan.nodes.empty() || !design.isNetAlive(root_net)) return false;
+    auto finishTree = [&](bool committed) {
+      finishClear(root_net, committed);
+      for (auto net : old_nets) finishClear(net, committed);
+      return committed;
+    };
+    if (new_plan.nodes.empty() || !design.isNetAlive(root_net)) return finishTree(false);
 
     std::vector<std::pair<size_t, float>> old_bin_deltas;
     if (!added_bin_util.empty()) {
@@ -1803,7 +1827,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           (res.buffers_inserted >= old_buf_cnt ? (res.buffers_inserted - old_buf_cnt) : 0u) +
           out_new_buf_cnt;
       if (proj_area > area_cap_limit + 1e-6 ||
-          (opts.max_buffers > 0u && proj_bufs > buf_cap)) {
+          (opts.max_buffers > 0u && proj_bufs > buf_cap) ||
+          !verifyLiveHfnFanout(design, timing, root_net, out_new_nets, kHfnNetThreshold, limits)) {
         ok = false;
       }
     }
@@ -1821,7 +1846,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       out_new_area = 0.0;
       out_new_buf_cnt = 0u;
       out_new_depth = 0u;
-      return false;
+      return finishTree(false);
     }
     for (const auto& [bi, du] : old_bin_deltas) {
       added_bin_util[bi] = std::max(0.0f, added_bin_util[bi] - du);
@@ -1842,7 +1867,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     res.buffers_inserted =
         (res.buffers_inserted >= old_buf_cnt ? (res.buffers_inserted - old_buf_cnt) : 0u) +
         out_new_buf_cnt;
-    return true;
+    return finishTree(true);
   };
 
   auto executeHfnWave = [&](const std::vector<ieco::NetId>& wave_nets, bool refresh_sta_after,
@@ -1858,7 +1883,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     planned.reserve(wave_nets.size());
     double planned_area = live_area;
     uint32_t planned_bufs = res.buffers_inserted;
-    uint32_t planned_rebuilt = res.nets_rebuilt;
 
     for (ieco::NetId nid : wave_nets) {
       if (planned_bufs >= buf_cap || planned_area >= max_area_dbu2) break;
@@ -1914,13 +1938,11 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const bool is_tier2_noncrit =
           dense_auto_two_tier && (!has_constrained_timing || pos_abundant || neg_chip_rel_noncrit);
 
-      const double net_area_cap =
-          (planned_rebuilt == 0u) ? hard_first_net_area_dbu2 : max_area_dbu2;
       const uint32_t rem_bufs =
           (opts.max_buffers > 0u) ? (buf_cap - planned_bufs) : 0u;
 
       HfnSolverOptions net_sopts = sopts;
-      net_sopts.max_area_budget_dbu2 = std::max(0.0, net_area_cap - planned_area);
+      net_sopts.max_area_budget_dbu2 = std::max(0.0, max_area_dbu2 - planned_area);
       net_sopts.max_buffers_budget = rem_bufs;
 
       bool extracted_problem = false;
@@ -1965,7 +1987,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
               cmp_cand.valid && cmp_cand.pred_drv_vios == 0u &&
               cmp_cand.pred_worst_cap_ratio <= sopts.cap_headroom_ratio + 0.15f &&
               cmp_cand.pred_worst_slew_ratio <= sopts.slew_headroom_ratio + 0.15f &&
-              (planned_area + cmp_cand.pred_area_dbu2 <= net_area_cap + 1e-6) &&
+              (planned_area + cmp_cand.pred_area_dbu2 <= max_area_dbu2 + 1e-6) &&
               (rem_bufs == 0u || cmp_cand.num_repeaters <= rem_bufs);
           if (cmp_ok && has_constrained_timing) {
             if (!cmp_cand.pred_hold_safe) cmp_ok = false;
@@ -1983,7 +2005,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
             recordPlannedTreeInField(cmp_cand.plan);
             planned_area += cmp_cand.pred_area_dbu2;
             planned_bufs += cmp_cand.num_repeaters;
-            ++planned_rebuilt;
             PlannedHfnNet pn;
             pn.nid = nid;
             pn.driver = driver;
@@ -2015,7 +2036,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const double est_area = est_leaves * active_leaf.area_dbu2 +
                               std::ceil(est_leaves / static_cast<double>(kTrunkMaxFanout)) *
                                   active_trunk.area_dbu2;
-      if (planned_area + est_area > net_area_cap) continue;
+      if (planned_area + est_area > max_area_dbu2) continue;
 
       uint32_t bal_depth = 0;
       HfnCandidatePlan bal_cand;
@@ -2034,7 +2055,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         }
       }
       const uint32_t bal_plan_bufs = static_cast<uint32_t>(bal_cand.plan.nodes.size());
-      if (planned_area + bal_plan_area > net_area_cap + 1e-6) continue;
+      if (planned_area + bal_plan_area > max_area_dbu2 + 1e-6) continue;
       if (rem_bufs > 0u && bal_plan_bufs > rem_bufs) continue;
 
       HfnCandidatePlan dp_winner;
@@ -2096,7 +2117,6 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       recordPlannedTreeInField(bal_cand.plan);
       planned_area += bal_plan_area;
       planned_bufs += bal_plan_bufs;
-      ++planned_rebuilt;
       PlannedHfnNet pn;
       pn.nid = nid;
       pn.driver = driver;
@@ -2134,7 +2154,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     bool cleared_any_large = false;
     for (const auto& p : planned) {
       if (p.load_count >= 64u && timing.hasNetRcTree(p.nid)) {
-        timing.clearNetParasitics(p.nid);
+        preClear(p.nid);
         cleared_any_large = true;
       }
     }
@@ -2147,10 +2167,10 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     std::vector<CommittedDpCandidate> dp_candidates;
     uint32_t wave_committed = 0;
     for (auto& p : planned) {
-      if (res.buffers_inserted >= buf_cap || live_area >= max_area_dbu2) break;
-      if (!design.isNetAlive(p.nid)) continue;
-      const double net_area_cap =
-          (res.nets_rebuilt == 0u) ? hard_first_net_area_dbu2 : max_area_dbu2;
+      if (res.buffers_inserted >= buf_cap || live_area >= max_area_dbu2 || !design.isNetAlive(p.nid)) {
+        finishClear(p.nid, false);
+        continue;
+      }
       const uint32_t rem_bufs =
           (opts.max_buffers > 0u) ? (buf_cap - res.buffers_inserted) : 0u;
 
@@ -2161,6 +2181,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
       const auto edits = design.applyBufferTree(p.initial_plan, bio);
       if (!edits.ok || edits.insertions.empty()) {
         net_tx.rollback();
+        finishClear(p.nid, false);
         continue;
       }
 
@@ -2181,18 +2202,22 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           created_nets.push_back(ins.output_net);
         }
       }
-      if (live_area + actual_area > net_area_cap + 1e-6 ||
-          (rem_bufs > 0u && actual_bufs > rem_bufs)) {
+      if (live_area + actual_area > max_area_dbu2 + 1e-6 ||
+          (rem_bufs > 0u && actual_bufs > rem_bufs) ||
+          !verifyLiveHfnFanout(design, timing, p.nid, created_nets, kHfnNetThreshold, limits)) {
         net_tx.rollback();
+        finishClear(p.nid, false);
         continue;
       }
       uint32_t live_depth = 0;
       if (!verifyLiveHfnTreePolarity(design, timing, p.nid, p.loads, live_depth)) {
         net_tx.rollback();
+        finishClear(p.nid, false);
         continue;
       }
 
       net_tx.commit();
+      finishClear(p.nid, true);
       recordInsertedBuffersInField(edits);
       parasitics.estimateNetPlacementRc(p.nid, /*apply_spef_scale=*/false);
       timing.markDirtyNet(p.nid);
@@ -2302,8 +2327,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         bool cleared_cmp = false;
         for (auto* ca : failed_cmp) {
           if (ca->loads.size() >= 64u && !ca->bal_fallback_plan.nodes.empty()) {
-            timing.clearNetParasitics(ca->root_net);
-            for (ieco::NetId cn : ca->created_nets) timing.clearNetParasitics(cn);
+            preClear(ca->root_net);
+            for (ieco::NetId cn : ca->created_nets) preClear(cn);
             cleared_cmp = true;
           }
         }
@@ -2339,10 +2364,13 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
                               ? trunk_choice
                               : leaf_choice);
             if (strong_bc.master == ieco::kInvalidId || strong_bc.master == cur_m) continue;
+            if (detail::liveFanout(design, out_net, design.netDriverPin(out_net)) >
+                limits[strong_bc.master]) continue;
             const double cur_a = static_cast<double>(design.masterSize(cur_m).area());
             const double delta_a = strong_bc.area_dbu2 - cur_a;
             if (live_area + delta_a > max_area_dbu2 + 1e-6) continue;
-            if (design.replaceMaster(buf, strong_bc.master)) {
+            if (detail::tryResizeWithFanoutGuard(design, timing, buf, strong_bc.master,
+                                                 kHfnNetThreshold)) {
               live_area += delta_a;
               ++fixed_cmp;
               for (ieco::PinId ip : design.instPins(buf)) {
@@ -2416,8 +2444,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
         bool cleared_dp_swap = false;
         for (auto* dc : batch) {
           if (dc->loads.size() >= 64u && design.isNetAlive(dc->root_net)) {
-            timing.clearNetParasitics(dc->root_net);
-            for (ieco::NetId cn : dc->bal_created_nets) timing.clearNetParasitics(cn);
+            preClear(dc->root_net);
+            for (ieco::NetId cn : dc->bal_created_nets) preClear(cn);
             cleared_dp_swap = true;
           }
         }
@@ -2568,8 +2596,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
           bool cleared_rev = false;
           for (auto* dc : list) {
             if (dc->loads.size() >= 64u && design.isNetAlive(dc->root_net)) {
-              timing.clearNetParasitics(dc->root_net);
-              for (ieco::NetId cn : dc->dp_created_nets) timing.clearNetParasitics(cn);
+              preClear(dc->root_net);
+              for (ieco::NetId cn : dc->dp_created_nets) preClear(cn);
               cleared_rev = true;
             }
           }
@@ -2585,7 +2613,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
             if (dissolveAndReplaceTree(
                     dc->root_net, dc->loads, dc->dp_buffers, dc->dp_created_nets, dc->bal_plan,
                     "midhfn", "midhfn_net",
-                    std::max(max_area_dbu2, live_area - dc->dp_area + dc->bal_area + 1.0),
+                    max_area_dbu2,
                     dc->dp_area, dc->dp_bufs, rev_bufs, rev_nets, rev_area, rev_cnt, rev_depth,
                     0u)) {
               dc->bal_buffers = std::move(rev_bufs);
@@ -2716,7 +2744,7 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
   if (res.buffers_inserted > 0 || icg_upsized > 0) {
     design.reconnectSupplies();
     if (parasitics.source() != analysis::ParasiticsSrc::kGlobalRouting) {
-      parasitics.estimateAllPlacementRc();
+      parasitics.estimateAllPlacementRc(/*include_clocks=*/false, /*preserve_backend_only=*/true);
       timing.updateIncremental();
     } else if (!sta_synced_at_end) {
       timing.updateIncremental();
@@ -2983,14 +3011,10 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
   // `max_utilization` (rely on self-funding overdrive reclaim + ICG downsizing below).
   const double max_area_dbu2 = std::clamp(max_utilization, 0.0, 0.99) * core_area;
 
-  // Self-funding non-critical overdrive area reclaim with rollback guard.
-  // Track applied donor downsizes so if zero shields commit we revert them cleanly.
-  struct AppliedReclaim {
-    ieco::InstId inst = ieco::kInvalidId;
-    ieco::MasterId orig_mid = ieco::kInvalidId;
-    double saved_area = 0.0;
-  };
-  std::vector<AppliedReclaim> applied_reclaims;
+  // Keep donor downsizes reversible until the first shield commits. Undo must
+  // restore the original masters even if they had pre-existing violations.
+  ieco::EcoTransaction reclaim_tx(design);
+  const double area_before_reclaim = live_area;
   if (live_area + est_needed_area_dbu2 > max_area_dbu2) {
     const double area_deficit = (live_area + est_needed_area_dbu2) - max_area_dbu2;
     CellCandidates cands;
@@ -3073,24 +3097,22 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
     std::sort(reclaim_ops.begin(), reclaim_ops.end(),
               [](const ReclaimOp& a, const ReclaimOp& b) { return a.saved_area > b.saved_area; });
     double reclaimed = 0.0;
-    uint32_t reclaim_cnt = 0;
     for (const auto& op : reclaim_ops) {
       if (reclaimed >= area_deficit * 1.10) break;
       if (!design.isInstAlive(op.inst)) continue;
-      const ieco::MasterId prev_mid = design.instMaster(op.inst);
-      if (design.replaceMaster(op.inst, op.down_mid)) {
+      if (detail::tryResizeWithFanoutGuard(design, timing, op.inst, op.down_mid)) {
         live_area -= op.saved_area;
         reclaimed += op.saved_area;
-        ++reclaim_cnt;
-        applied_reclaims.push_back({op.inst, prev_mid, op.saved_area});
         for (ieco::PinId ip : design.instPins(op.inst)) {
           if (design.isPinAlive(ip)) timing.markDirtyNet(design.pinNet(ip));
         }
       }
     }
-    if (reclaim_cnt > 0) {
-      timing.updateIncremental();
-    }
+  }
+  if (live_area < area_before_reclaim) {
+    timing.updateIncremental();
+  } else {
+    reclaim_tx.commit();
   }
   std::vector<ieco::NetId> check_nets;
   check_nets.reserve(planned.size() * 2u);
@@ -3195,17 +3217,6 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
     if (net_delta > 0.0 && live_area + net_delta > max_area_dbu2 + 1e-6) continue;
 
     ieco::EcoTransaction sh_tx(design);
-    bool downsized = false;
-    if (down_mid != ieco::kInvalidId) {
-      downsized = design.replaceMaster(pl.v.inst, down_mid);
-    }
-    // Re-verify area ceiling with the actual downsize outcome: if replaceMaster
-    // failed, do not credit `down_saving` toward the utilization budget.
-    const double actual_net_delta = pl.buf->area_dbu2 - (downsized ? down_saving : 0.0);
-    if (actual_net_delta > 0.0 && live_area + actual_net_delta > max_area_dbu2 + 1e-6) {
-      sh_tx.rollback();
-      continue;
-    }
     ieco::BufferTreePlan plan;
     plan.net = pl.v.nid;
     ieco::BufferTreeNode bn;
@@ -3221,7 +3232,19 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
       sh_tx.rollback();
       continue;
     }
+    // Validate the downsized ICG against the shield input and all sibling loads.
+    const bool downsized =
+        down_mid != ieco::kInvalidId &&
+        detail::tryResizeWithFanoutGuard(design, timing, pl.v.inst, down_mid);
+    if (!downsized && live_area + pl.buf->area_dbu2 > max_area_dbu2 + 1e-6) {
+      sh_tx.rollback();
+      if (timing.activeBackend() == ieco::TimingBackendKind::kOpenSta) {
+        timing.reconcileReclaimedSlots();
+      }
+      continue;
+    }
     sh_tx.commit();
+    if (reclaim_tx.active()) reclaim_tx.commit();
     if (res.shield_master.empty()) res.shield_master = pl.buf->name;
     if (downsized) {
       live_area -= down_saving;
@@ -3255,16 +3278,10 @@ NonSdcIcgShieldResult runNonSdcIcgSlewShield(ieco::EcoSession& session,
     for (ieco::NetId cn : check_nets) {
       if (design.isNetAlive(cn)) res.slew_vios_after += measureNetDrv(design, timing, cn).slew_vios;
     }
-  } else if (!applied_reclaims.empty()) {
-    // Zero shields committed: atomically revert speculative donor downsizes.
-    for (auto it = applied_reclaims.rbegin(); it != applied_reclaims.rend(); ++it) {
-      if (design.isInstAlive(it->inst) && design.replaceMaster(it->inst, it->orig_mid)) {
-        live_area += it->saved_area;
-        for (ieco::PinId ip : design.instPins(it->inst)) {
-          if (design.isPinAlive(ip)) timing.markDirtyNet(design.pinNet(ip));
-        }
-      }
-    }
+  } else if (reclaim_tx.active()) {
+    reclaim_tx.rollback();
+    if (timing.activeBackend() == ieco::TimingBackendKind::kOpenSta) timing.reconcileReclaimedSlots();
+    live_area = area_before_reclaim;
     timing.updateIncremental();
   }
   res.util_after = live_area / core_area;

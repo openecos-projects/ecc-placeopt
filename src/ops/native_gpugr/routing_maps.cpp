@@ -1,30 +1,11 @@
 /// @file routing_maps.cpp
 /// @brief Pure-C++ in-memory 3D static routing map & track-grid builder reading
-///        live iDB layout/design headers (C++20), with fallback to MacroPlaceDB
+///        the public routing resource snapshot, with fallback to MacroPlaceDB
 ///        unit capacities for offline unit tests. Zero disk LEF/DEF parsing.
 
 #include <ecc_placeopt/ops/native_gpugr/routing_maps.h>
 
-#include "IdbBlockages.h"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbDie.h"
-#include "IdbEnum.h"
-#include "IdbGCellGrid.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayerShape.h"
-#include "IdbLayout.h"
-#include "IdbObs.h"
-#include "IdbPins.h"
-#include "IdbSpecialNet.h"
-#include "IdbSpecialWire.h"
-#include "IdbTerm.h"
-#include "IdbTrackGrid.h"
-#include "IdbUnits.h"
-#include "IdbViaMaster.h"
-#include "IdbVias.h"
-#include "idm.h"
+#include "PlaceoptSession.h"
 
 #include <algorithm>
 #include <array>
@@ -40,12 +21,8 @@ namespace ecc_placeopt::ops::native_gpugr {
 
 namespace {
 
-struct RectI {
-  int32_t lx;
-  int32_t ly;
-  int32_t hx;
-  int32_t hy;
-};
+using RectI = ecc_placeopt_native::RectDbu;
+using ecc_placeopt_native::PlacementStatus;
 
 struct LayerMeta {
   std::string name;
@@ -76,46 +53,46 @@ std::string normalize_inst_name(std::string name) {
 }
 
 RectI transform_obs_rect(int32_t rx1, int32_t ry1, int32_t rx2, int32_t ry2,
-                         int32_t mw, int32_t mh, idb::IdbOrient o) {
-  switch (o) {
-    case idb::IdbOrient::kS_R180:
+                         int32_t mw, int32_t mh, int orient_def) {
+  switch (orient_def) {
+    case 2:  // S
       return {mw - rx2, mh - ry2, mw - rx1, mh - ry1};
-    case idb::IdbOrient::kFN_MY:
+    case 4:  // FN
       return {mw - rx2, ry1, mw - rx1, ry2};
-    case idb::IdbOrient::kFS_MX:
+    case 6:  // FS
       return {rx1, mh - ry2, rx2, mh - ry1};
-    case idb::IdbOrient::kW_R90:
+    case 1:  // W
       return {mh - ry2, rx1, mh - ry1, rx2};
-    case idb::IdbOrient::kE_R270:
+    case 3:  // E
       return {ry1, mw - rx2, ry2, mw - rx1};
-    case idb::IdbOrient::kFW_MX90:
+    case 5:  // FW
       return {ry1, rx1, ry2, rx2};
-    case idb::IdbOrient::kFE_MY90:
+    case 7:  // FE
       return {mh - ry2, mw - rx2, mh - ry1, mw - rx1};
-    case idb::IdbOrient::kN_R0:
+    case 0:  // N
     default:
       return {rx1, ry1, rx2, ry2};
   }
 }
 
-RectI orient_offset_rect(idb::IdbOrient o, int32_t lx, int32_t ly, int32_t hx, int32_t hy) {
+RectI orient_offset_rect(int orient_def, int32_t lx, int32_t ly, int32_t hx, int32_t hy) {
   int32_t x1 = lx, y1 = ly, x2 = hx, y2 = hy;
-  switch (o) {
-    case idb::IdbOrient::kW_R90:
+  switch (orient_def) {
+    case 1:  // W
       x1 = -hy; y1 = lx; x2 = -ly; y2 = hx; break;
-    case idb::IdbOrient::kS_R180:
+    case 2:  // S
       x1 = -hx; y1 = -hy; x2 = -lx; y2 = -ly; break;
-    case idb::IdbOrient::kE_R270:
+    case 3:  // E
       x1 = ly; y1 = -hx; x2 = hy; y2 = -lx; break;
-    case idb::IdbOrient::kFN_MY:
+    case 4:  // FN
       x1 = -hx; y1 = ly; x2 = -lx; y2 = hy; break;
-    case idb::IdbOrient::kFW_MX90:
+    case 5:  // FW
       x1 = ly; y1 = lx; x2 = hy; y2 = hx; break;
-    case idb::IdbOrient::kFS_MX:
+    case 6:  // FS
       x1 = lx; y1 = -hy; x2 = hx; y2 = -ly; break;
-    case idb::IdbOrient::kFE_MY90:
+    case 7:  // FE
       x1 = -hy; y1 = -hx; x2 = -ly; y2 = -lx; break;
-    case idb::IdbOrient::kN_R0:
+    case 0:  // N
     default:
       break;
   }
@@ -283,15 +260,6 @@ void rasterize_layer_obstacles(
   }
 }
 
-struct MasterObsCache {
-  int32_t w = 0;
-  int32_t h = 0;
-  int32_t ox = 0;
-  int32_t oy = 0;
-  bool is_core_or_block = false;
-  std::vector<std::pair<int32_t, RectI>> obs_rects;  // (layer_idx >= 1, rect)
-};
-
 StaticRoutingMaps build_from_placedb_fallback(const PlaceOptConfig& cfg,
                                               const MacroPlaceDB& placedb,
                                               int32_t route_xsize,
@@ -359,84 +327,46 @@ StaticRoutingMaps build_static_routing_maps(const PlaceOptConfig& cfg,
   route_xsize = std::max<int32_t>(route_xsize, 1);
   route_ysize = std::max<int32_t>(route_ysize, 1);
 
-  if (dmInst == nullptr || dmInst->get_idb_design() == nullptr || dmInst->get_idb_layout() == nullptr) {
+  const auto snapshot = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!snapshot.valid || snapshot.routing_layers.empty()) {
     return build_from_placedb_fallback(cfg, placedb, route_xsize, route_ysize);
   }
 
-  auto* design = dmInst->get_idb_design();
-  auto* layout = dmInst->get_idb_layout();
-  auto* idb_layers = layout->get_layers();
-  if (!idb_layers) {
-    return build_from_placedb_fallback(cfg, placedb, route_xsize, route_ysize);
-  }
-
-  const auto& routing_layer_ptrs = idb_layers->get_routing_layers();
-  if (routing_layer_ptrs.empty()) {
-    return build_from_placedb_fallback(cfg, placedb, route_xsize, route_ysize);
-  }
-
-  uint32_t dbu = 0;
-  if (design->get_units()) dbu = design->get_units()->get_micron_dbu();
-  if (dbu == 0 && layout->get_units()) dbu = layout->get_units()->get_micron_dbu();
-  if (dbu == 0) dbu = 1000;
-
-  const int32_t num_layers = static_cast<int32_t>(routing_layer_ptrs.size());
+  const uint32_t dbu = snapshot.dbu_per_micron ? snapshot.dbu_per_micron : 1000;
+  const int32_t num_layers = static_cast<int32_t>(snapshot.routing_layers.size());
   std::vector<LayerMeta> layers(num_layers);
   std::unordered_map<std::string, int32_t> layer_name_to_idx;
   layer_name_to_idx.reserve(num_layers * 2);
 
   for (int32_t l = 0; l < num_layers; ++l) {
-    auto* rl = dynamic_cast<idb::IdbLayerRouting*>(routing_layer_ptrs[l]);
+    const auto& rl = snapshot.routing_layers[l];
     LayerMeta& lm = layers[l];
-    lm.name = routing_layer_ptrs[l]->get_name();
+    lm.name = rl.name;
     layer_name_to_idx[lm.name] = l;
-    if (!rl) {
-      lm.is_h = ((l % 2) == 0);
-      continue;
-    }
-    if (rl->get_direction() == idb::IdbLayerDirection::kHorizontal) {
-      lm.is_h = true;
-    } else if (rl->get_direction() == idb::IdbLayerDirection::kVertical) {
-      lm.is_h = false;
-    } else {
-      lm.is_h = ((l % 2) == 0);
-    }
+    lm.is_h = rl.has_explicit_direction ? rl.is_horizontal : ((l % 2) == 0);
 
-    int32_t pitch = rl->is_vertical() ? rl->get_pitch_x() : rl->get_pitch_y();
-    if (pitch <= 0) pitch = std::max(rl->get_pitch_x(), rl->get_pitch_y());
+    // Only an explicitly vertical layer uses X pitch as its first choice.
+    int32_t pitch = (rl.has_explicit_direction && !rl.is_horizontal) ? rl.pitch_x_dbu : rl.pitch_y_dbu;
+    if (pitch <= 0) pitch = std::max(rl.pitch_x_dbu, rl.pitch_y_dbu);
     if (pitch <= 0) pitch = static_cast<int32_t>(std::lround(0.2 * dbu));
     lm.pitch_dbu = pitch;
 
-    int32_t width = rl->get_width();
-    if (width <= 0) width = rl->get_min_width();
+    int32_t width = rl.width_dbu;
+    if (width <= 0) width = rl.min_width_dbu;
     if (width <= 0) width = pitch / 2;
     lm.width_dbu = width;
 
-    int32_t default_sp = std::max(pitch - width, 0);
-    int32_t max_eol_sp = 0;
-    int32_t max_eol_w = 0;
-    if (auto* sp_list = rl->get_spacing_list()) {
-      for (idb::IdbLayerSpacing* sp : sp_list->get_spacing_list()) {
-        if (!sp) continue;
-        if (sp->get_eol_width() > 0) {
-          max_eol_sp = std::max(max_eol_sp, sp->get_min_spacing());
-          max_eol_w = std::max(max_eol_w, sp->get_eol_width());
-        } else if (sp->get_min_spacing() > 0) {
-          default_sp = sp->get_min_spacing();
-        }
-      }
-    }
-    lm.sp_dbu = default_sp;
-    lm.eol_sp_dbu = std::max(default_sp, max_eol_sp);
-    lm.eol_w_dbu = max_eol_w;
-
-    if (auto sp_tbl = rl->get_spacing_table(); sp_tbl && sp_tbl->is_parallel()) {
-      if (auto ptbl = sp_tbl->get_parallel()) {
-        lm.prl_widths_dbu = ptbl->get_width_list();
-        lm.prl_table_dbu = ptbl->get_spacing_table();
-      }
-    }
+    lm.sp_dbu = rl.default_spacing_dbu > 0 ? rl.default_spacing_dbu : std::max(pitch - width, 0);
+    lm.eol_sp_dbu = std::max(lm.sp_dbu, rl.eol_spacing_dbu);
+    lm.eol_w_dbu = rl.eol_width_dbu;
+    lm.prl_widths_dbu = rl.prl_widths_dbu;
+    lm.prl_table_dbu = rl.prl_table_dbu;
   }
+
+  const auto layer_index = [&](const std::string& name) -> int32_t {
+    const auto it = layer_name_to_idx.find(name);
+    return it == layer_name_to_idx.end() ? -1 : it->second;
+  };
 
   // Die area in DBU
   const double scale_factor = std::max(cfg.geometry.scale_factor, 1.0e-12);
@@ -446,30 +376,20 @@ StaticRoutingMaps build_static_routing_maps(const PlaceOptConfig& cfg,
   int32_t die_yl_i = static_cast<int32_t>(std::llround(placedb.yl / scale_factor + shift_y));
   int32_t die_xh_i = static_cast<int32_t>(std::llround(placedb.xh / scale_factor + shift_x));
   int32_t die_yh_i = static_cast<int32_t>(std::llround(placedb.yh / scale_factor + shift_y));
-  if (auto* die = layout->get_die()) {
-    if (die->get_urx() > die->get_llx() && die->get_ury() > die->get_lly()) {
-      die_xl_i = die->get_llx();
-      die_yl_i = die->get_lly();
-      die_xh_i = die->get_urx();
-      die_yh_i = die->get_ury();
-    }
+  const auto& die = snapshot.die;
+  if (snapshot.has_die && die.hx > die.lx && die.hy > die.ly) {
+    die_xl_i = die.lx;
+    die_yl_i = die.ly;
+    die_xh_i = die.hx;
+    die_yh_i = die.hy;
   }
 
   // GCell gridlines matching Xplace/GRDatabase
   std::vector<int64_t> gcell_x_pts, gcell_y_pts;
-  if (auto* gcell_list = layout->get_gcell_grid_list()) {
-    for (idb::IdbGCellGrid* gg : gcell_list->get_gcell_grid_list()) {
-      if (!gg) continue;
-      const int64_t start = gg->get_start();
-      const int64_t num = gg->get_num();
-      const int64_t step = gg->get_space();
-      for (int64_t i = 1; i < num; ++i) {
-        if (gg->get_direction() == idb::IdbTrackDirection::kDirectionX) {
-          gcell_x_pts.push_back(start + i * step);
-        } else if (gg->get_direction() == idb::IdbTrackDirection::kDirectionY) {
-          gcell_y_pts.push_back(start + i * step);
-        }
-      }
+  for (const auto& grid : snapshot.gcell_grids) {
+    auto& points = grid.is_x ? gcell_x_pts : gcell_y_pts;
+    for (int64_t i = 1; i < grid.num; ++i) {
+      points.push_back(grid.start + i * grid.step);
     }
   }
 
@@ -502,207 +422,89 @@ StaticRoutingMaps build_static_routing_maps(const PlaceOptConfig& cfg,
 
   // Via rules from DEF VIAS for SPECIALNETS vias
   std::unordered_map<std::string, ViaRuleMeta> via_rules;
-  if (auto* via_list = design->get_via_list()) {
-    for (idb::IdbVia* idb_via : via_list->get_via_list()) {
-      if (!idb_via || !idb_via->get_instance()) continue;
-      auto* master = idb_via->get_instance();
-      ViaRuleMeta vm{};
-      if (master->is_generate()) {
-        if (auto* gen = master->get_master_generate()) {
-          const int32_t nr = std::max(gen->get_cut_rows(), 1);
-          const int32_t nc = std::max(gen->get_cut_cols(), 1);
-          const int32_t lenx = gen->get_cut_size_x() * nc + gen->get_cut_spcing_x() * (nc - 1);
-          const int32_t leny = gen->get_cut_size_y() * nr + gen->get_cut_spcing_y() * (nr - 1);
-          if (gen->get_layer_bottom()) {
-            auto it = layer_name_to_idx.find(gen->get_layer_bottom()->get_name());
-            if (it != layer_name_to_idx.end()) vm.bot_l = it->second;
-          }
-          if (gen->get_layer_top()) {
-            auto it = layer_name_to_idx.find(gen->get_layer_top()->get_name());
-            if (it != layer_name_to_idx.end()) vm.top_l = it->second;
-          }
-          vm.bot_dx = lenx / 2 + gen->get_enclosure_bottom_x();
-          vm.bot_dy = leny / 2 + gen->get_enclosure_bottom_y();
-          vm.top_dx = lenx / 2 + gen->get_enclosure_top_x();
-          vm.top_dy = leny / 2 + gen->get_enclosure_top_y();
-        }
-      } else {
-        for (idb::IdbViaMasterFixed* mf : master->get_master_fixed_list()) {
-          if (!mf || !mf->get_layer()) continue;
-          auto it = layer_name_to_idx.find(mf->get_layer()->get_name());
-          if (it == layer_name_to_idx.end() || it->second < 1) continue;
-          for (idb::IdbRect* rect : mf->get_rect_list()) {
-            if (!rect) continue;
-            vm.fixed_rects.emplace_back(
-                it->second, RectI{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-          }
-        }
+  for (const auto& via : snapshot.vias) {
+    ViaRuleMeta vm{};
+    if (via.is_generate) {
+      const int32_t nr = std::max(via.cut_rows, 1);
+      const int32_t nc = std::max(via.cut_cols, 1);
+      const int32_t lenx = via.cut_size_x * nc + via.cut_spacing_x * (nc - 1);
+      const int32_t leny = via.cut_size_y * nr + via.cut_spacing_y * (nr - 1);
+      vm.bot_l = layer_index(via.bot_layer);
+      vm.top_l = layer_index(via.top_layer);
+      vm.bot_dx = lenx / 2 + via.bot_enclosure_x;
+      vm.bot_dy = leny / 2 + via.bot_enclosure_y;
+      vm.top_dx = lenx / 2 + via.top_enclosure_x;
+      vm.top_dy = leny / 2 + via.top_enclosure_y;
+    } else {
+      for (const auto& [layer_name, rect] : via.fixed_rects) {
+        const int32_t lidx = layer_index(layer_name);
+        if (lidx >= 1) vm.fixed_rects.emplace_back(lidx, rect);
       }
-      via_rules[idb_via->get_name()] = std::move(vm);
     }
+    via_rules[via.name] = std::move(vm);
   }
 
-  // Build master OBS + PIN (rIndex >= 1) cache
-  std::unordered_map<idb::IdbCellMaster*, MasterObsCache> master_obs_map;
-  auto get_master_obs = [&](idb::IdbCellMaster* master) -> const MasterObsCache& {
-    auto it = master_obs_map.find(master);
-    if (it != master_obs_map.end()) return it->second;
-    MasterObsCache mc{};
-    if (master) {
-      mc.w = static_cast<int32_t>(master->get_width());
-      mc.h = static_cast<int32_t>(master->get_height());
-      mc.ox = static_cast<int32_t>(master->get_origin_x());
-      mc.oy = static_cast<int32_t>(master->get_origin_y());
-      mc.is_core_or_block = master->is_core() || master->is_block();
-      for (idb::IdbObs* obs : master->get_obs_list()) {
-        if (!obs) continue;
-        for (idb::IdbObsLayer* ol : obs->get_obs_layer_list()) {
-          if (!ol || !ol->get_shape() || !ol->get_shape()->get_layer()) continue;
-          auto lit = layer_name_to_idx.find(ol->get_shape()->get_layer()->get_name());
-          if (lit == layer_name_to_idx.end() || lit->second < 1) continue;
-          for (idb::IdbRect* rect : ol->get_shape()->get_rect_list()) {
-            if (!rect) continue;
-            mc.obs_rects.emplace_back(
-                lit->second, RectI{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-          }
-        }
-      }
-      for (idb::IdbTerm* term : master->get_term_list()) {
-        if (!term) continue;
-        const std::string& tname = term->get_name();
-        if (tname == "VBB" || tname == "VPP") continue;
-        for (idb::IdbPort* port : term->get_port_list()) {
-          if (!port) continue;
-          for (idb::IdbLayerShape* ls : port->get_layer_shape()) {
-            if (!ls || !ls->get_layer()) continue;
-            auto lit = layer_name_to_idx.find(ls->get_layer()->get_name());
-            if (lit == layer_name_to_idx.end() || lit->second < 1) continue;
-            for (idb::IdbRect* rect : ls->get_rect_list()) {
-              if (!rect) continue;
-              mc.obs_rects.emplace_back(
-                  lit->second, RectI{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-            }
-          }
-        }
-      }
+  // Resolve OBS + PIN layer indices once per master, shared by all instances.
+  std::vector<std::vector<std::pair<int32_t, RectI>>> master_obs(snapshot.masters.size());
+  for (size_t i = 0; i < snapshot.masters.size(); ++i) {
+    for (const auto& [layer_name, rect] : snapshot.masters[i].obs_and_pin_rects) {
+      const int32_t lidx = layer_index(layer_name);
+      if (lidx >= 1) master_obs[i].emplace_back(lidx, rect);
     }
-    auto [ins_it, _] = master_obs_map.emplace(master, std::move(mc));
-    return ins_it->second;
-  };
+  }
 
   // Collect fixed obstacle rectangles per layer (rIndex >= 1)
   std::vector<std::vector<RectI>> fix_rects_by_layer(num_layers);
 
   // 1) IO Pins
-  if (auto* io_pin_list = design->get_io_pin_list()) {
-    for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-      if (!pin || !pin->get_term()) continue;
-      auto* term = pin->get_term();
-      for (idb::IdbPort* port : term->get_port_list()) {
-        if (!port) continue;
-        int32_t px = 0, py = 0;
-        idb::IdbOrient ori = idb::IdbOrient::kN_R0;
-        if (port->is_placed() && port->get_coordinate()) {
-          px = port->get_coordinate()->get_x();
-          py = port->get_coordinate()->get_y();
-          ori = port->get_orient();
-        } else if (term->is_placed() && pin->get_location()) {
-          px = pin->get_location()->get_x();
-          py = pin->get_location()->get_y();
-          ori = pin->get_orient();
-        }
-        for (idb::IdbLayerShape* ls : port->get_layer_shape()) {
-          if (!ls || !ls->get_layer()) continue;
-          auto lit = layer_name_to_idx.find(ls->get_layer()->get_name());
-          if (lit == layer_name_to_idx.end() || lit->second < 1) continue;
-          for (idb::IdbRect* rect : ls->get_rect_list()) {
-            if (!rect) continue;
-            const RectI r = orient_offset_rect(ori, rect->get_low_x(), rect->get_low_y(),
-                                               rect->get_high_x(), rect->get_high_y());
-            fix_rects_by_layer[lit->second].push_back({px + r.lx, py + r.ly, px + r.hx, py + r.hy});
-          }
-        }
+  for (const auto& pin : snapshot.io_pins) {
+    for (const auto& port : pin.ports) {
+      int32_t px = 0, py = 0;
+      int ori = 0;
+      if (port.placed && port.has_coordinate) {
+        px = port.x;
+        py = port.y;
+        ori = port.orient_def;
+      } else if (pin.term_placed && pin.has_location) {
+        px = pin.loc_x;
+        py = pin.loc_y;
+        ori = pin.orient_def;
+      }
+      for (const auto& [layer_name, rect] : port.shapes) {
+        const int32_t lidx = layer_index(layer_name);
+        if (lidx < 1) continue;
+        const RectI r = orient_offset_rect(ori, rect.lx, rect.ly, rect.hx, rect.hy);
+        fix_rects_by_layer[lidx].push_back({px + r.lx, py + r.ly, px + r.hx, py + r.hy});
       }
     }
   }
 
   // 2) Routing Blockages
-  if (auto* blk_list = design->get_blockage_list()) {
-    for (idb::IdbBlockage* blk : blk_list->get_blockage_list()) {
-      if (!blk || blk->get_type() != idb::IdbBlockage::IdbBlockageType::kRoutingBlockage) continue;
-      auto* rblk = dynamic_cast<idb::IdbRoutingBlockage*>(blk);
-      if (!rblk) continue;
-      auto lit = layer_name_to_idx.find(rblk->get_layer_name());
-      if (lit == layer_name_to_idx.end() || lit->second < 1) continue;
-      for (idb::IdbRect* rect : rblk->get_rect_list()) {
-        if (!rect) continue;
-        fix_rects_by_layer[lit->second].push_back(
-            {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-      }
-    }
+  for (const auto& [layer_name, rect] : snapshot.routing_blockages) {
+    const int32_t lidx = layer_index(layer_name);
+    if (lidx >= 1) fix_rects_by_layer[lidx].push_back(rect);
   }
 
   // 3) SpecialNets (PG stripes + vias)
-  if (auto* snet_list = design->get_special_net_list()) {
-    for (idb::IdbSpecialNet* snet : snet_list->get_net_list()) {
-      if (!snet || !snet->get_wire_list()) continue;
-      for (idb::IdbSpecialWire* wire : snet->get_wire_list()->get_wire_list()) {
-        if (!wire) continue;
-        for (idb::IdbSpecialWireSegment* seg : wire->get_segment_list()) {
-          if (!seg) continue;
-          int32_t lidx = -1;
-          if (seg->get_layer()) {
-            auto lit = layer_name_to_idx.find(seg->get_layer()->get_name());
-            if (lit != layer_name_to_idx.end()) lidx = lit->second;
-          }
-          if (seg->is_rect()) {
-            if (auto* rect = seg->get_delta_rect(); lidx >= 1 && rect) {
-              fix_rects_by_layer[lidx].push_back(
-                  {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-            }
-            continue;
-          }
-          const auto& pts = seg->get_point_list();
-          const int32_t hw = seg->get_route_width() / 2;
-          if (lidx >= 1 && pts.size() >= 2) {
-            for (size_t pi = 0; pi + 1 < pts.size(); ++pi) {
-              const int32_t fx = pts[pi]->get_x();
-              const int32_t fy = pts[pi]->get_y();
-              const int32_t fz = seg->get_point_ext(pts[pi]).value_or(-1);
-              const int32_t tx = pts[pi + 1]->get_x();
-              const int32_t ty = pts[pi + 1]->get_y();
-              const int32_t tz = seg->get_point_ext(pts[pi + 1]).value_or(-1);
-              const int32_t e0 = (fz == -1) ? 0 : fz;
-              const int32_t e1 = (tz == -1) ? 0 : tz;
-              if (fy == ty && fx != tx) {
-                const int32_t lx = fx < tx ? fx - e0 : tx - e1;
-                const int32_t hx = fx < tx ? tx + e1 : fx + e0;
-                fix_rects_by_layer[lidx].push_back({lx, fy - hw, hx, fy + hw});
-              } else if (fx == tx && fy != ty) {
-                const int32_t ly = fy < ty ? fy - e0 : ty - e1;
-                const int32_t hy = fy < ty ? ty + e1 : fy + e0;
-                fix_rects_by_layer[lidx].push_back({fx - hw, ly, fx + hw, hy});
-              }
-            }
-          }
-          if (seg->is_via() && seg->get_via() && !pts.empty()) {
-            auto vit = via_rules.find(seg->get_via()->get_name());
-            if (vit != via_rules.end()) {
-              const int32_t vx = pts.back()->get_x();
-              const int32_t vy = pts.back()->get_y();
-              const auto& vm = vit->second;
-              if (vm.bot_l >= 1) {
-                fix_rects_by_layer[vm.bot_l].push_back({vx - vm.bot_dx, vy - vm.bot_dy, vx + vm.bot_dx, vy + vm.bot_dy});
-              }
-              if (vm.top_l >= 1) {
-                fix_rects_by_layer[vm.top_l].push_back({vx - vm.top_dx, vy - vm.top_dy, vx + vm.top_dx, vy + vm.top_dy});
-              }
-              for (const auto& [fl, fr] : vm.fixed_rects) {
-                fix_rects_by_layer[fl].push_back({vx + fr.lx, vy + fr.ly, vx + fr.hx, vy + fr.hy});
-              }
-            }
-          }
-        }
+  for (const auto& snet : snapshot.special_nets) {
+    for (const auto& shape : snet.rects) {
+      const int32_t lidx = layer_index(shape.layer_name);
+      if (lidx >= 1) fix_rects_by_layer[lidx].push_back(shape.rect);
+    }
+    for (const auto& via : snet.vias) {
+      auto vit = via_rules.find(via.via_name);
+      if (vit == via_rules.end()) continue;
+      const int32_t vx = via.x;
+      const int32_t vy = via.y;
+      const auto& vm = vit->second;
+      if (vm.bot_l >= 1) {
+        fix_rects_by_layer[vm.bot_l].push_back({vx - vm.bot_dx, vy - vm.bot_dy, vx + vm.bot_dx, vy + vm.bot_dy});
+      }
+      if (vm.top_l >= 1) {
+        fix_rects_by_layer[vm.top_l].push_back({vx - vm.top_dx, vy - vm.top_dy, vx + vm.top_dx, vy + vm.top_dy});
+      }
+      for (const auto& [fl, fr] : vm.fixed_rects) {
+        fix_rects_by_layer[fl].push_back({vx + fr.lx, vy + fr.ly, vx + fr.hx, vy + fr.hy});
       }
     }
   }
@@ -721,43 +523,43 @@ StaticRoutingMaps build_static_routing_maps(const PlaceOptConfig& cfg,
   std::vector<int32_t> mov_lyrs;
   std::vector<int32_t> mov_boxes;
 
-  if (auto* inst_list = design->get_instance_list()) {
-    for (idb::IdbInstance* inst : inst_list->get_instance_list()) {
-      if (!inst || !inst->get_cell_master()) continue;
-      const auto& mc = get_master_obs(inst->get_cell_master());
-      if (mc.obs_rects.empty()) continue;
+  for (const auto& inst : snapshot.instances) {
+    if (inst.master_index < 0 || static_cast<size_t>(inst.master_index) >= snapshot.masters.size()) continue;
+    const auto& master = snapshot.masters[inst.master_index];
+    const auto& rects = master_obs[inst.master_index];
+    if (rects.empty()) continue;
 
-      const idb::IdbOrient ori = inst->get_orient();
-      const bool is_fixed = inst->is_fixed() || inst->is_cover() || !mc.is_core_or_block;
+    const bool is_fixed = inst.status == PlacementStatus::kFixed || inst.status == PlacementStatus::kCover ||
+                          !master.is_core_or_block;
+    int32_t nid = -1;
+    if (is_fixed) {
+      if (!inst.has_coordinate) continue;
+    } else {
+      auto it = mov_name_to_nid.find(inst.name);
+      if (it == mov_name_to_nid.end()) it = mov_name_to_nid.find(normalize_inst_name(inst.name));
+      if (it == mov_name_to_nid.end()) continue;
+      nid = it->second;
+    }
+
+    const int32_t ox = (is_fixed ? inst.x : 0) + master.origin_x;
+    const int32_t oy = (is_fixed ? inst.y : 0) + master.origin_y;
+    for (const auto& [lidx, rect] : rects) {
+      const RectI tr = transform_obs_rect(rect.lx, rect.ly, rect.hx, rect.hy,
+                                          master.width, master.height, inst.orient_def);
+      const int32_t tx1 = tr.lx + ox;
+      const int32_t ty1 = tr.ly + oy;
+      const int32_t tx2 = tr.hx + ox;
+      const int32_t ty2 = tr.hy + oy;
       if (is_fixed) {
-        if (!inst->get_coordinate()) continue;
-        const int32_t ix_dbu = inst->get_coordinate()->get_x() + mc.ox;
-        const int32_t iy_dbu = inst->get_coordinate()->get_y() + mc.oy;
-        for (const auto& [lidx, rect] : mc.obs_rects) {
-          const RectI tr = transform_obs_rect(rect.lx, rect.ly, rect.hx, rect.hy, mc.w, mc.h, ori);
-          fix_rects_by_layer[lidx].push_back({ix_dbu + tr.lx, iy_dbu + tr.ly, ix_dbu + tr.hx, iy_dbu + tr.hy});
-        }
+        fix_rects_by_layer[lidx].push_back({tx1, ty1, tx2, ty2});
       } else {
-        auto it = mov_name_to_nid.find(inst->get_name());
-        if (it == mov_name_to_nid.end()) {
-          it = mov_name_to_nid.find(normalize_inst_name(inst->get_name()));
-        }
-        if (it == mov_name_to_nid.end()) continue;
-        const int32_t nid = it->second;
-        for (const auto& [lidx, rect] : mc.obs_rects) {
-          const RectI tr = transform_obs_rect(rect.lx, rect.ly, rect.hx, rect.hy, mc.w, mc.h, ori);
-          const int32_t tx1 = tr.lx + mc.ox;
-          const int32_t ty1 = tr.ly + mc.oy;
-          const int32_t tx2 = tr.hx + mc.ox;
-          const int32_t ty2 = tr.hy + mc.oy;
-          const auto [mx, my] = get_obs_margin_dbu(layers[lidx], tx1, ty1, tx2, ty2);
-          mov_nids.push_back(nid);
-          mov_lyrs.push_back(lidx);
-          mov_boxes.push_back(tx1 - mx);
-          mov_boxes.push_back(ty1 - my);
-          mov_boxes.push_back(tx2 + mx);
-          mov_boxes.push_back(ty2 + my);
-        }
+        const auto [mx, my] = get_obs_margin_dbu(layers[lidx], tx1, ty1, tx2, ty2);
+        mov_nids.push_back(nid);
+        mov_lyrs.push_back(lidx);
+        mov_boxes.push_back(tx1 - mx);
+        mov_boxes.push_back(ty1 - my);
+        mov_boxes.push_back(tx2 + mx);
+        mov_boxes.push_back(ty2 + my);
       }
     }
   }
@@ -770,21 +572,12 @@ StaticRoutingMaps build_static_routing_maps(const PlaceOptConfig& cfg,
     int32_t step;
   };
   std::vector<std::vector<TrackSpec>> tracks_by_layer(num_layers);
-  if (auto* track_list = layout->get_track_grid_list()) {
-    for (idb::IdbTrackGrid* tg : track_list->get_track_grid_list()) {
-      if (!tg || !tg->get_track()) continue;
-      auto* t = tg->get_track();
-      const bool is_y = (t->get_direction() == idb::IdbTrackDirection::kDirectionY);
-      const int32_t start = t->get_start();
-      const int32_t count = tg->get_track_num();
-      const int32_t step = t->get_pitch();
-      if (count <= 0 || step <= 0) continue;
-      for (idb::IdbLayer* idb_layer : tg->get_layer_list()) {
-        if (!idb_layer) continue;
-        auto lit = layer_name_to_idx.find(idb_layer->get_name());
-        if (lit != layer_name_to_idx.end()) {
-          tracks_by_layer[lit->second].push_back({is_y, start, count, step});
-        }
+  for (const auto& grid : snapshot.track_grids) {
+    if (grid.count <= 0 || grid.step <= 0) continue;
+    for (const auto& name : grid.layer_names) {
+      const int32_t lidx = layer_index(name);
+      if (lidx >= 0) {
+        tracks_by_layer[lidx].push_back({grid.direction == 'h', grid.start, grid.count, grid.step});
       }
     }
   }

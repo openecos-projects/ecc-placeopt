@@ -21,6 +21,7 @@
 #include "PlaceoptSession.h"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -93,6 +94,7 @@ class PlacementEngine {
   /// (diff_sizing).
   double rsmt = 0, hpwl = 0;
   int64_t refresh_generation = 0;
+  std::function<bool()> cancel_requested_fn;
   NonLinearPlace::IterationHook iteration_hook;
   NonLinearPlace::StageHook stage_hook;
 };

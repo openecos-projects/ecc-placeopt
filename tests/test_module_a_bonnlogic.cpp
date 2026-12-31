@@ -6062,11 +6062,18 @@ END DESIGN
 
 int main(int argc, char** argv) {
   try {
+    if (argc != 2) {
+      testBonnLogicDpExhaustive();
+      testRound10PhyMapParetoLowCinRetention();
+    }
+    if (!ieco::TimingView::isOpenStaAvailable()) {
+      std::cout << "[SKIP] OpenSTA backend not built (IECO_ENABLE_OPENSTA=OFF)\n";
+      return 77;
+    }
     if (argc == 2) {
       testElectricalWindow(argv[1]);
       return 0;
     }
-    testBonnLogicDpExhaustive();
     testEndToEndEngineA1();
     testParityTreeRestructure();
     testSingleXor3ArrivalDecomp();
@@ -6077,7 +6084,6 @@ int main(int argc, char** argv) {
     testRound8HfnSharedLoadInvAndUnknownSinkIsolation();
     testRound8Xor2HeavyLoadMux12AndPhyMapUnitIntegrity();
     testRound9HfnWireCapAndLeafHeadroom();
-    testRound10PhyMapParetoLowCinRetention();
     testRound10LoadedAoOaIsolationAndFrozenRepeater();
     testRound10PairedLocalReclaimCuresDensityRejection();
     testRound10ArrivalAwareParityTreeDp();

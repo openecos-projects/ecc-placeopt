@@ -127,13 +127,15 @@ int main() {
   CAPACITANCE CPERSQDIST 0.005 ;
   EDGECAPACITANCE 0.0005 ;
 END M1
-LAYER M2
+LAYER m2
   TYPE ROUTING ;
+  MINWIDTH 0.15 ; # WIDTH 0.15 ;
+  // WIDTH 0.1 ;
   WIDTH 0.2 ;
   RESISTANCE RPERSQ 0.4 ;
   CAPACITANCE CPERSQDIST 0.01 ;
   EDGECAPACITANCE 0.001 ;
-END M2
+END m2
 VIA V12 DEFAULT
   RESISTANCE 2.5 ;
   LAYER M1 ;
@@ -142,6 +144,7 @@ VIA V12 DEFAULT
 END V12
 )";
     auto rc = GRRCParameters::from_lefs({file.string()}, {"M1", "M2"});
+    close(rc.drawn_width_um[1], .2);
     close(rc.resistance_per_um[1], 2.); close(rc.capacitance_per_um[1], .004); close(rc.via_resistance[0], 2.5);
     for (auto dtype : {torch::kFloat32, torch::kFloat64}) check(rc, dtype);
     // Explicit float64 construction must not round the immutable double RC

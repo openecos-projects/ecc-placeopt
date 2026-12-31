@@ -5,6 +5,7 @@
 #pragma once
 
 #include <ecc_placeopt/analysis/physical_field_port.hpp>
+#include <ecc_placeopt/flows/unified_flow_types.hpp>
 #include <ecc_placeopt/macro_place_db.h>
 #include <ecc_placeopt/non_linear_place.h>
 #include <ecc_placeopt/params.h>
@@ -30,6 +31,13 @@ class EcoSession;
 
 namespace ecc_placeopt::flows {
 
+ieco::OpenStaAttachConfig buildS5b1OpenStaConfig(const PlaceOptConfig& cfg);
+bool attachS5b1Ista(ieco::TimingView& timing, const SizingBufferingConfig& discrete);
+
+UnifiedFlowConfig buildDiscreteRcFlowConfig(const SizingBufferingConfig& discrete,
+                                             const ieco::DesignView& design,
+                                             bool* loaded_sizer_rc = nullptr);
+
 struct PreplaceAreaRecoveryResult {
   bool triggered = false;
   double util_before = 0.0;
@@ -46,7 +54,8 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
     ieco::EcoSession& session,
     double trigger_util = 0.96,
     double target_util = 0.95,
-    bool respect_dont_touch = true);
+    bool respect_dont_touch = true,
+    const UnifiedFlowConfig& rc_cfg = {});
 
 struct SizeOnlyRawdbUpdate {
   int64_t node_id = -1;

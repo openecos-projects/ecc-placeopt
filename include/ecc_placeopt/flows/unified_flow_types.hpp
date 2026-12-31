@@ -7,17 +7,16 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
+#include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/opt/repair/setup_search.hpp"
 #include "ecc_placeopt/opt/repair/vg_probe_policy.hpp"
 #include "ieco/eco_session.hpp"
-
-namespace ecc_placeopt::analysis {
-class ParasiticEstimator;
-}  // namespace ecc_placeopt::analysis
 
 namespace ecc_placeopt::flows {
 
@@ -36,6 +35,16 @@ enum class UnifiedStage : uint8_t {
 
 std::string unifiedStageName(UnifiedStage stage);
 UnifiedStage parseUnifiedStage(const std::string& name);
+
+enum class ClockPolicy : uint8_t {
+  kAuto = 0,
+  kIdeal,
+  kPropagated,
+  kNone,
+};
+
+std::string clockPolicyName(ClockPolicy policy);
+ClockPolicy parseClockPolicy(const std::string& raw);
 
 enum class DetailedRouteMode { kFresh, kResident, kVerifiedNativeGr };
 
@@ -136,6 +145,7 @@ struct UnifiedFlowConfig {
   // Optional additional late setup timing context for a bounded Post-GR pass.
   std::filesystem::path post_gr_setup_sdc_file;
   std::vector<std::string> post_gr_setup_lib_paths;
+  double post_gr_setup_temp_c = std::numeric_limits<double>::quiet_NaN();
   bool post_gr_setup_use_hold_rc = false;
   bool post_gr_setup_only = false;
   // Select once from measurements on the same routed design. Ties keep the extra view.
@@ -172,6 +182,15 @@ struct UnifiedFlowConfig {
   /// Optional external GPU cache flush callback (bound by ecc_placeopt_core to
   /// c10::cuda::CUDACachingAllocator::emptyCache() after DP before VG/GOBI).
   std::function<void()> release_gpu_cache_fn;
+
+  ClockPolicy clock_policy = ClockPolicy::kAuto;
+  bool strict_captbl = false;
+  bool explicit_post_cts_opt = false;
+  std::filesystem::path clock_tree_out_dir;
+  std::filesystem::path geometry_snapshot_dir;
+  std::function<void(const std::string& stage, const std::string& event_kind,
+                     const std::string& detail)> progress_fn;
+  std::function<bool()> cancel_requested_fn;
 };
 
 struct StageTelemetry {
@@ -213,6 +232,18 @@ struct UnifiedFlowTelemetry {
   bool dr_drc_clean = false;
   uint64_t dr_total_violations = 0;
   std::vector<StageTelemetry> stages;
+  std::string terminal_stage;
+  bool executed_gp = false;
+  bool invoked_icts = false;
+  bool legal = true;
+  uint32_t legal_violations = 0;
+  std::string sta_backend;
+  std::string rc_provenance;
+  std::string metrics_stage;
+  bool min_corner_active = false;
+  bool cancelled = false;
+  bool clock_tree_exported = false;
+  std::string clock_tree_out_dir;
 
   std::string toJsonString(int indent = 2) const;
   bool writeJsonFile(const std::filesystem::path& path) const;
@@ -220,6 +251,17 @@ struct UnifiedFlowTelemetry {
 
 /// Emit the optional OpenSTA (GPLv3) runtime notice at most once per process.
 void emitOpenStaNoticeOnce();
+
+/// Poll only between operations, so cancellation cannot interrupt an ECO transaction.
+struct FlowStageProgress {
+  const UnifiedFlowConfig& cfg;
+  UnifiedFlowTelemetry& telemetry;
+  std::string stage;
+
+  bool start() const;
+  bool cancelled() const;
+  bool finish(const std::string& failure = {}) const;
+};
 
 /// Collect current design + timing + placement legality + routing metrics into
 /// a StageTelemetry record.
@@ -229,6 +271,11 @@ StageTelemetry captureStageTelemetry(const ieco::EcoSession& session,
 /// Apply wildcard (`*`, `?`) dont_use patterns to DesignView masters.
 uint32_t applyDontUsePatterns(ieco::DesignView& design,
                               const std::vector<std::string>& patterns);
+
+analysis::ParasiticEstimatorOptions buildParasiticEstimatorOptions(const UnifiedFlowConfig& cfg);
+
+/// Resolve design-independent CapTable settings for native STA and StarTdp.
+void applySizerCapTableConfig(const nlohmann::json& json, UnifiedFlowConfig& cfg);
 
 /// Populate setup/hold calibrated layer RC, hold_margin, and dont_use from sizer_ecc.json.
 bool loadSizerRcConfigJson(const std::filesystem::path& sizer_json_path,

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -20,7 +21,57 @@
 #include "ecc_placeopt/flows/unified_flow_types.hpp"
 #include "ieco/eco_session.hpp"
 
+namespace ecc_placeopt::analysis { class LocalConeEvaluator; }
+namespace ecc_placeopt::opt { class CellCandidates; }
+
 namespace ecc_placeopt::flows {
+
+/// Repair hold with same-footprint VT swaps, respecting the setup margin.
+uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session, analysis::LocalConeEvaluator& eval,
+                                 const opt::CellCandidates& candidates, float hold_margin_s,
+                                 float d_fo4_s, uint32_t max_swaps, float setup_margin_s);
+
+/// A setup-clean corner can still require slew or capacitance repair.
+inline bool needsAdditionalSetupCornerPolish(float setup_tns_s, uint32_t slew_violations,
+                                              uint32_t cap_violations) {
+  return (std::isfinite(setup_tns_s) && setup_tns_s < 0.0f) ||
+         slew_violations > 0u || cap_violations > 0u;
+}
+
+/// Accept a TNS gain beyond noise or fewer DRVs with no significant TNS loss.
+inline bool additionalSetupCornerImproved(float before_tns_s, uint32_t before_drv,
+                                           float after_tns_s, uint32_t after_drv,
+                                           double tns_noise_s = 1.0e-12) {
+  if (!std::isfinite(before_tns_s) || !std::isfinite(after_tns_s)) return false;
+  if (after_tns_s > before_tns_s + tns_noise_s) return true;
+  return after_drv < before_drv && after_tns_s >= before_tns_s - tns_noise_s;
+}
+
+/// ForwardSlew runs at most two passes even when setup search requests more.
+inline uint32_t additionalSetupDrvPasses(uint32_t requested) {
+  return std::clamp(requested, 1u, 2u);
+}
+
+inline uint32_t additionalSetupDrvPassBit(uint32_t requested) {
+  return 1u << additionalSetupDrvPasses(requested);
+}
+
+inline uint32_t nextAdditionalSetupRetryPasses(uint32_t requested, bool drv_only) {
+  const auto current = drv_only ? additionalSetupDrvPasses(requested) : requested;
+  return current > 2 ? 2 : (current > 1 ? 1 : 0);
+}
+
+/// In DRV-only mode, RTO and RepairSetup do not run; only gcell rebound changes behavior.
+inline bool additionalSetupDrvPolicyChanged(const opt::SetupSearch& before,
+                                            const opt::SetupSearch& after,
+                                            bool abacus_active) {
+  return abacus_active && before.gcell != after.gcell;
+}
+
+/// Protect both the original corner and the last accepted checkpoint.
+bool preservesAdditionalSetupHold(const ieco::TrialTimingResult& after,
+                                  const ieco::TrialTimingResult& original,
+                                  const ieco::TrialTimingResult& latest, float hold_margin_s);
 
 struct GrWaveGuardMetrics {
   double wns_ps = 0.0;

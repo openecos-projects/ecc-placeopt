@@ -289,6 +289,14 @@ struct SavedNetRc {
   NetRcScaleFactor saved_early_spef_scale;
 };
 
+struct FastEgrPlacementSummary {
+  bool active = false;
+  uint32_t routed_nets = 0;
+  double total_overflow_tracks = 0.0;
+  double max_gcell_overflow = 0.0;
+  double elapsed_ms = 0.0;
+};
+
 class ParasiticEstimator {
  public:
   ParasiticEstimator(ieco::DesignView& design, ieco::TimingView& timing,
@@ -325,6 +333,14 @@ class ParasiticEstimator {
 
   /// Estimate placement Steiner RC for all alive signal (and optionally clock) nets.
   uint32_t estimateAllPlacementRc(bool include_clocks = false, bool preserve_backend_only = false);
+
+  /// Estimate congestion-aware placement RC directly from FastEGR L/Z-shape topology
+  /// and live H/V bin utilization (zero 3D ExactEgr overhead).
+  bool estimateAllFastEgrRc(bool include_clocks = false,
+                            int num_threads = 1,
+                            int min_route_layer = -1,
+                            int max_route_layer = -1,
+                            FastEgrPlacementSummary* out_summary = nullptr);
 
   /// Extract 3D GR parasitics from attached RoutingView for a single net or all nets.
   bool estimateNetGlobalRouteRc(ieco::NetId net);

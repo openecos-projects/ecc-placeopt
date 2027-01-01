@@ -10,7 +10,6 @@
 #include <ecc_placeopt/parasitics/captbl_3d_model.hpp>
 #include <ecc_placeopt/runtime_profile.h>
 
-#include "ExactEgr.hpp"
 #include "FastEgr.hpp"
 #include "PlaceoptSession.h"
 
@@ -73,15 +72,26 @@ struct FastEgrAdapterState {
     double late_temp_c = 25.0;
   } star_sizer;
 
-  // Cached layout specification and per-layer RC table for StarTdp 3D ExactEgr calibration
-  struct ExactEgrStarCache {
+  // Cached layout specification and per-layer RC table for StarTdp FastEGR calibration
+  struct FastEgrStarCache {
     bool initialized = false;
     bool available = false;
     ExactEgrRcInputs inputs;
     int64_t num_nets = 0;
     int64_t num_pins = 0;
-    irt::ExactEgrConfig ecfg;
-    irt::ExactEgrDesignSpec layout_spec;
+    int32_t micron_dbu = 1000;
+    int32_t die_xl = 0;
+    int32_t die_yl = 0;
+    int32_t die_xh = 0;
+    int32_t die_yh = 0;
+    struct LayerInfo {
+      std::string name;
+      bool horizontal = true;
+      int32_t pitch_dbu = 0;
+      int32_t min_width_dbu = 0;
+    };
+    std::vector<LayerInfo> layers;
+    std::unique_ptr<irt::FastEgrSession> session;
     GRRCParameters gr_rc;
     parasitics::CapTable3DModel captbl_model;
     std::vector<int8_t> pin_phys_layer;
@@ -95,8 +105,10 @@ struct FastEgrAdapterState {
     int32_t gcell_pitch_dbu = 2000;
     int32_t bot_active_layer = 0;
     int32_t top_active_layer = 0;
+    int32_t pref_h_layer = 0;
+    int32_t pref_v_layer = 0;
   };
-  ExactEgrStarCache star_egr_cache;
+  FastEgrStarCache star_egr_cache;
   ExactEgrCongestionSnapshot last_exact_egr_congestion;
 };
 
@@ -110,60 +122,55 @@ int32_t coord_to_gcell(const std::vector<int32_t>& edges, int32_t coord) {
   return std::clamp<int32_t>(idx, 0, n - 1);
 }
 
-void cache_exact_egr_congestion(FastEgrAdapterState& st,
-                                const irt::ExactEgrCongestionView& cview,
-                                const irt::ExactEgrGridInfo& ginfo,
-                                int64_t routed_nets) {
-  const int32_t nx = cview.nx;
-  const int32_t ny = cview.ny;
-  if (nx <= 0 || ny <= 0 || ginfo.x_edges.size() < 2 || ginfo.y_edges.size() < 2) return;
+void cache_fast_egr_congestion(FastEgrAdapterState& st,
+                               const irt::FastEgrResult& res,
+                               const irt::FastEgrGrid& grid,
+                               int64_t routed_nets) {
+  const int32_t nx = grid.nx;
+  const int32_t ny = grid.ny;
+  if (nx <= 0 || ny <= 0 || grid.x_edges.size() < 2 || grid.y_edges.size() < 2) return;
 
   ExactEgrCongestionSnapshot snap;
   snap.valid = true;
-  snap.overflow_tracks = cview.total_overflow_tracks;
+  snap.overflow_tracks = res.est_shorts;
   snap.overflow_threshold = std::max(50.0, 0.005 * static_cast<double>(std::max<int64_t>(0, routed_nets)));
-  snap.max_util = cview.max_util;
+  snap.max_util = std::max(res.h_util_max, res.v_util_max);
   snap.routed_nets = routed_nets;
-  snap.overflow_edges = cview.overflow_edges;
   snap.nx = nx;
   snap.ny = ny;
   snap.bounds_dbu = {
-      static_cast<double>(ginfo.x_edges.front()),
-      static_cast<double>(ginfo.y_edges.front()),
-      static_cast<double>(ginfo.x_edges.back()),
-      static_cast<double>(ginfo.y_edges.back()),
+      grid.x_edges.front(),
+      grid.y_edges.front(),
+      grid.x_edges.back(),
+      grid.y_edges.back(),
   };
-  if (snap.overflow_tracks > 2.0 * snap.overflow_threshold) {
-    const size_t ncells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+
+  const size_t ncells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+  int64_t ovfl_edges = 0;
+  const bool store_maps = (snap.overflow_tracks > 2.0 * snap.overflow_threshold);
+  if (store_maps) {
     snap.h_ovfl_xy.assign(ncells, 0.0f);
     snap.v_ovfl_xy.assign(ncells, 0.0f);
-    for (int32_t x = 0; x < nx; ++x) {
-      for (int32_t y = 0; y < ny; ++y) {
-        float h_max = 0.0f, v_max = 0.0f;
-        int32_t active_rank = 0;
-        for (const auto& lv : cview.layers) {
-          if (lv.dim_x <= 0 || lv.dim_y <= 0) continue;
-          const float lw = (active_rank < 2) ? 1.35f : 1.0f;
-          ++active_rank;
-          auto sample = [&](int32_t ex, int32_t ey) -> float {
-            if (ex < 0 || ex >= lv.dim_x || ey < 0 || ey >= lv.dim_y) return 0.0f;
-            const size_t idx = static_cast<size_t>(ey) * static_cast<size_t>(lv.dim_x) + static_cast<size_t>(ex);
-            const float ot = lv.overflow_tracks[idx];
-            if (ot <= 0.0f) return 0.0f;
-            return lw * ot / std::max(1.0f, lv.usable_tracks[idx]);
-          };
-          if (lv.horizontal) {
-            h_max = std::max(h_max, std::max(sample(x - 1, y), sample(x, y)));
-          } else {
-            v_max = std::max(v_max, std::max(sample(x, y - 1), sample(x, y)));
-          }
-        }
-        const size_t ci = static_cast<size_t>(x) * static_cast<size_t>(ny) + static_cast<size_t>(y);
-        snap.h_ovfl_xy[ci] = h_max;
-        snap.v_ovfl_xy[ci] = v_max;
+  }
+  const bool has_h = (res.overflow_h.size() == ncells && res.raw_capacity_h.size() == ncells);
+  const bool has_v = (res.overflow_v.size() == ncells && res.raw_capacity_v.size() == ncells);
+  for (size_t i = 0; i < ncells; ++i) {
+    if (has_h && res.overflow_h[i] > 0.0f) {
+      ++ovfl_edges;
+      if (store_maps) {
+        const float cap = std::max(1.0f, res.raw_capacity_h[i] - (i < res.fix_usage_h.size() ? res.fix_usage_h[i] : 0.0f));
+        snap.h_ovfl_xy[i] = res.overflow_h[i] / cap;
+      }
+    }
+    if (has_v && res.overflow_v[i] > 0.0f) {
+      ++ovfl_edges;
+      if (store_maps) {
+        const float cap = std::max(1.0f, res.raw_capacity_v[i] - (i < res.fix_usage_v.size() ? res.fix_usage_v[i] : 0.0f));
+        snap.v_ovfl_xy[i] = res.overflow_v[i] / cap;
       }
     }
   }
+  snap.overflow_edges = ovfl_edges;
   st.last_exact_egr_congestion = std::move(snap);
 }
 
@@ -554,6 +561,7 @@ void invalidate_fast_egr_sessions(const MacroPlaceDB& placedb) {
   st.has_node_size_sig = false;
   st.node_size_sig = 0;
   st.last_pos = torch::Tensor();
+  st.star_egr_cache.session.reset();
   st.star_egr_cache.initialized = false;
   st.star_egr_cache.available = false;
   st.last_exact_egr_congestion = ExactEgrCongestionSnapshot{};
@@ -708,12 +716,6 @@ torch::Tensor resolve_fast_egr_l_directions(
   return dirs;
 }
 
-torch::Tensor try_forward_exact_egr_3d_area_adjust(
-    const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-    PinPos& pin_pos_op, const torch::Tensor& pos,
-    int32_t gx, int32_t gy,
-    std::map<std::string, double>& last_metrics);
-
 torch::Tensor forward_fast_egr_area_adjust(
     const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
     PinPos& pin_pos_op, const torch::Tensor& pos,
@@ -724,10 +726,7 @@ torch::Tensor forward_fast_egr_area_adjust(
   if (gx <= 0 || gy <= 0) {
     throw std::runtime_error("FastEGR area adjustment requires positive routing grid");
   }
-  if (auto egr3d = try_forward_exact_egr_3d_area_adjust(cfg, placedb, pin_pos_op, pos, gx, gy, last_metrics);
-      egr3d.defined()) {
-    return egr3d;
-  }
+  auto& st = get_adapter_state(placedb);
   auto& session = get_or_create_area_adjust_session(cfg, placedb, gx, gy);
 
   torch::Tensor pin_pos;
@@ -781,6 +780,8 @@ torch::Tensor forward_fast_egr_area_adjust(
 
   const auto res = session.refresh(nullptr, nullptr, 0, nullptr, rc, &pin_in);
   const auto& sgrid = session.get_grid();
+  const int64_t active_nets = std::max<int64_t>(0, static_cast<int64_t>(pin_in.num_nets) - static_cast<int64_t>(ignored.size()));
+  cache_fast_egr_congestion(st, res, sgrid, active_nets);
   auto ovfl = vec_to_2d_tensor(res.inflation_overflow, sgrid.nx, sgrid.ny, pos.device(), pos.scalar_type());
 
   const std::array<double, 4> src_bounds{
@@ -1023,7 +1024,7 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
     return cache.available;
   }
 
-  cache = FastEgrAdapterState::ExactEgrStarCache{};
+  cache = FastEgrAdapterState::FastEgrStarCache{};
   cache.inputs = inputs;
   cache.num_nets = nn;
   cache.num_pins = np;
@@ -1035,7 +1036,7 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
     if (!cache.captbl_model.loadFromFile(cf, &error)) {
       const std::string message = "failed to load late CapTable '" + cf + "': " + error;
       if (inputs.strict_captbl) throw std::runtime_error("strict_captbl: " + message);
-      std::cerr << "[StarTdp-ExactEGR] Warning: " << message << " (using fallback RC)\n";
+      std::cerr << "[StarTdp-FastEGR] Warning: " << message << " (using fallback RC)\n";
     }
   }
   cache.initialized = true;
@@ -1047,78 +1048,138 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
     return false;
   }
 
-  irt::ExactEgrConfig ecfg;
-  ecfg.route_clock_nets = false;
-  ecfg.respect_routed_wires = false;
-  ecfg.enable_pin_access_blockage = false;
-  ecfg.reroute_rounds = 2;
-  ecfg.num_threads = std::max(1, cfg.device.num_threads);
-
-  // ExactEGR accepts names only. Discover the full stack without any bounds,
-  // then extract the bounded spec with canonical names, including layer zero.
-  irt::ExactEgrDesignSpec raw_spec;
-  int32_t bot_l = 0, top_l = 0;
-  try {
-    raw_spec = irt::ExactEgrSession::extractSpecFromIdb(ecfg);
-    if (raw_spec.layers.size() < 3) return false;
-    const auto nl = static_cast<int32_t>(raw_spec.layers.size());
-    auto index = [&](const std::string& value, int32_t fallback) {
-      if (value.empty()) return fallback;
-      int32_t idx = -1;
-      const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), idx);
-      if (ec == std::errc{} && end == value.data() + value.size()) {
-        return idx >= 0 && idx < nl ? idx : -1;
-      }
-      for (int32_t i = 0; i < nl; ++i) {
-        if (to_upper_ascii(raw_spec.layers[i].name) == to_upper_ascii(value)) return i;
-      }
-      return -1;
-    };
-    top_l = index(inputs.top_layer, nl - 1);
-    bot_l = index(inputs.bottom_layer, ecfg.skip_bottom_layer && top_l > 0 ? 1 : 0);
-    if (bot_l < 0 || top_l < bot_l) return false;
-    if (!inputs.bottom_layer.empty() || !inputs.top_layer.empty()) {
-      ecfg.bottom_routing_layer = raw_spec.layers[bot_l].name;
-      ecfg.top_routing_layer = raw_spec.layers[top_l].name;
-      if (bot_l == 0) ecfg.skip_bottom_layer = false;
-      raw_spec = irt::ExactEgrDesignSpec{};  // Release the unbounded netlist before re-extraction.
-      raw_spec = irt::ExactEgrSession::extractSpecFromIdb(ecfg);
-      if (static_cast<int32_t>(raw_spec.layers.size()) != nl) return false;
-    }
-  } catch (const std::exception&) {
+  const auto tech = ecc_placeopt_native::queryRoutingResourceSnapshot();
+  if (!tech.valid || tech.routing_layers.size() < 2) {
+    cache.available = false;
     return false;
   }
-  const auto nl = static_cast<int32_t>(raw_spec.layers.size());
+  const auto nl = static_cast<int32_t>(tech.routing_layers.size());
+  cache.micron_dbu = tech.dbu_per_micron > 0 ? static_cast<int32_t>(tech.dbu_per_micron) : 1000;
+  if (tech.has_die && tech.die.hx > tech.die.lx && tech.die.hy > tech.die.ly) {
+    cache.die_xl = tech.die.lx;
+    cache.die_yl = tech.die.ly;
+    cache.die_xh = tech.die.hx;
+    cache.die_yh = tech.die.hy;
+  } else {
+    const auto cb = core_bounds_dbu(cfg, placedb);
+    cache.die_xl = static_cast<int32_t>(std::floor(cb[0]));
+    cache.die_yl = static_cast<int32_t>(std::floor(cb[1]));
+    cache.die_xh = static_cast<int32_t>(std::ceil(cb[2]));
+    cache.die_yh = static_cast<int32_t>(std::ceil(cb[3]));
+  }
+  if (!(cache.die_xh > cache.die_xl && cache.die_yh > cache.die_yl)) {
+    cache.available = false;
+    return false;
+  }
+
+  cache.layers.reserve(static_cast<size_t>(nl));
+  for (int32_t i = 0; i < nl; ++i) {
+    const auto& rl = tech.routing_layers[static_cast<size_t>(i)];
+    const bool horiz = rl.has_explicit_direction ? rl.is_horizontal : ((i % 2) == 0);
+    int32_t pitch = horiz ? (rl.pitch_y_dbu > 0 ? rl.pitch_y_dbu : rl.pitch_x_dbu)
+                          : (rl.pitch_x_dbu > 0 ? rl.pitch_x_dbu : rl.pitch_y_dbu);
+    if (pitch <= 0) pitch = std::max<int32_t>(1, rl.width_dbu * 2);
+    const int32_t min_w = rl.min_width_dbu > 0 ? rl.min_width_dbu : rl.width_dbu;
+    cache.layers.push_back({rl.name, horiz, pitch, min_w});
+  }
+
+  auto index = [&](const std::string& value, int32_t fallback) -> int32_t {
+    if (value.empty()) return fallback;
+    int32_t idx = -1;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), idx);
+    if (ec == std::errc{} && end == value.data() + value.size()) {
+      return idx >= 0 && idx < nl ? idx : -1;
+    }
+    for (int32_t i = 0; i < nl; ++i) {
+      if (to_upper_ascii(cache.layers[static_cast<size_t>(i)].name) == to_upper_ascii(value)) {
+        return i;
+      }
+    }
+    return -1;
+  };
+  const int32_t top_l = index(inputs.top_layer, nl - 1);
+  const int32_t default_bot = (nl >= 3 && top_l > 0) ? 1 : 0;
+  const int32_t bot_l = index(inputs.bottom_layer, default_bot);
+  if (bot_l < 0 || top_l < bot_l) {
+    cache.available = false;
+    return false;
+  }
   cache.bot_active_layer = bot_l;
   cache.top_active_layer = top_l;
-  cache.gcell_pitch_dbu = std::max<int32_t>(1000, raw_spec.row_height * std::max<int32_t>(1, ecfg.gcell_row_mult));
 
-  // Extract pin physical layer lookup from iDB nets before clearing raw_spec.nets
-  std::unordered_map<std::string, int8_t> pin_layer_by_name;
-  for (const auto& n : raw_spec.nets) {
-    for (const auto& p : n.pins) {
-      if (!p.name.empty()) pin_layer_by_name[p.name] = p.physical_layer;
+  // Pick canonical active H and V layers within [bot_l, top_l]
+  int32_t pref_h = -1;
+  int32_t pref_v = -1;
+  for (int32_t l = bot_l; l <= top_l; ++l) {
+    if (cache.layers[static_cast<size_t>(l)].horizontal) {
+      if (pref_h < 0) pref_h = l;
+    } else {
+      if (pref_v < 0) pref_v = l;
     }
   }
-  cache.pin_phys_layer.assign(static_cast<size_t>(np), static_cast<int8_t>(std::clamp(bot_l, 0, nl - 1)));
-  for (int64_t pid = 0; pid < np; ++pid) {
-    auto it = pin_layer_by_name.find(placedb.pin_names[static_cast<size_t>(pid)]);
-    if (it != pin_layer_by_name.end()) {
-      cache.pin_phys_layer[static_cast<size_t>(pid)] =
-          static_cast<int8_t>(std::clamp<int32_t>(it->second, 0, nl - 1));
+  if (pref_h < 0) pref_h = bot_l;
+  if (pref_v < 0) pref_v = bot_l;
+  cache.pref_h_layer = pref_h;
+  cache.pref_v_layer = pref_v;
+
+  int32_t row_h = 0;
+  if (placedb.row_height > 0.0) {
+    const auto [unscale, _] = coordinate_transform(cfg);
+    row_h = static_cast<int32_t>(std::llround(placedb.row_height * unscale));
+  }
+  cache.gcell_pitch_dbu = std::max<int32_t>(1000, row_h > 0 ? row_h * 2 : 2000);
+  cache.pin_phys_layer.assign(static_cast<size_t>(np), 0);
+
+  // Initialize persistent FastEgrSession for StarTdp/DP RC calibration
+  const int32_t raw_nx = static_cast<int32_t>(
+      cfg.geometry.num_bins_x > 0 ? cfg.geometry.num_bins_x : placedb.num_bins_x);
+  const int32_t raw_ny = static_cast<int32_t>(
+      cfg.geometry.num_bins_y > 0 ? cfg.geometry.num_bins_y : placedb.num_bins_y);
+  const int32_t nx = std::clamp<int32_t>(raw_nx > 0 ? raw_nx : 64, 16, 512);
+  const int32_t ny = std::clamp<int32_t>(raw_ny > 0 ? raw_ny : 64, 16, 512);
+
+  irt::FastEgrInitConfig init_cfg;
+  init_cfg.grid_spec.uniform_mode = true;
+  init_cfg.grid_spec.xl = static_cast<double>(cache.die_xl);
+  init_cfg.grid_spec.yl = static_cast<double>(cache.die_yl);
+  init_cfg.grid_spec.xh = static_cast<double>(cache.die_xh);
+  init_cfg.grid_spec.yh = static_cast<double>(cache.die_yh);
+  init_cfg.grid_spec.nx = nx;
+  init_cfg.grid_spec.ny = ny;
+  init_cfg.bottom_routing_layer = cache.layers[static_cast<size_t>(bot_l)].name;
+  init_cfg.top_routing_layer = cache.layers[static_cast<size_t>(top_l)].name;
+  init_cfg.skip_bottom_layer = (bot_l > 0 && inputs.bottom_layer.empty());
+  init_cfg.num_threads = std::max(1, cfg.device.num_threads);
+  init_cfg.build_netlist_from_idb = false;
+
+  try {
+    cache.session = irt::FastEgrSession::initFromIdb(init_cfg);
+  } catch (const std::exception&) {
+    try {
+      std::vector<irt::FastEgrStaticLayerSpec> slayers;
+      slayers.reserve(static_cast<size_t>(top_l - bot_l + 1));
+      for (int32_t l = bot_l; l <= top_l; ++l) {
+        const auto& ly = cache.layers[static_cast<size_t>(l)];
+        irt::FastEgrStaticLayerSpec sp;
+        sp.horizontal = ly.horizontal;
+        sp.pitch = static_cast<double>(std::max<int32_t>(1, ly.pitch_dbu));
+        sp.min_width = static_cast<double>(std::max<int32_t>(1, ly.min_width_dbu));
+        sp.spacing = std::max(0.0, sp.pitch - sp.min_width);
+        slayers.push_back(sp);
+      }
+      cache.session = irt::FastEgrSession::initSynthetic(init_cfg, slayers, {}, {});
+    } catch (const std::exception&) {
+      cache.available = false;
+      return false;
     }
   }
-  raw_spec.nets.clear();
-  raw_spec.cells.clear();
-  cache.layout_spec = std::move(raw_spec);
-  cache.ecfg = ecfg;
 
-  const double dbu_um = std::max(1.0, static_cast<double>(cache.layout_spec.micron_dbu));
+  const double dbu_um = std::max(1.0, static_cast<double>(cache.micron_dbu));
   std::vector<parasitics::LayerGeometry> layers;
-  layers.reserve(cache.layout_spec.layers.size());
-  for (const auto& ly : cache.layout_spec.layers) {
-    layers.push_back({ly.name, ly.min_width > 0 ? ly.min_width / dbu_um : 0.0,
-                      ly.pitch > 0 ? ly.pitch / dbu_um : 0.0, static_cast<bool>(ly.horizontal)});
+  layers.reserve(cache.layers.size());
+  for (const auto& ly : cache.layers) {
+    layers.push_back({ly.name, ly.min_width_dbu > 0 ? ly.min_width_dbu / dbu_um : 0.0,
+                      ly.pitch_dbu > 0 ? ly.pitch_dbu / dbu_um : 0.0, ly.horizontal});
   }
   const double fb_r = std::isfinite(placedb.r_unit) && placedb.r_unit > 0.0 ? placedb.r_unit : 0.65;
   const double fb_c = std::isfinite(placedb.c_unit) && placedb.c_unit > 0.0 ? placedb.c_unit : 0.00025;
@@ -1146,9 +1207,6 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
   const auto clk_ids = ignored_clock_net_ids(placedb);
   cache.clock_nets.insert(clk_ids.begin(), clk_ids.end());
 
-  // Pre-build reusable GRPinMapping string lookup tables once per placement
-  // topology so repeated StarTdp ExactEGR refreshes avoid re-hashing millions
-  // of pin and net names.
   if (static_cast<int64_t>(placedb.timing->net2driver_pin_map.data.size()) >= nn) {
     cache.gr_mapping = GRPinMapping{};
     cache.gr_mapping.pin_net = placedb.pin2net_map;
@@ -1167,259 +1225,46 @@ bool ensure_star_egr_cache(const PlaceOptConfig& cfg, const MacroPlaceDB& placed
   return true;
 }
 
+struct LocalVertexKey {
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t layer = 0;
+  bool operator==(const LocalVertexKey& o) const = default;
+};
+
+struct LocalVertexKeyHash {
+  size_t operator()(const LocalVertexKey& k) const {
+    size_t h = static_cast<size_t>(static_cast<uint32_t>(k.x));
+    h ^= static_cast<size_t>(static_cast<uint32_t>(k.y)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(static_cast<uint32_t>(k.layer)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct LocalXyKey {
+  int32_t x = 0;
+  int32_t y = 0;
+  bool operator==(const LocalXyKey& o) const = default;
+};
+
+struct LocalXyKeyHash {
+  size_t operator()(const LocalXyKey& k) const {
+    return (static_cast<size_t>(static_cast<uint32_t>(k.x)) << 32) ^
+           static_cast<size_t>(static_cast<uint32_t>(k.y));
+  }
+};
+
 }  // namespace
-
-torch::Tensor try_forward_exact_egr_3d_area_adjust(
-    const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
-    PinPos& pin_pos_op, const torch::Tensor& pos,
-    int32_t gx, int32_t gy,
-    std::map<std::string, double>& last_metrics) {
-  if (!cfg.discrete.s5b1_cone_opt_use_exact_egr) return {};
-  auto& st = get_adapter_state(placedb);
-  auto& cache = st.star_egr_cache;
-  if (!ensure_star_egr_cache(cfg, placedb, st)) return {};
-
-  const auto t0 = std::chrono::steady_clock::now();
-  const int64_t nn = placedb.num_nets();
-  const int64_t np = static_cast<int64_t>(placedb.pin2net_map.size());
-  if (nn <= 0 || np <= 0 || !placedb.timing) return {};
-
-  torch::Tensor pin_pos_cpu;
-  {
-    torch::NoGradGuard no_grad;
-    pin_pos_cpu = pin_pos_op(pos).detach().to(torch::kCPU, torch::kFloat64).contiguous();
-  }
-  if (pin_pos_cpu.numel() != 2 * np) return {};
-  const double* px = pin_pos_cpu.data_ptr<double>();
-  const double* py = px + np;
-  const auto [unscale, shift] = coordinate_transform(cfg);
-  const double shx = shift[0];
-  const double shy = shift[1];
-  const auto& die = cache.layout_spec.die;
-  const int64_t max_deg = std::max<int64_t>(2, static_cast<int64_t>(cfg.geometry.ignore_net_degree));
-  const auto& drv_map = placedb.timing->net2driver_pin_map.data;
-  if (static_cast<int64_t>(drv_map.size()) < nn) return {};
-
-  irt::ExactEgrDesignSpec spec = cache.layout_spec;
-  spec.nets.reserve(static_cast<size_t>(nn));
-  for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
-    if (cache.clock_nets.count(nid)) continue;
-    const int32_t beg = placedb.flat_net2pin_start_map[static_cast<size_t>(nid)];
-    const int32_t end = placedb.flat_net2pin_start_map[static_cast<size_t>(nid + 1)];
-    const int32_t deg = end - beg;
-    if (deg < 2 || deg > max_deg) continue;
-    const int32_t drv = drv_map[static_cast<size_t>(nid)];
-    if (drv < 0 || drv >= np || placedb.pin2net_map[static_cast<size_t>(drv)] != nid) continue;
-
-    irt::ExactEgrNetSpec ns;
-    ns.net_id = static_cast<int32_t>(spec.nets.size());
-    ns.name = placedb.net_names[static_cast<size_t>(nid)];
-    ns.is_clock = false;
-    ns.pins.reserve(static_cast<size_t>(deg));
-    bool ok_drv = false;
-    for (int32_t k = beg; k < end; ++k) {
-      const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
-      if (pid < 0 || pid >= np) continue;
-      irt::ExactEgrPinSpec ps;
-      ps.name = placedb.pin_names[static_cast<size_t>(pid)];
-      ps.x_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(px[pid] * unscale + shx)), die.xl, die.xh);
-      ps.y_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(py[pid] * unscale + shy)), die.yl, die.yh);
-      ps.physical_layer = cache.pin_phys_layer[static_cast<size_t>(pid)];
-      ps.is_driver = (pid == drv);
-      if (ps.is_driver) ok_drv = true;
-      ns.pins.push_back(std::move(ps));
-    }
-    if (!ok_drv || static_cast<int32_t>(ns.pins.size()) != deg) continue;
-    spec.nets.push_back(std::move(ns));
-  }
-  if (spec.nets.empty()) return {};
-
-  irt::ExactEgrConfig ecfg = cache.ecfg;
-  ecfg.enable_pin_access_blockage = true;
-  std::unique_ptr<irt::ExactEgrSession> session;
-  irt::ExactEgrSummary summary;
-  try {
-    session = irt::ExactEgrSession::fromSpec(spec, ecfg);
-    summary = session->buildInitial({});
-  } catch (const std::exception& ex) {
-    std::clog << "[ExactEGR-3D] inflation routing failed, falling back to 2D FastEGR: " << ex.what() << "\n";
-    return {};
-  }
-
-  const auto cview = session->queryCongestion();
-  const auto& ginfo = session->gridInfo();
-  const int32_t nx = cview.nx;
-  const int32_t ny = cview.ny;
-  if (nx <= 0 || ny <= 0 || ginfo.x_edges.size() < 2 || ginfo.y_edges.size() < 2) return {};
-  cache_exact_egr_congestion(st, cview, ginfo, summary.routed_nets);
-
-  const double ovf_thresh =
-      std::max(50.0, 0.005 * static_cast<double>(std::max<int32_t>(0, summary.routed_nets)));
-  const bool severe_congestion =
-      (cview.total_overflow_tracks > ovf_thresh) || (cview.max_util > 1.50f);
-  // Hotspot-tail gate: only treat congestion as negligible when BOTH total overflow
-  // and peak per-edge utilization are low.
-  const bool minimal_congestion =
-      (cview.total_overflow_tracks <= 0.5 * ovf_thresh) && (cview.max_util <= 1.25f);
-
-  std::vector<float> ovfl_xy(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0.0f);
-  int64_t ovfl_bins = 0;
-  int64_t pin_hot_bins = 0;
-  float ovfl_max = 0.0f;
-  double ovfl_sum = 0.0;
-
-  // Count movable cell pins per ExactEgr GCell for intra-GCell pin-access pricing
-  std::vector<int32_t> pin_count_xy(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0);
-  if (!minimal_congestion) {
-    const int64_t nm_pins = placedb.num_movable_nodes();
-    const bool has_p2n = static_cast<int64_t>(placedb.pin2node_map.size()) >= np;
-    for (int64_t pid = 0; pid < np; ++pid) {
-      if (has_p2n && placedb.pin2node_map[static_cast<size_t>(pid)] >= nm_pins) continue;
-      const int32_t x_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(px[pid] * unscale + shx)), die.xl, die.xh);
-      const int32_t y_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(py[pid] * unscale + shy)), die.yl, die.yh);
-      const int32_t gx_e = coord_to_gcell(ginfo.x_edges, x_dbu);
-      const int32_t gy_e = coord_to_gcell(ginfo.y_edges, y_dbu);
-      ++pin_count_xy[static_cast<size_t>(gx_e) * static_cast<size_t>(ny) + static_cast<size_t>(gy_e)];
-    }
-  }
-
-  if (!minimal_congestion) {
-    // Identify lowest two active routing layers (e.g. MET2/MET3) where pin access
-    // and short-track DRCs concentrate (weighted 1.35x in overflow pressure).
-    for (int32_t x = 0; x < nx; ++x) {
-      for (int32_t y = 0; y < ny; ++y) {
-        float max_layer_ovfl = 0.0f;
-        float max_layer_util = 0.0f;
-        float sum_h_usage = 0.0f, sum_h_usable = 0.0f;
-        float sum_v_usage = 0.0f, sum_v_usable = 0.0f;
-        float low_layer_usable = 0.0f;
-        int32_t active_layer_rank = 0;
-        for (const auto& lv : cview.layers) {
-          if (lv.dim_x <= 0 || lv.dim_y <= 0) continue;
-          const bool is_lower = (active_layer_rank < 2);
-          const float layer_weight = is_lower ? 1.35f : 1.0f;
-          ++active_layer_rank;
-          float l_ovfl = 0.0f;
-          float l_util = 0.0f;
-          float l_usage = 0.0f;
-          float l_usable = 0.0f;
-          auto sample_edge = [&](int32_t ex, int32_t ey) {
-            if (ex < 0 || ex >= lv.dim_x || ey < 0 || ey >= lv.dim_y) return;
-            const size_t pos_idx =
-                static_cast<size_t>(ey) * static_cast<size_t>(lv.dim_x) + static_cast<size_t>(ex);
-            const float u = lv.util[pos_idx];
-            const float ot = lv.overflow_tracks[pos_idx];
-            const float usab = lv.usable_tracks[pos_idx];
-            const float usag = lv.usage_tracks[pos_idx];
-            const float rel_ov = ot > 0.0f ? (layer_weight * ot / std::max(1.0f, usab)) : 0.0f;
-            if (rel_ov > l_ovfl) l_ovfl = rel_ov;
-            if (u > l_util) {
-              l_util = u;
-              l_usage = usag;
-              l_usable = usab;
-            }
-          };
-          if (lv.horizontal) {
-            sample_edge(x - 1, y);
-            sample_edge(x, y);
-            sum_h_usage += l_usage;
-            sum_h_usable += l_usable;
-          } else {
-            sample_edge(x, y - 1);
-            sample_edge(x, y);
-            sum_v_usage += l_usage;
-            sum_v_usable += l_usable;
-          }
-          if (is_lower) low_layer_usable += l_usable;
-          if (l_ovfl > max_layer_ovfl) max_layer_ovfl = l_ovfl;
-          if (l_util > max_layer_util) max_layer_util = l_util;
-        }
-        float hv_ovfl = 0.0f;
-        if (sum_h_usable > 1e-6f && sum_h_usage > sum_h_usable) {
-          hv_ovfl = std::max(hv_ovfl, (sum_h_usage - sum_h_usable) / sum_h_usable);
-        }
-        if (sum_v_usable > 1e-6f && sum_v_usage > sum_v_usable) {
-          hv_ovfl = std::max(hv_ovfl, (sum_v_usage - sum_v_usable) / sum_v_usable);
-        }
-        float cell_ovfl = std::max(max_layer_ovfl, hv_ovfl);
-        if (severe_congestion && max_layer_util > 0.85f) {
-          cell_ovfl = std::max(cell_ovfl, 0.35f * (max_layer_util - 0.85f));
-        }
-        const float pc = static_cast<float>(
-            pin_count_xy[static_cast<size_t>(x) * static_cast<size_t>(ny) + static_cast<size_t>(y)]);
-        if (severe_congestion && low_layer_usable >= 2.0f && pc > 0.85f * low_layer_usable) {
-          const float pin_pressure = std::min(0.60f, 0.25f * (pc / low_layer_usable - 0.85f));
-          if (pin_pressure > cell_ovfl) ++pin_hot_bins;
-          cell_ovfl = std::max(cell_ovfl, pin_pressure);
-        }
-        if (cell_ovfl > 0.0f) {
-          ovfl_xy[static_cast<size_t>(x) * static_cast<size_t>(ny) + static_cast<size_t>(y)] = cell_ovfl;
-          ++ovfl_bins;
-          if (cell_ovfl > ovfl_max) ovfl_max = cell_ovfl;
-          ovfl_sum += static_cast<double>(cell_ovfl);
-        } else if (severe_congestion && max_layer_util < 0.70f) {
-          // Emit negative cold-bin signal in [-0.15, 0) so AdjustNodeArea can perform
-          // constant-area cold-to-hot virtual redistribution when whitespace is exhausted.
-          const float cold = -0.15f * (1.0f - max_layer_util / 0.70f);
-          ovfl_xy[static_cast<size_t>(x) * static_cast<size_t>(ny) + static_cast<size_t>(y)] = cold;
-        }
-      }
-    }
-  }
-
-  auto ovfl = vec_to_2d_tensor(ovfl_xy, nx, ny, pos.device(), pos.scalar_type());
-  const std::array<double, 4> src_bounds{
-      static_cast<double>(ginfo.x_edges.front()), static_cast<double>(ginfo.y_edges.front()),
-      static_cast<double>(ginfo.x_edges.back()), static_cast<double>(ginfo.y_edges.back())};
-  const auto dst_bounds = routing_grid_bounds_dbu(cfg, placedb);
-  auto ovfl_proj = project_xy_map(ovfl, src_bounds, dst_bounds, gx, gy);
-  auto utilization = (ovfl_proj + 1.0).contiguous();
-
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count();
-  last_metrics.clear();
-  last_metrics["num_overflow_nets"] = static_cast<double>(summary.overflow_nets);
-  last_metrics["est_shorts"] = cview.total_overflow_tracks;
-  last_metrics["gr_est_shorts"] = cview.total_overflow_tracks;
-  last_metrics["gr_wirelength"] = summary.total_wirelength_um;
-  last_metrics["gr_num_vias"] = static_cast<double>(summary.total_vias);
-  last_metrics["gr_vias"] = static_cast<double>(summary.total_vias);
-  last_metrics["elapsed_ms"] = elapsed_ms;
-  last_metrics["elapsed_sec"] = elapsed_ms / 1000.0;
-  last_metrics["route_xsize"] = static_cast<double>(gx);
-  last_metrics["route_ysize"] = static_cast<double>(gy);
-
-  const double bin_pct = 100.0 * static_cast<double>(ovfl_bins) / std::max<double>(1.0, static_cast<double>(nx) * ny);
-  std::clog << "[ExactEGR-3D] inflation grid=" << gx << "x" << gy
-            << " egr_grid=" << nx << "x" << ny
-            << " ovf_tracks=" << cview.total_overflow_tracks
-            << " thresh=" << ovf_thresh
-            << " ovfl_edges=" << cview.overflow_edges
-            << " ovfl_nets=" << summary.overflow_nets
-            << " max_util=" << cview.max_util
-            << " ovfl_max=" << ovfl_max
-            << " ovfl_mean=" << (ovfl_sum / std::max<double>(1.0, static_cast<double>(nx) * ny))
-            << " ovfl_bin%=" << bin_pct
-            << " pin_hot_bins=" << pin_hot_bins
-            << " minimal=" << (minimal_congestion ? 1 : 0)
-            << " elapsed_ms=" << elapsed_ms << "\n";
-  return utilization;
-}
 
 ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
     const PlaceOptConfig& cfg, const MacroPlaceDB& placedb,
     const torch::Tensor& pin_pos, const RCModes& caps,
     const RCValues& fallback_teacher) {
-  ECC_PLACEOPT_PROFILE_SCOPE("star.refresh.exact_egr_rc");
+  ECC_PLACEOPT_PROFILE_SCOPE("star.refresh.fast_egr_rc");
   ExactEgrStarTdpCalibration out;
   auto& st = get_adapter_state(placedb);
   auto& cache = st.star_egr_cache;
-  if (!ensure_star_egr_cache(cfg, placedb, st)) return out;
+  if (!ensure_star_egr_cache(cfg, placedb, st) || !cache.session) return out;
 
   const auto t0 = std::chrono::steady_clock::now();
   const int64_t nn = placedb.num_nets();
@@ -1432,96 +1277,197 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   const auto [unscale, shift] = coordinate_transform(cfg);
   const double shx = shift[0];
   const double shy = shift[1];
-  const auto& die = cache.layout_spec.die;
-  const int64_t max_deg = std::max<int64_t>(2, static_cast<int64_t>(cfg.geometry.ignore_net_degree));
+  const int64_t max_deg = std::min<int64_t>(
+      4096, std::max<int64_t>(2, static_cast<int64_t>(cfg.geometry.ignore_net_degree)));
   const auto& drv_map = placedb.timing->net2driver_pin_map.data;
   if (static_cast<int64_t>(drv_map.size()) < nn) return out;
 
-  // 1. Build live ExactEgrDesignSpec with current GP pin coordinates
-  irt::ExactEgrDesignSpec spec = cache.layout_spec;
-  spec.nets.reserve(static_cast<size_t>(nn));
-  std::vector<int32_t> egr_to_pnet;
-  egr_to_pnet.reserve(static_cast<size_t>(nn));
-  std::vector<std::vector<int32_t>> egr_net_pids;
-  egr_net_pids.reserve(static_cast<size_t>(nn));
+  // 1. Convert live pin coordinates to DBU and identify eligible vs ignored nets.
+  std::vector<float> pin_x_f(static_cast<size_t>(np));
+  std::vector<float> pin_y_f(static_cast<size_t>(np));
+  std::vector<int32_t> pin_x_dbu(static_cast<size_t>(np));
+  std::vector<int32_t> pin_y_dbu(static_cast<size_t>(np));
+  for (int64_t pid = 0; pid < np; ++pid) {
+    const int32_t x = std::clamp<int32_t>(
+        static_cast<int32_t>(std::llround(px[pid] * unscale + shx)), cache.die_xl, cache.die_xh);
+    const int32_t y = std::clamp<int32_t>(
+        static_cast<int32_t>(std::llround(py[pid] * unscale + shy)), cache.die_yl, cache.die_yh);
+    pin_x_dbu[static_cast<size_t>(pid)] = x;
+    pin_y_dbu[static_cast<size_t>(pid)] = y;
+    pin_x_f[static_cast<size_t>(pid)] = static_cast<float>(x);
+    pin_y_f[static_cast<size_t>(pid)] = static_cast<float>(y);
+  }
 
+  std::vector<uint8_t> net_eligible(static_cast<size_t>(nn), 0);
+  std::vector<int32_t> ignored_nets;
+  ignored_nets.reserve(static_cast<size_t>(cache.clock_nets.size() + 64));
+  int64_t eligible_cnt = 0;
   for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
-    if (cache.clock_nets.count(nid)) continue;
     const int32_t beg = placedb.flat_net2pin_start_map[static_cast<size_t>(nid)];
     const int32_t end = placedb.flat_net2pin_start_map[static_cast<size_t>(nid + 1)];
     const int32_t deg = end - beg;
-    if (deg < 2 || deg > max_deg) continue;
     const int32_t drv = drv_map[static_cast<size_t>(nid)];
-    if (drv < 0 || drv >= np || placedb.pin2net_map[static_cast<size_t>(drv)] != nid) continue;
-
-    irt::ExactEgrNetSpec ns;
-    ns.net_id = static_cast<int32_t>(spec.nets.size());
-    ns.name = placedb.net_names[static_cast<size_t>(nid)];
-    ns.is_clock = false;
-    ns.pins.reserve(static_cast<size_t>(deg));
-    std::vector<int32_t> pids;
-    pids.reserve(static_cast<size_t>(deg));
-    bool ok_drv = false;
-    for (int32_t k = beg; k < end; ++k) {
-      const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
-      if (pid < 0 || pid >= np) continue;
-      irt::ExactEgrPinSpec ps;
-      ps.name = placedb.pin_names[static_cast<size_t>(pid)];
-      ps.x_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(px[pid] * unscale + shx)), die.xl, die.xh);
-      ps.y_dbu = std::clamp<int32_t>(
-          static_cast<int32_t>(std::llround(py[pid] * unscale + shy)), die.yl, die.yh);
-      ps.physical_layer = cache.pin_phys_layer[static_cast<size_t>(pid)];
-      ps.is_driver = (pid == drv);
-      if (ps.is_driver) ok_drv = true;
-      ns.pins.push_back(std::move(ps));
-      pids.push_back(pid);
+    const bool ok = !cache.clock_nets.count(nid) && deg >= 2 && deg <= max_deg &&
+                    drv >= 0 && drv < np && placedb.pin2net_map[static_cast<size_t>(drv)] == nid;
+    if (ok) {
+      net_eligible[static_cast<size_t>(nid)] = 1;
+      ++eligible_cnt;
+    } else {
+      ignored_nets.push_back(nid);
     }
-    if (!ok_drv || static_cast<int32_t>(ns.pins.size()) != deg) continue;
-    spec.nets.push_back(std::move(ns));
-    egr_to_pnet.push_back(nid);
-    egr_net_pids.push_back(std::move(pids));
   }
-  if (spec.nets.empty()) return out;
+  if (eligible_cnt == 0) return out;
 
-  // 2. Run parallel 3D ExactEgr global routing on live GP coordinates
-  std::unique_ptr<irt::ExactEgrSession> session;
-  irt::ExactEgrSummary egr_summary;
+  // 2. Run FastEGR on live pin coordinates with soft-Z detour and topology export.
+  auto pin_movable = build_fast_egr_pin_movable_mask(placedb, static_cast<int32_t>(np));
+  irt::FastEgrExternalPinNetlistInput pin_in;
+  pin_in.pin_x = pin_x_f.data();
+  pin_in.pin_y = pin_y_f.data();
+  pin_in.num_pins = static_cast<int32_t>(np);
+  pin_in.flat_net2pin = placedb.flat_net2pin_map.data();
+  pin_in.num_net2pin = static_cast<int32_t>(placedb.flat_net2pin_map.size());
+  pin_in.flat_net2pin_start = placedb.flat_net2pin_start_map.data();
+  pin_in.num_nets = static_cast<int32_t>(nn);
+  pin_in.ignored_net_ids = ignored_nets.empty() ? nullptr : ignored_nets.data();
+  pin_in.num_ignored_nets = static_cast<int32_t>(ignored_nets.size());
+  pin_in.pin_movable = pin_movable.empty() ? nullptr : pin_movable.data();
+
+  irt::FastEgrRefreshConfig rcfg;
+  rcfg.enable_soft_z = true;
+  rcfg.reset_history = true;
+  rcfg.update_history = false;
+  rcfg.return_topology = true;
+  rcfg.return_soft_l_prob = false;
+  rcfg.return_hard_l_dir = true;
+  rcfg.compute_inflation_map = false;
+
+  irt::FastEgrResult fres;
   try {
-    session = irt::ExactEgrSession::fromSpec(spec, cache.ecfg);
-    egr_summary = session->buildInitial({});
+    fres = cache.session->refresh(nullptr, nullptr, 0, nullptr, rcfg, &pin_in);
   } catch (const std::exception& ex) {
-    std::clog << "[StarTdp-ExactEGR] routing failed, falling back to Steiner: " << ex.what() << '\n';
+    std::clog << "[StarTdp-FastEGR] refresh failed, falling back to Steiner: " << ex.what() << '\n';
     return out;
   }
-  const auto cview = session->queryCongestion();
-  const auto& ginfo = session->gridInfo();
-  cache_exact_egr_congestion(st, cview, ginfo, egr_summary.routed_nets);
+
+  const auto& sgrid = cache.session->get_grid();
+  cache_fast_egr_congestion(st, fres, sgrid, eligible_cnt);
 
   const auto& gr_rc = cache.gr_rc;
   const int32_t nl = static_cast<int32_t>(gr_rc.layer_names.size());
-  const double dbu = std::max(1.0, static_cast<double>(spec.micron_dbu));
+  const double dbu = std::max(1.0, static_cast<double>(cache.micron_dbu));
+  const int32_t h_layer = cache.pref_h_layer;
+  const int32_t v_layer = cache.pref_v_layer;
+  const double def_rx = gr_rc.resistance_per_um[static_cast<size_t>(h_layer)];
+  const double def_cx = gr_rc.capacitance_per_um[static_cast<size_t>(h_layer)];
+  const double def_ry = gr_rc.resistance_per_um[static_cast<size_t>(v_layer)];
+  const double def_cy = gr_rc.capacitance_per_um[static_cast<size_t>(v_layer)];
 
-  // Default H/V layer RC fallback (bottom active H and V layers)
-  double def_rx = placedb.r_unit, def_cx = placedb.c_unit;
-  double def_ry = placedb.r_unit, def_cy = placedb.c_unit;
-  for (int32_t l = cache.bot_active_layer; l <= cache.top_active_layer; ++l) {
-    if (cache.layout_spec.layers[static_cast<size_t>(l)].horizontal) {
-      def_rx = gr_rc.resistance_per_um[static_cast<size_t>(l)];
-      def_cx = gr_rc.capacitance_per_um[static_cast<size_t>(l)];
-      break;
+  // 3. Populate CapTable3DModel utilization grid directly from FastEGR H/V bin utilization.
+  const int32_t gnx = sgrid.nx;
+  const int32_t gny = sgrid.ny;
+  const size_t nbins = static_cast<size_t>(std::max(0, gnx)) * static_cast<size_t>(std::max(0, gny));
+  const bool has_cong_grid =
+      (gnx > 0 && gny > 0 && sgrid.x_edges.size() == static_cast<size_t>(gnx + 1) &&
+       sgrid.y_edges.size() == static_cast<size_t>(gny + 1) &&
+       fres.raw_capacity_h.size() == nbins && fres.raw_capacity_v.size() == nbins &&
+       fres.wire_demand_h.size() == nbins && fres.wire_demand_v.size() == nbins);
+  std::vector<int32_t> gx_edges_dbu, gy_edges_dbu;
+  std::vector<float> util_h_xy, util_v_xy;
+  if (has_cong_grid) {
+    gx_edges_dbu.resize(static_cast<size_t>(gnx + 1));
+    gy_edges_dbu.resize(static_cast<size_t>(gny + 1));
+    for (int32_t i = 0; i <= gnx; ++i) gx_edges_dbu[static_cast<size_t>(i)] = static_cast<int32_t>(std::llround(sgrid.x_edges[static_cast<size_t>(i)]));
+    for (int32_t i = 0; i <= gny; ++i) gy_edges_dbu[static_cast<size_t>(i)] = static_cast<int32_t>(std::llround(sgrid.y_edges[static_cast<size_t>(i)]));
+    util_h_xy.assign(nbins, 0.0f);
+    util_v_xy.assign(nbins, 0.0f);
+    for (size_t i = 0; i < nbins; ++i) {
+      const float ch = fres.raw_capacity_h[i];
+      if (ch > 1e-6f) {
+        const float fh = i < fres.fix_usage_h.size() ? fres.fix_usage_h[i] : 0.0f;
+        const float mh = i < fres.mov_usage_h.size() ? fres.mov_usage_h[i] : 0.0f;
+        const float vh = i < fres.via_demand_h.size() ? fres.via_demand_h[i] : 0.0f;
+        util_h_xy[i] = std::clamp((fh + mh + fres.wire_demand_h[i] + vh) / ch, 0.0f, 1.5f);
+      }
+      const float cv = fres.raw_capacity_v[i];
+      if (cv > 1e-6f) {
+        const float fv = i < fres.fix_usage_v.size() ? fres.fix_usage_v[i] : 0.0f;
+        const float mv = i < fres.mov_usage_v.size() ? fres.mov_usage_v[i] : 0.0f;
+        const float vv = i < fres.via_demand_v.size() ? fres.via_demand_v[i] : 0.0f;
+        util_v_xy[i] = std::clamp((fv + mv + fres.wire_demand_v[i] + vv) / cv, 0.0f, 1.5f);
+      }
     }
   }
-  for (int32_t l = cache.bot_active_layer; l <= cache.top_active_layer; ++l) {
-    if (!cache.layout_spec.layers[static_cast<size_t>(l)].horizontal) {
-      def_ry = gr_rc.resistance_per_um[static_cast<size_t>(l)];
-      def_cy = gr_rc.capacitance_per_um[static_cast<size_t>(l)];
-      break;
+
+  const bool use_captbl_m3 = !cache.inputs.gr_setup_use_lef_rc && cache.captbl_model.isLoaded() &&
+                             has_cong_grid && nl > 0;
+  if (use_captbl_m3) {
+    parasitics::Grid3DUtil ugrid;
+    ugrid.num_layers = nl;
+    ugrid.nx = gnx;
+    ugrid.ny = gny;
+    ugrid.x_edges_dbu = gx_edges_dbu;
+    ugrid.y_edges_dbu = gy_edges_dbu;
+    ugrid.util.assign(static_cast<size_t>(nl) * nbins, 0.0f);
+    for (int32_t fl = 0; fl < nl; ++fl) {
+      const auto& src = cache.layers[static_cast<size_t>(fl)].horizontal ? util_h_xy : util_v_xy;
+      float* dst = ugrid.util.data() + static_cast<size_t>(fl) * nbins;
+      for (int32_t bx = 0; bx < gnx; ++bx) {
+        for (int32_t by = 0; by < gny; ++by) {
+          dst[static_cast<size_t>(by) * static_cast<size_t>(gnx) + static_cast<size_t>(bx)] =
+              src[static_cast<size_t>(bx) * static_cast<size_t>(gny) + static_cast<size_t>(by)];
+        }
+      }
+    }
+    cache.captbl_model.updateUtilizationGrid(ugrid);
+  }
+
+  auto congestion_cap_mult = [&](bool horiz, int32_t mx_dbu, int32_t my_dbu) -> double {
+    if (cache.inputs.gr_setup_use_lef_rc || !has_cong_grid) return 1.0;
+    const int32_t bx = coord_to_gcell(gx_edges_dbu, mx_dbu);
+    const int32_t by = coord_to_gcell(gy_edges_dbu, my_dbu);
+    const float u = (horiz ? util_h_xy : util_v_xy)[static_cast<size_t>(bx) * static_cast<size_t>(gny) + static_cast<size_t>(by)];
+    if (u <= 0.80f) return 1.0;
+    return 1.0 + std::min(0.45, 0.35 * (static_cast<double>(u) - 0.80));
+  };
+
+  // 4. Index FastEGR edges per net and Z-detour segment spans per edge in O(E + Z).
+  const int32_t num_fe_edges = static_cast<int32_t>(fres.edge_net_id.size());
+  std::vector<int32_t> net_edge_count(static_cast<size_t>(nn), 0);
+  for (int32_t e = 0; e < num_fe_edges; ++e) {
+    const int32_t nid = fres.edge_net_id[static_cast<size_t>(e)];
+    if (nid >= 0 && nid < nn && net_eligible[static_cast<size_t>(nid)]) {
+      ++net_edge_count[static_cast<size_t>(nid)];
+    }
+  }
+  std::vector<int32_t> net_edge_start(static_cast<size_t>(nn + 1), 0);
+  for (int64_t nid = 0; nid < nn; ++nid) {
+    net_edge_start[static_cast<size_t>(nid + 1)] =
+        net_edge_start[static_cast<size_t>(nid)] + net_edge_count[static_cast<size_t>(nid)];
+  }
+  std::vector<int32_t> net_edge_cursor = net_edge_start;
+  std::vector<int32_t> net_edge_ids(static_cast<size_t>(net_edge_start.back()));
+  for (int32_t e = 0; e < num_fe_edges; ++e) {
+    const int32_t nid = fres.edge_net_id[static_cast<size_t>(e)];
+    if (nid >= 0 && nid < nn && net_eligible[static_cast<size_t>(nid)]) {
+      net_edge_ids[static_cast<size_t>(net_edge_cursor[static_cast<size_t>(nid)]++)] = e;
     }
   }
 
-  // 3. Simultaneously pack XplaceTimingRoutePack (for exact 3D teacher RCValues) and
-  //    SteinerSegmentRcCalibration (for per-segment CoalescedSteiner coefficients).
+  std::unordered_map<int32_t, std::pair<int32_t, int32_t>> z_seg_spans;
+  if (!fres.z_seg_edge_idx.empty()) {
+    z_seg_spans.reserve(fres.z_edge_indices.size() * 2 + 1);
+    const int32_t nz = static_cast<int32_t>(fres.z_seg_edge_idx.size());
+    int32_t i = 0;
+    while (i < nz) {
+      const int32_t eidx = fres.z_seg_edge_idx[static_cast<size_t>(i)];
+      int32_t j = i + 1;
+      while (j < nz && fres.z_seg_edge_idx[static_cast<size_t>(j)] == eidx) ++j;
+      z_seg_spans.emplace(eidx, std::make_pair(i, j));
+      i = j;
+    }
+  }
+
+  // 5. Pack XplaceTimingRoutePack & SteinerSegmentRcCalibration directly from FastEGR topology.
   XplaceTimingRoutePack pack;
   pack.dbu_per_micron = dbu;
   pack.layer_names = gr_rc.layer_names;
@@ -1558,8 +1504,8 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   cal.max_c_bound = cache.max_c_bound;
   {
     const double ovf_thresh =
-        std::max(50.0, 0.005 * static_cast<double>(std::max<int32_t>(0, egr_summary.routed_nets)));
-    cal.egr_congestion_ratio = cview.total_overflow_tracks / ovf_thresh;
+        std::max(50.0, 0.005 * static_cast<double>(std::max<int64_t>(0, eligible_cnt)));
+    cal.egr_congestion_ratio = fres.est_shorts / ovf_thresh;
   }
   cal.net_valid.assign(static_cast<size_t>(nn), 0);
   cal.net_r_x.assign(static_cast<size_t>(nn), def_rx);
@@ -1572,213 +1518,336 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
   std::vector<std::vector<SteinerSegmentRcCalibration::WireSeg>> per_net_segs(static_cast<size_t>(nn));
   int64_t routed_cnt = 0;
 
-  // Map full layer index -> cview.layers index for congestion-coupled capacitance scaling
-  std::vector<int32_t> layer_to_cview_idx(static_cast<size_t>(std::max<int32_t>(nl, 0)), -1);
-  for (size_t ci = 0; ci < cview.layers.size(); ++ci) {
-    const int32_t fl = cview.layers[ci].full_layer_idx;
-    if (fl >= 0 && fl < nl) layer_to_cview_idx[static_cast<size_t>(fl)] = static_cast<int32_t>(ci);
-  }
-  const bool has_cong_grid = (ginfo.x_edges.size() >= 2 && ginfo.y_edges.size() >= 2);
-  // Feed live ExactEgr 3D edge utilization directly into CapTable3DModel when loaded,
-  // bypassing the legacy LEF congestion_cap_mult heuristic to guarantee zero double-counting.
-  const bool use_captbl_m3 = !cache.inputs.gr_setup_use_lef_rc && cache.captbl_model.isLoaded() &&
-                             has_cong_grid && cview.nx > 0 && cview.ny > 0 && nl > 0;
-  if (use_captbl_m3) {
-    parasitics::Grid3DUtil ugrid;
-    ugrid.num_layers = nl;
-    ugrid.nx = cview.nx;
-    ugrid.ny = cview.ny;
-    ugrid.x_edges_dbu = ginfo.x_edges;
-    ugrid.y_edges_dbu = ginfo.y_edges;
-    const size_t plane = static_cast<size_t>(cview.ny) * static_cast<size_t>(cview.nx);
-    ugrid.util.assign(static_cast<size_t>(nl) * plane, 0.0f);
-    for (int32_t fl = 0; fl < nl; ++fl) {
-      const int32_t ci = layer_to_cview_idx[static_cast<size_t>(fl)];
-      if (ci < 0) continue;
-      const auto& lv = cview.layers[static_cast<size_t>(ci)];
-      if (lv.dim_x <= 0 || lv.dim_y <= 0 || lv.util.empty()) continue;
-      float* dst = ugrid.util.data() + static_cast<size_t>(fl) * plane;
-      for (int32_t gy = 0; gy < cview.ny; ++gy) {
-        for (int32_t gx = 0; gx < cview.nx; ++gx) {
-          if (lv.horizontal) {
-            // H edges live between gx and gx+1 (dim_x == nx - 1): average incident left/right edges.
-            const int32_t ey = std::clamp(gy, 0, lv.dim_y - 1);
-            float sum = 0.0f;
-            int cnt = 0;
-            if (gx - 1 >= 0 && gx - 1 < lv.dim_x) {
-              sum += lv.util[static_cast<size_t>(ey) * static_cast<size_t>(lv.dim_x) +
-                             static_cast<size_t>(gx - 1)];
-              ++cnt;
-            }
-            if (gx < lv.dim_x) {
-              sum += lv.util[static_cast<size_t>(ey) * static_cast<size_t>(lv.dim_x) +
-                             static_cast<size_t>(gx)];
-              ++cnt;
-            }
-            dst[static_cast<size_t>(gy) * static_cast<size_t>(cview.nx) + static_cast<size_t>(gx)] =
-                (cnt > 0) ? (sum / static_cast<float>(cnt)) : 0.0f;
-          } else {
-            // V edges live between gy and gy+1 (dim_y == ny - 1): average incident bot/top edges.
-            const int32_t ex = std::clamp(gx, 0, lv.dim_x - 1);
-            float sum = 0.0f;
-            int cnt = 0;
-            if (gy - 1 >= 0 && gy - 1 < lv.dim_y) {
-              sum += lv.util[static_cast<size_t>(gy - 1) * static_cast<size_t>(lv.dim_x) +
-                             static_cast<size_t>(ex)];
-              ++cnt;
-            }
-            if (gy < lv.dim_y) {
-              sum += lv.util[static_cast<size_t>(gy) * static_cast<size_t>(lv.dim_x) +
-                             static_cast<size_t>(ex)];
-              ++cnt;
-            }
-            dst[static_cast<size_t>(gy) * static_cast<size_t>(cview.nx) + static_cast<size_t>(gx)] =
-                (cnt > 0) ? (sum / static_cast<float>(cnt)) : 0.0f;
-          }
-        }
+  const int32_t num_fe_verts = static_cast<int32_t>(fres.steiner_x.size());
+  const bool has_hard_l = (fres.hard_l_dir.size() == static_cast<size_t>(num_fe_edges));
+
+  std::vector<LocalVertexKey> lverts;
+  std::unordered_map<LocalVertexKey, int32_t, LocalVertexKeyHash> vmap;
+  std::unordered_map<LocalXyKey, int32_t, LocalXyKeyHash> xy_any_vert;
+  std::vector<std::tuple<int32_t, int32_t, int32_t>> ledges;
+  std::unordered_set<uint64_t> edge_dedup;
+
+  for (int32_t nid = 0; nid < static_cast<int32_t>(nn); ++nid) {
+    if (!net_eligible[static_cast<size_t>(nid)]) continue;
+    const int32_t pbeg = placedb.flat_net2pin_start_map[static_cast<size_t>(nid)];
+    const int32_t pend = placedb.flat_net2pin_start_map[static_cast<size_t>(nid + 1)];
+    const int32_t drv = drv_map[static_cast<size_t>(nid)];
+
+    lverts.clear();
+    vmap.clear();
+    xy_any_vert.clear();
+    ledges.clear();
+    edge_dedup.clear();
+
+    auto get_vert = [&](int32_t x, int32_t y, int32_t layer) -> int32_t {
+      LocalVertexKey k{x, y, layer};
+      auto it = vmap.find(k);
+      if (it != vmap.end()) return it->second;
+      const int32_t id = static_cast<int32_t>(lverts.size());
+      vmap.emplace(k, id);
+      lverts.push_back(k);
+      xy_any_vert.try_emplace(LocalXyKey{x, y}, id);
+      return id;
+    };
+    auto add_edge = [&](int32_t u, int32_t v, int32_t kind) {
+      if (u == v) return;
+      const int32_t a = std::min(u, v);
+      const int32_t b = std::max(u, v);
+      const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 33) |
+                           (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 1) |
+                           static_cast<uint64_t>(kind & 1);
+      if (edge_dedup.insert(key).second) {
+        ledges.emplace_back(u, v, kind);
       }
-    }
-    cache.captbl_model.updateUtilizationGrid(ugrid);
-  }
-  auto congestion_cap_mult = [&](int32_t full_layer, int32_t mx_dbu, int32_t my_dbu) -> double {
-    if (cache.inputs.gr_setup_use_lef_rc || !has_cong_grid || full_layer < 0 || full_layer >= nl) return 1.0;
-    const int32_t ci = layer_to_cview_idx[static_cast<size_t>(full_layer)];
-    if (ci < 0) return 1.0;
-    const auto& lv = cview.layers[static_cast<size_t>(ci)];
-    if (lv.dim_x <= 0 || lv.dim_y <= 0 || lv.util.empty()) return 1.0;
-    const int32_t gx_e = std::clamp<int32_t>(coord_to_gcell(ginfo.x_edges, mx_dbu), 0, lv.dim_x - 1);
-    const int32_t gy_e = std::clamp<int32_t>(coord_to_gcell(ginfo.y_edges, my_dbu), 0, lv.dim_y - 1);
-    const float u = lv.util[static_cast<size_t>(gy_e) * static_cast<size_t>(lv.dim_x) + static_cast<size_t>(gx_e)];
-    if (u <= 0.80f) return 1.0;
-    return 1.0 + std::min(0.45, 0.35 * (static_cast<double>(u) - 0.80));
-  };
-
-  const int32_t num_egr_nets = static_cast<int32_t>(spec.nets.size());
-  for (int32_t eid = 0; eid < num_egr_nets; ++eid) {
-    const int32_t nid = egr_to_pnet[static_cast<size_t>(eid)];
-    const auto view = session->getNetRoute(eid);
-    if (view.status != irt::ExactEgrNetStatus::kRouted || view.num_vertices <= 0 ||
-        view.vertices == nullptr || view.pins.size() != egr_net_pids[static_cast<size_t>(eid)].size()) {
-      continue;
-    }
-
-    // Validate all pin attachments & edges before committing net to pack
-    bool valid_net = true;
-    int drv_seen = 0;
-    for (const auto& vp : view.pins) {
-      if (vp.vertex_idx < 0 || vp.vertex_idx >= view.num_vertices ||
-          vp.physical_layer < 0 || vp.physical_layer >= nl) {
-        valid_net = false;
-        break;
+    };
+    auto add_via_stack = [&](int32_t x, int32_t y, int32_t l1, int32_t l2) {
+      if (l1 == l2) return;
+      const int32_t lo = std::min(l1, l2);
+      const int32_t hi = std::max(l1, l2);
+      for (int32_t l = lo; l < hi; ++l) {
+        add_edge(get_vert(x, y, l), get_vert(x, y, l + 1), 1);
       }
-      const int32_t acc_l = static_cast<int32_t>(view.vertices[vp.vertex_idx].layer);
-      if (acc_l < 0 || acc_l >= nl) { valid_net = false; break; }
-      if (vp.is_driver) ++drv_seen;
-    }
-    if (!valid_net || drv_seen != 1) continue;
+    };
 
-    // Collect valid edges & segment RC stats
-    std::vector<std::tuple<int32_t, int32_t, int32_t>> good_edges;
-    good_edges.reserve(static_cast<size_t>(std::max(0, view.num_edges)));
     double sum_lx = 0.0, sum_rx = 0.0, sum_cx = 0.0;
     double sum_ly = 0.0, sum_ry = 0.0, sum_cy = 0.0;
     auto& nsegs = per_net_segs[static_cast<size_t>(nid)];
 
-    for (int32_t i = 0; i < view.num_edges; ++i) {
-      const auto& ed = view.edges[i];
-      if (ed.from < 0 || ed.from >= view.num_vertices ||
-          ed.to < 0 || ed.to >= view.num_vertices || ed.from == ed.to) {
-        continue;
-      }
-      const auto& a = view.vertices[ed.from];
-      const auto& b = view.vertices[ed.to];
-      if (ed.kind == 0) {
-        if (a.layer != b.layer || a.layer < 0 || a.layer >= nl) continue;
-        const int32_t dx = std::abs(a.x_dbu - b.x_dbu);
-        const int32_t dy = std::abs(a.y_dbu - b.y_dbu);
-        if ((dx > 0 && dy > 0) || (dx == 0 && dy == 0)) continue;
-        good_edges.emplace_back(ed.from, ed.to, 0);
-        const double len_um = static_cast<double>(dx + dy) / dbu;
-        const double rl = gr_rc.resistance_per_um[static_cast<size_t>(a.layer)];
-        const double cl_base = gr_rc.capacitance_per_um[static_cast<size_t>(a.layer)];
-        const double candidate_c =
+    auto add_ortho_seg = [&](int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+      if (x1 == x2 && y1 == y2) return;
+      if (y1 == y2) {
+        const int32_t u = get_vert(x1, y1, h_layer);
+        const int32_t v = get_vert(x2, y2, h_layer);
+        add_edge(u, v, 0);
+        const double len_um = std::abs(static_cast<double>(x2) - x1) / dbu;
+        const double rl = def_rx;
+        const double cand_c =
             use_captbl_m3
-                ? ((cache.captbl_model.segmentCapF(static_cast<int32_t>(a.layer), a.x_dbu, a.y_dbu,
-                                                   b.x_dbu, b.y_dbu, dbu, /*is_clock=*/false) *
-                    1e12) /
+                ? ((cache.captbl_model.segmentCapF(h_layer, x1, y1, x2, y2, dbu, false) * 1e12) /
                    std::max(len_um, 1e-9))
-                : (cl_base * congestion_cap_mult(
-                                 static_cast<int32_t>(a.layer),
-                                 static_cast<int32_t>((static_cast<int64_t>(a.x_dbu) + b.x_dbu) / 2),
-                                 static_cast<int32_t>((static_cast<int64_t>(a.y_dbu) + b.y_dbu) / 2)));
-        const double cl = std::isfinite(candidate_c) && candidate_c > 0.0 ? candidate_c : cl_base;
+                : (def_cx * congestion_cap_mult(
+                                true,
+                                static_cast<int32_t>((static_cast<int64_t>(x1) + x2) / 2), y1));
+        const double cl = std::isfinite(cand_c) && cand_c > 0.0 ? cand_c : def_cx;
         if (use_captbl_m3) {
           cal.min_c_bound = std::min(cal.min_c_bound, cl);
           cal.max_c_bound = std::max(cal.max_c_bound, cl);
         }
-        if (dx > 0) {
-          sum_lx += len_um; sum_rx += rl * len_um; sum_cx += cl * len_um;
-          nsegs.push_back({a.x_dbu, a.y_dbu, b.x_dbu, b.y_dbu, 1,
-                           static_cast<float>(rl), static_cast<float>(cl)});
+        sum_lx += len_um; sum_rx += rl * len_um; sum_cx += cl * len_um;
+        nsegs.push_back({x1, y1, x2, y2, 1, static_cast<float>(rl), static_cast<float>(cl)});
+      } else if (x1 == x2) {
+        const int32_t u = get_vert(x1, y1, v_layer);
+        const int32_t v = get_vert(x2, y2, v_layer);
+        add_edge(u, v, 0);
+        const double len_um = std::abs(static_cast<double>(y2) - y1) / dbu;
+        const double rl = def_ry;
+        const double cand_c =
+            use_captbl_m3
+                ? ((cache.captbl_model.segmentCapF(v_layer, x1, y1, x2, y2, dbu, false) * 1e12) /
+                   std::max(len_um, 1e-9))
+                : (def_cy * congestion_cap_mult(
+                                false, x1,
+                                static_cast<int32_t>((static_cast<int64_t>(y1) + y2) / 2)));
+        const double cl = std::isfinite(cand_c) && cand_c > 0.0 ? cand_c : def_cy;
+        if (use_captbl_m3) {
+          cal.min_c_bound = std::min(cal.min_c_bound, cl);
+          cal.max_c_bound = std::max(cal.max_c_bound, cl);
+        }
+        sum_ly += len_um; sum_ry += rl * len_um; sum_cy += cl * len_um;
+        nsegs.push_back({x1, y1, x2, y2, 0, static_cast<float>(rl), static_cast<float>(cl)});
+      } else {
+        // Orthogonal L fallback
+        const int32_t mx = x2, my = y1;
+        add_edge(get_vert(x1, y1, h_layer), get_vert(mx, my, h_layer), 0);
+        add_via_stack(mx, my, h_layer, v_layer);
+        add_edge(get_vert(mx, my, v_layer), get_vert(x2, y2, v_layer), 0);
+      }
+    };
+
+    auto add_l_route = [&](int32_t x1, int32_t y1, int32_t x2, int32_t y2, bool h_first) {
+      if (x1 == x2 && y1 == y2) return;
+      if (y1 == y2 || x1 == x2) {
+        add_ortho_seg(x1, y1, x2, y2);
+        return;
+      }
+      if (h_first) {
+        add_ortho_seg(x1, y1, x2, y1);
+        add_via_stack(x2, y1, h_layer, v_layer);
+        add_ortho_seg(x2, y1, x2, y2);
+      } else {
+        add_ortho_seg(x1, y1, x1, y2);
+        add_via_stack(x1, y2, h_layer, v_layer);
+        add_ortho_seg(x1, y2, x2, y2);
+      }
+    };
+
+    const int32_t ebeg = net_edge_start[static_cast<size_t>(nid)];
+    const int32_t eend = net_edge_start[static_cast<size_t>(nid + 1)];
+    for (int32_t ei = ebeg; ei < eend; ++ei) {
+      const int32_t e = net_edge_ids[static_cast<size_t>(ei)];
+      const int32_t u = fres.edge_from[static_cast<size_t>(e)];
+      const int32_t v = fres.edge_to[static_cast<size_t>(e)];
+      if (u < 0 || u >= num_fe_verts || v < 0 || v >= num_fe_verts) continue;
+      const int32_t ux = static_cast<int32_t>(std::llround(fres.steiner_x[static_cast<size_t>(u)]));
+      const int32_t uy = static_cast<int32_t>(std::llround(fres.steiner_y[static_cast<size_t>(u)]));
+      const int32_t vx = static_cast<int32_t>(std::llround(fres.steiner_x[static_cast<size_t>(v)]));
+      const int32_t vy = static_cast<int32_t>(std::llround(fres.steiner_y[static_cast<size_t>(v)]));
+      auto zit = z_seg_spans.find(e);
+      if (zit != z_seg_spans.end()) {
+        const auto [zb, ze] = zit->second;
+        int32_t cur_x = ux, cur_y = uy;
+        for (int32_t s = zb; s < ze; ++s) {
+          const int32_t sx1 = static_cast<int32_t>(std::llround(fres.z_seg_x1[static_cast<size_t>(s)]));
+          const int32_t sy1 = static_cast<int32_t>(std::llround(fres.z_seg_y1[static_cast<size_t>(s)]));
+          const int32_t sx2 = static_cast<int32_t>(std::llround(fres.z_seg_x2[static_cast<size_t>(s)]));
+          const int32_t sy2 = static_cast<int32_t>(std::llround(fres.z_seg_y2[static_cast<size_t>(s)]));
+          if (sx1 != cur_x || sy1 != cur_y) add_l_route(cur_x, cur_y, sx1, sy1, true);
+          add_l_route(sx1, sy1, sx2, sy2, true);
+          cur_x = sx2;
+          cur_y = sy2;
+        }
+        if (cur_x != vx || cur_y != vy) add_l_route(cur_x, cur_y, vx, vy, true);
+      } else {
+        const bool h_first = !has_hard_l || (fres.hard_l_dir[static_cast<size_t>(e)] != irt::kFastEgrDirVFirst);
+        add_l_route(ux, uy, vx, vy, h_first);
+      }
+    }
+
+    // Bridge H/V layers at any shared (x, y) junction
+    if (h_layer != v_layer && !lverts.empty()) {
+      const size_t n_base = lverts.size();
+      for (size_t vi = 0; vi < n_base; ++vi) {
+        const auto kv = lverts[vi];
+        if (kv.layer == h_layer && vmap.count(LocalVertexKey{kv.x, kv.y, v_layer})) {
+          add_via_stack(kv.x, kv.y, h_layer, v_layer);
+        }
+      }
+    }
+
+    // Attach all pins of this net
+    std::vector<int32_t> net_pin_verts;
+    net_pin_verts.reserve(static_cast<size_t>(pend - pbeg));
+    if (ledges.empty()) {
+      const int32_t x0 = pin_x_dbu[static_cast<size_t>(drv)];
+      const int32_t y0 = pin_y_dbu[static_cast<size_t>(drv)];
+      bool all_same = true;
+      for (int32_t k = pbeg; k < pend; ++k) {
+        const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
+        if (pin_x_dbu[static_cast<size_t>(pid)] != x0 || pin_y_dbu[static_cast<size_t>(pid)] != y0) {
+          all_same = false;
+          break;
+        }
+      }
+      if (all_same) {
+        const int32_t v0 = get_vert(x0, y0, h_layer);
+        net_pin_verts.assign(static_cast<size_t>(pend - pbeg), v0);
+      } else {
+        // Fallback star from driver when FastEGR produced no edges for non-coincident net
+        for (int32_t k = pbeg; k < pend; ++k) {
+          const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
+          if (pid != drv) {
+            add_l_route(x0, y0, pin_x_dbu[static_cast<size_t>(pid)],
+                        pin_y_dbu[static_cast<size_t>(pid)], true);
+          }
+        }
+        if (h_layer != v_layer) {
+          const size_t nb = lverts.size();
+          for (size_t vi = 0; vi < nb; ++vi) {
+            const auto kv = lverts[vi];
+            if (kv.layer == h_layer && vmap.count(LocalVertexKey{kv.x, kv.y, v_layer})) {
+              add_via_stack(kv.x, kv.y, h_layer, v_layer);
+            }
+          }
+        }
+      }
+    }
+
+    if (net_pin_verts.empty()) {
+      for (int32_t k = pbeg; k < pend; ++k) {
+        const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
+        const int32_t px_i = pin_x_dbu[static_cast<size_t>(pid)];
+        const int32_t py_i = pin_y_dbu[static_cast<size_t>(pid)];
+        auto it = xy_any_vert.find(LocalXyKey{px_i, py_i});
+        if (it != xy_any_vert.end()) {
+          net_pin_verts.push_back(it->second);
+        } else if (!lverts.empty()) {
+          // Attach to nearest existing vertex via clean L-stub
+          int32_t best_v = 0;
+          int64_t best_d = std::numeric_limits<int64_t>::max();
+          for (size_t vi = 0; vi < lverts.size(); ++vi) {
+            const int64_t d = std::abs(static_cast<int64_t>(lverts[vi].x) - px_i) +
+                              std::abs(static_cast<int64_t>(lverts[vi].y) - py_i);
+            if (d < best_d) { best_d = d; best_v = static_cast<int32_t>(vi); }
+          }
+          const auto bv = lverts[static_cast<size_t>(best_v)];
+          add_l_route(px_i, py_i, bv.x, bv.y, true);
+          if (h_layer != v_layer) {
+            add_via_stack(bv.x, bv.y, h_layer, v_layer);
+            add_via_stack(px_i, py_i, h_layer, v_layer);
+          }
+          auto it2 = xy_any_vert.find(LocalXyKey{px_i, py_i});
+          net_pin_verts.push_back(it2 != xy_any_vert.end() ? it2->second : best_v);
         } else {
-          sum_ly += len_um; sum_ry += rl * len_um; sum_cy += cl * len_um;
-          nsegs.push_back({a.x_dbu, a.y_dbu, b.x_dbu, b.y_dbu, 0,
-                           static_cast<float>(rl), static_cast<float>(cl)});
+          net_pin_verts.push_back(get_vert(px_i, py_i, h_layer));
         }
-      } else if (ed.kind == 1) {
-        if (a.x_dbu != b.x_dbu || a.y_dbu != b.y_dbu || std::abs(int(a.layer) - int(b.layer)) != 1) {
-          continue;
+      }
+    }
+
+    if (lverts.empty() || static_cast<int32_t>(net_pin_verts.size()) != (pend - pbeg)) {
+      nsegs.clear();
+      continue;
+    }
+
+    // Ensure full graph connectivity across all local vertices before committing to pack
+    if (!ledges.empty() && lverts.size() > 1) {
+      std::vector<std::vector<int32_t>> adj(lverts.size());
+      for (const auto& [u, v, _] : ledges) {
+        adj[static_cast<size_t>(u)].push_back(v);
+        adj[static_cast<size_t>(v)].push_back(u);
+      }
+      std::vector<uint8_t> vis(lverts.size(), 0);
+      std::vector<int32_t> q;
+      q.reserve(lverts.size());
+      auto bfs = [&](int32_t start) {
+        vis[static_cast<size_t>(start)] = 1;
+        q.push_back(start);
+        for (size_t head = 0; head < q.size(); ++head) {
+          for (int32_t nb : adj[static_cast<size_t>(q[head])]) {
+            if (!vis[static_cast<size_t>(nb)]) {
+              vis[static_cast<size_t>(nb)] = 1;
+              q.push_back(nb);
+            }
+          }
         }
-        good_edges.emplace_back(ed.from, ed.to, 1);
+      };
+      bfs(net_pin_verts[0]);
+      if (q.size() < lverts.size()) {
+        // Connect any disconnected vertex directly to nearest visited vertex
+        for (size_t vi = 0; vi < lverts.size(); ++vi) {
+          if (vis[vi]) continue;
+          int32_t best_u = q[0];
+          int64_t best_d = std::numeric_limits<int64_t>::max();
+          for (int32_t u : q) {
+            const int64_t d = std::abs(static_cast<int64_t>(lverts[static_cast<size_t>(u)].x) - lverts[vi].x) +
+                              std::abs(static_cast<int64_t>(lverts[static_cast<size_t>(u)].y) - lverts[vi].y);
+            if (d < best_d) { best_d = d; best_u = u; }
+          }
+          const auto a = lverts[static_cast<size_t>(best_u)];
+          const auto b = lverts[vi];
+          const size_t before_v = lverts.size();
+          const size_t before_e = ledges.size();
+          add_l_route(a.x, a.y, b.x, b.y, true);
+          if (h_layer != v_layer) {
+            add_via_stack(a.x, a.y, h_layer, v_layer);
+            add_via_stack(b.x, b.y, h_layer, v_layer);
+          }
+          if (lverts.size() > before_v) {
+            adj.resize(lverts.size());
+            vis.resize(lverts.size(), 0);
+          }
+          for (size_t ei = before_e; ei < ledges.size(); ++ei) {
+            const auto [eu, ev, _] = ledges[ei];
+            adj[static_cast<size_t>(eu)].push_back(ev);
+            adj[static_cast<size_t>(ev)].push_back(eu);
+          }
+          bfs(static_cast<int32_t>(vi));
+        }
       }
     }
 
     const int32_t pack_nid = static_cast<int32_t>(pack.net_names.size());
     const int32_t v_base = static_cast<int32_t>(pack.vertex_net.size());
-    if (good_edges.empty() && view.num_vertices > 1) {
-      // Check coincident single-gcell invariant required by prepare_gr_snapshot status==1
-      bool same_xy = true;
-      for (int32_t vi = 1; vi < view.num_vertices; ++vi) {
-        if (view.vertices[vi].x_dbu != view.vertices[0].x_dbu ||
-            view.vertices[vi].y_dbu != view.vertices[0].y_dbu) {
-          same_xy = false;
-          break;
-        }
-      }
-      if (!same_xy) { nsegs.clear(); continue; }
-    }
-
     pack.net_names.push_back(placedb.net_names[static_cast<size_t>(nid)]);
-    pack.net_status.push_back(good_edges.empty() ? 1 : 0);
-    for (int32_t vi = 0; vi < view.num_vertices; ++vi) {
-      const auto& v = view.vertices[vi];
+    pack.net_status.push_back(ledges.empty() ? 1 : 0);
+    for (const auto& lv : lverts) {
       pack.vertex_net.push_back(pack_nid);
-      pack.vertex_layer.push_back(static_cast<int32_t>(v.layer));
-      pack.vertex_x_dbu.push_back(v.x_dbu);
-      pack.vertex_y_dbu.push_back(v.y_dbu);
+      pack.vertex_layer.push_back(lv.layer);
+      pack.vertex_x_dbu.push_back(lv.x);
+      pack.vertex_y_dbu.push_back(lv.y);
     }
     pack.net_vertex_start.push_back(static_cast<int32_t>(pack.vertex_net.size()));
 
-    for (const auto& [u, v, k] : good_edges) {
+    for (const auto& [u, v, k] : ledges) {
       pack.edge_from.push_back(v_base + u);
       pack.edge_to.push_back(v_base + v);
       pack.edge_kind.push_back(k);
     }
     pack.net_edge_start.push_back(static_cast<int32_t>(pack.edge_from.size()));
 
-    for (const auto& vp : view.pins) {
-      pack.pin_names.push_back(vp.name);
+    for (int32_t k = pbeg; k < pend; ++k) {
+      const int32_t pid = placedb.flat_net2pin_map[static_cast<size_t>(k)];
+      const int32_t pvi = net_pin_verts[static_cast<size_t>(k - pbeg)];
+      pack.pin_names.push_back(placedb.pin_names[static_cast<size_t>(pid)]);
       pack.pin_net.push_back(pack_nid);
-      pack.pin_vertex.push_back(v_base + vp.vertex_idx);
-      pack.pin_is_driver.push_back(vp.is_driver ? 1 : 0);
-      pack.pin_access_layer.push_back(static_cast<int32_t>(view.vertices[vp.vertex_idx].layer));
-      pack.pin_physical_layer.push_back(static_cast<int32_t>(vp.physical_layer));
-      pack.pin_x_dbu.push_back(vp.x_dbu);
-      pack.pin_y_dbu.push_back(vp.y_dbu);
+      pack.pin_vertex.push_back(v_base + pvi);
+      pack.pin_is_driver.push_back(pid == drv ? 1 : 0);
+      pack.pin_access_layer.push_back(lverts[static_cast<size_t>(pvi)].layer);
+      pack.pin_physical_layer.push_back(static_cast<int32_t>(cache.pin_phys_layer[static_cast<size_t>(pid)]));
+      pack.pin_x_dbu.push_back(pin_x_dbu[static_cast<size_t>(pid)]);
+      pack.pin_y_dbu.push_back(pin_y_dbu[static_cast<size_t>(pid)]);
     }
     mapping.eligible_nets[static_cast<size_t>(nid)] = 1;
 
-    // Record segment RC calibration stats for this placement net
     cal.net_valid[static_cast<size_t>(nid)] = 1;
     cal.net_gr_len_x_um[static_cast<size_t>(nid)] = sum_lx;
     cal.net_gr_len_y_um[static_cast<size_t>(nid)] = sum_ly;
@@ -1795,7 +1864,6 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
 
   if (routed_cnt == 0) return out;
 
-  // Flatten per-net routed 3D segments into compact CSR
   cal.net_seg_start.assign(static_cast<size_t>(nn + 1), 0);
   int64_t total_segs = 0;
   for (int64_t nid = 0; nid < nn; ++nid) {
@@ -1808,7 +1876,7 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
     cal.segs.insert(cal.segs.end(), v.begin(), v.end());
   }
 
-  // 4. Evaluate exact 3D teacher RCValues via GRParasitics and merge onto fallback_teacher
+  // 6. Evaluate teacher RCValues via GRParasitics and merge onto fallback_teacher.
   try {
     const auto dtype = caps[0].scalar_type();
     auto snap = prepare_gr_snapshot(pack, gr_rc, mapping, dtype);
@@ -1842,14 +1910,14 @@ ExactEgrStarTdpCalibration compute_exact_egr_star_tdp_calibration(
       merge_field(out.teacher_rc.impulses[m], gr_rc_vals.impulses[m]);
     }
   } catch (const std::exception& ex) {
-    std::clog << "[StarTdp-ExactEGR] GRParasitics merge failed, falling back to Steiner: "
+    std::clog << "[StarTdp-FastEGR] GRParasitics merge failed, falling back to Steiner: "
               << ex.what() << '\n';
     return ExactEgrStarTdpCalibration{};
   }
 
   out.active = true;
   out.routed_nets = routed_cnt;
-  out.overflow_tracks = session->totalOverflowTracks();
+  out.overflow_tracks = fres.est_shorts;
   out.elapsed_ms = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - t0)
                        .count();

@@ -838,7 +838,7 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
           (void)syncClockNetFlagsFromTiming(hdes, hfn_sess.timing());
           analysis::ParasiticEstimator hfn_pe(hdes, hfn_sess.timing(), nullptr,
                                                buildParasiticEstimatorOptions(hfn_gr_cfg));
-          EarlyExactEgrScope hfn_early_gr(
+          EarlyFastEgrScope hfn_early_gr(
               hfn_sess, hfn_pe, hfn_gr_cfg, /*route_clock_nets=*/false, "s5b1_w1_hfn");
           if (!hfn_early_gr.active()) {
             hfn_pe.estimateAllPlacementRc(/*include_clocks=*/false);

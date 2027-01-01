@@ -18,10 +18,13 @@
 #include <utility>
 #include <vector>
 
+#include "FastEgr.hpp"
 #include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
 #include "openroad_steiner.hh"
 #include "spef_tree.h"
+
+#include <chrono>
 
 namespace ecc_placeopt::analysis {
 
@@ -1519,6 +1522,351 @@ uint32_t ParasiticEstimator::estimateAllPlacementRc(bool include_clocks, bool pr
   }
   setSource(ParasiticsSrc::kPlacement);
   return count;
+}
+
+bool ParasiticEstimator::estimateAllFastEgrRc(bool include_clocks,
+                                              int num_threads,
+                                              int min_route_layer,
+                                              int max_route_layer,
+                                              FastEgrPlacementSummary* out_summary) {
+  if (out_summary) *out_summary = FastEgrPlacementSummary{};
+  if (!design_.isAttached() || !timing_.isAttached()) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  refreshTechnologyAndObstacles();
+
+  const auto& rlayers = design_.routingLayers();
+  const auto die = design_.dieBox();
+  const int32_t nl = static_cast<int32_t>(rlayers.size());
+  if (nl < 2 || !(die.xh > die.xl && die.yh > die.yl)) return false;
+
+  const int32_t top_l = (max_route_layer >= 0 && max_route_layer < nl) ? max_route_layer : (nl - 1);
+  const int32_t default_bot = (nl >= 3 && top_l > 0) ? 1 : 0;
+  const int32_t bot_l = (min_route_layer >= 0 && min_route_layer <= top_l) ? min_route_layer : default_bot;
+
+  int32_t h_layer = -1;
+  int32_t v_layer = -1;
+  for (int32_t l = bot_l; l <= top_l; ++l) {
+    if (rlayers[static_cast<size_t>(l)].is_horizontal) {
+      if (h_layer < 0) h_layer = l;
+    } else {
+      if (v_layer < 0) v_layer = l;
+    }
+  }
+  if (h_layer < 0) h_layer = (pref_h_layer_ >= 0 && pref_h_layer_ < nl) ? pref_h_layer_ : bot_l;
+  if (v_layer < 0) v_layer = (pref_v_layer_ >= 0 && pref_v_layer_ < nl) ? pref_v_layer_ : bot_l;
+
+  const bool do_clocks = include_clocks || timing_.isPropagatedClock();
+  const uint32_t nn = design_.numNetSlots();
+
+  // 1. Pack live eligible nets/pins from DesignView for FastEgrExternalPinNetlistInput.
+  std::vector<ieco::NetId> fe_to_net;
+  std::vector<float> pin_x;
+  std::vector<float> pin_y;
+  std::vector<uint8_t> pin_movable;
+  std::vector<int32_t> flat_net2pin;
+  std::vector<int32_t> flat_net2pin_start;
+  flat_net2pin_start.push_back(0);
+  fe_to_net.reserve(design_.aliveNetCount());
+
+  uint32_t star_cnt = 0;
+  for (ieco::NetId nid = 0; nid < nn; ++nid) {
+    if (!design_.isNetAlive(nid)) continue;
+    if (!do_clocks && design_.isClockNet(nid)) continue;
+    if (isSpefNet(nid)) continue;
+    if (isUltraHighFanoutNet(nid)) {
+      if (applyBoundedStarRc(nid, /*apply_spef_scale=*/true, /*update_gr_source=*/false)) {
+        ++star_cnt;
+      }
+      continue;
+    }
+    const auto npins = design_.netPins(nid);
+    if (npins.size() < 2) continue;
+    const size_t p_start = flat_net2pin.size();
+    for (ieco::PinId pid : npins) {
+      if (!design_.isPinAlive(pid)) continue;
+      const ieco::PointDbu pt = design_.pinLocation(pid);
+      const int32_t x = std::clamp(pt.x, die.xl, die.xh);
+      const int32_t y = std::clamp(pt.y, die.yl, die.yh);
+      const int32_t local_pid = static_cast<int32_t>(pin_x.size());
+      pin_x.push_back(static_cast<float>(x));
+      pin_y.push_back(static_cast<float>(y));
+      const ieco::InstId inst = design_.pinInst(pid);
+      const ieco::MasterId mid = (inst != ieco::kInvalidId && design_.isInstAlive(inst))
+                                     ? design_.instMaster(inst)
+                                     : ieco::kInvalidId;
+      const bool mov = (mid != ieco::kInvalidId && design_.isMasterCore(mid) &&
+                        !design_.isInstFixed(inst));
+      pin_movable.push_back(mov ? 1 : 0);
+      flat_net2pin.push_back(local_pid);
+    }
+    if (flat_net2pin.size() - p_start < 2) {
+      const size_t rollback_n = flat_net2pin.size() - p_start;
+      flat_net2pin.resize(p_start);
+      pin_x.resize(pin_x.size() - rollback_n);
+      pin_y.resize(pin_y.size() - rollback_n);
+      pin_movable.resize(pin_movable.size() - rollback_n);
+      continue;
+    }
+    fe_to_net.push_back(nid);
+    flat_net2pin_start.push_back(static_cast<int32_t>(flat_net2pin.size()));
+  }
+
+  if (fe_to_net.empty()) {
+    setSource(ParasiticsSrc::kPlacement);
+    if (out_summary) {
+      out_summary->active = true;
+      out_summary->routed_nets = star_cnt;
+      out_summary->elapsed_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+    }
+    return true;
+  }
+
+  // 2. Initialize FastEgrSession (preferring live iDB obstacles/tracks, falling back to synthetic).
+  const int32_t gdim = std::clamp<int32_t>(
+      static_cast<int32_t>(std::sqrt(std::max<double>(256.0, static_cast<double>(design_.aliveInstCount())))),
+      32, 512);
+  irt::FastEgrInitConfig init_cfg;
+  init_cfg.grid_spec.uniform_mode = true;
+  init_cfg.grid_spec.xl = static_cast<double>(die.xl);
+  init_cfg.grid_spec.yl = static_cast<double>(die.yl);
+  init_cfg.grid_spec.xh = static_cast<double>(die.xh);
+  init_cfg.grid_spec.yh = static_cast<double>(die.yh);
+  init_cfg.grid_spec.nx = gdim;
+  init_cfg.grid_spec.ny = gdim;
+  init_cfg.bottom_routing_layer = rlayers[static_cast<size_t>(bot_l)].name;
+  init_cfg.top_routing_layer = rlayers[static_cast<size_t>(top_l)].name;
+  init_cfg.skip_bottom_layer = (bot_l > 0 && min_route_layer < 0);
+  init_cfg.num_threads = std::max(1, num_threads);
+  init_cfg.build_netlist_from_idb = false;
+
+  std::unique_ptr<irt::FastEgrSession> session;
+  if (ecc_placeopt_native::hasActiveDesign()) {
+    try {
+      session = irt::FastEgrSession::initFromIdb(init_cfg);
+    } catch (const std::exception&) {
+      session.reset();
+    }
+  }
+  if (!session) {
+    try {
+      std::vector<irt::FastEgrStaticLayerSpec> slayers;
+      slayers.reserve(static_cast<size_t>(top_l - bot_l + 1));
+      const int32_t fallback_pitch = std::max<int32_t>(1, design_.dbuPerMicron() / 5);
+      for (int32_t l = bot_l; l <= top_l; ++l) {
+        const auto& rl = rlayers[static_cast<size_t>(l)];
+        irt::FastEgrStaticLayerSpec sp;
+        sp.horizontal = rl.is_horizontal;
+        const int32_t lp = rl.is_horizontal
+                               ? (rl.pitch_y_dbu > 0 ? rl.pitch_y_dbu : rl.pitch_x_dbu)
+                               : (rl.pitch_x_dbu > 0 ? rl.pitch_x_dbu : rl.pitch_y_dbu);
+        sp.pitch = static_cast<double>(lp > 0 ? lp : fallback_pitch);
+        sp.min_width = static_cast<double>(rl.width_dbu > 0 ? rl.width_dbu : std::max<int32_t>(1, fallback_pitch / 2));
+        sp.spacing = std::max(0.0, sp.pitch - sp.min_width);
+        slayers.push_back(sp);
+      }
+      session = irt::FastEgrSession::initSynthetic(init_cfg, slayers, {}, {});
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+
+  irt::FastEgrExternalPinNetlistInput pin_in;
+  pin_in.pin_x = pin_x.data();
+  pin_in.pin_y = pin_y.data();
+  pin_in.num_pins = static_cast<int32_t>(pin_x.size());
+  pin_in.flat_net2pin = flat_net2pin.data();
+  pin_in.num_net2pin = static_cast<int32_t>(flat_net2pin.size());
+  pin_in.flat_net2pin_start = flat_net2pin_start.data();
+  pin_in.num_nets = static_cast<int32_t>(fe_to_net.size());
+  pin_in.pin_movable = pin_movable.data();
+
+  irt::FastEgrRefreshConfig rcfg;
+  rcfg.enable_soft_z = true;
+  rcfg.reset_history = true;
+  rcfg.update_history = false;
+  rcfg.return_topology = true;
+  rcfg.return_soft_l_prob = false;
+  rcfg.return_hard_l_dir = true;
+  rcfg.compute_inflation_map = false;
+
+  irt::FastEgrResult fres;
+  try {
+    fres = session->refresh(nullptr, nullptr, 0, nullptr, rcfg, &pin_in);
+  } catch (const std::exception&) {
+    return false;
+  }
+
+  // 3. Update CapTable3D utilization grid directly from FastEGR H/V bin utilization.
+  const auto& sgrid = session->get_grid();
+  const int32_t gnx = sgrid.nx;
+  const int32_t gny = sgrid.ny;
+  const size_t nbins = static_cast<size_t>(std::max(0, gnx)) * static_cast<size_t>(std::max(0, gny));
+  double max_gcell_ovf = 0.0;
+  if (gnx > 0 && gny > 0 && sgrid.x_edges.size() == static_cast<size_t>(gnx + 1) &&
+      sgrid.y_edges.size() == static_cast<size_t>(gny + 1) &&
+      fres.raw_capacity_h.size() == nbins && fres.raw_capacity_v.size() == nbins &&
+      fres.wire_demand_h.size() == nbins && fres.wire_demand_v.size() == nbins) {
+    std::vector<float> util_h(nbins, 0.0f);
+    std::vector<float> util_v(nbins, 0.0f);
+    for (size_t i = 0; i < nbins; ++i) {
+      if (i < fres.overflow_h.size()) max_gcell_ovf = std::max(max_gcell_ovf, static_cast<double>(fres.overflow_h[i]));
+      if (i < fres.overflow_v.size()) max_gcell_ovf = std::max(max_gcell_ovf, static_cast<double>(fres.overflow_v[i]));
+      const float ch = fres.raw_capacity_h[i];
+      if (ch > 1e-6f) {
+        const float fh = i < fres.fix_usage_h.size() ? fres.fix_usage_h[i] : 0.0f;
+        const float mh = i < fres.mov_usage_h.size() ? fres.mov_usage_h[i] : 0.0f;
+        const float vh = i < fres.via_demand_h.size() ? fres.via_demand_h[i] : 0.0f;
+        util_h[i] = std::clamp((fh + mh + fres.wire_demand_h[i] + vh) / ch, 0.0f, 1.5f);
+      }
+      const float cv = fres.raw_capacity_v[i];
+      if (cv > 1e-6f) {
+        const float fv = i < fres.fix_usage_v.size() ? fres.fix_usage_v[i] : 0.0f;
+        const float mv = i < fres.mov_usage_v.size() ? fres.mov_usage_v[i] : 0.0f;
+        const float vv = i < fres.via_demand_v.size() ? fres.via_demand_v[i] : 0.0f;
+        util_v[i] = std::clamp((fv + mv + fres.wire_demand_v[i] + vv) / cv, 0.0f, 1.5f);
+      }
+    }
+    if (captbl_model_.isLoaded() || early_captbl_model_.isLoaded()) {
+      parasitics::Grid3DUtil ugrid;
+      ugrid.num_layers = nl;
+      ugrid.nx = gnx;
+      ugrid.ny = gny;
+      ugrid.x_edges_dbu.resize(static_cast<size_t>(gnx + 1));
+      ugrid.y_edges_dbu.resize(static_cast<size_t>(gny + 1));
+      for (int32_t i = 0; i <= gnx; ++i) ugrid.x_edges_dbu[static_cast<size_t>(i)] = static_cast<int32_t>(std::llround(sgrid.x_edges[static_cast<size_t>(i)]));
+      for (int32_t i = 0; i <= gny; ++i) ugrid.y_edges_dbu[static_cast<size_t>(i)] = static_cast<int32_t>(std::llround(sgrid.y_edges[static_cast<size_t>(i)]));
+      ugrid.util.assign(static_cast<size_t>(nl) * nbins, 0.0f);
+      for (int32_t fl = 0; fl < nl; ++fl) {
+        const auto& src = rlayers[static_cast<size_t>(fl)].is_horizontal ? util_h : util_v;
+        float* dst = ugrid.util.data() + static_cast<size_t>(fl) * nbins;
+        for (int32_t bx = 0; bx < gnx; ++bx) {
+          for (int32_t by = 0; by < gny; ++by) {
+            dst[static_cast<size_t>(by) * static_cast<size_t>(gnx) + static_cast<size_t>(bx)] =
+                src[static_cast<size_t>(bx) * static_cast<size_t>(gny) + static_cast<size_t>(by)];
+          }
+        }
+      }
+      updateCapTableUtilizationGrid(ugrid);
+    }
+  }
+
+  // 4. Index FastEGR edges per net & Z-detour segment spans in O(E + Z).
+  const size_t n_fe_nets = fe_to_net.size();
+  const int32_t num_fe_edges = static_cast<int32_t>(fres.edge_net_id.size());
+  const int32_t num_fe_verts = static_cast<int32_t>(fres.steiner_x.size());
+  const bool has_hard_l = (fres.hard_l_dir.size() == static_cast<size_t>(num_fe_edges));
+
+  std::vector<int32_t> net_edge_count(n_fe_nets, 0);
+  for (int32_t e = 0; e < num_fe_edges; ++e) {
+    const int32_t fn = fres.edge_net_id[static_cast<size_t>(e)];
+    if (fn >= 0 && static_cast<size_t>(fn) < n_fe_nets) ++net_edge_count[static_cast<size_t>(fn)];
+  }
+  std::vector<int32_t> net_edge_start(n_fe_nets + 1, 0);
+  for (size_t i = 0; i < n_fe_nets; ++i) net_edge_start[i + 1] = net_edge_start[i] + net_edge_count[i];
+  std::vector<int32_t> net_edge_cursor = net_edge_start;
+  std::vector<int32_t> net_edge_ids(static_cast<size_t>(net_edge_start.back()));
+  for (int32_t e = 0; e < num_fe_edges; ++e) {
+    const int32_t fn = fres.edge_net_id[static_cast<size_t>(e)];
+    if (fn >= 0 && static_cast<size_t>(fn) < n_fe_nets) {
+      net_edge_ids[static_cast<size_t>(net_edge_cursor[static_cast<size_t>(fn)]++)] = e;
+    }
+  }
+
+  std::unordered_map<int32_t, std::pair<int32_t, int32_t>> z_seg_spans;
+  if (!fres.z_seg_edge_idx.empty()) {
+    z_seg_spans.reserve(fres.z_edge_indices.size() * 2 + 1);
+    const int32_t nz = static_cast<int32_t>(fres.z_seg_edge_idx.size());
+    int32_t i = 0;
+    while (i < nz) {
+      const int32_t eidx = fres.z_seg_edge_idx[static_cast<size_t>(i)];
+      int32_t j = i + 1;
+      while (j < nz && fres.z_seg_edge_idx[static_cast<size_t>(j)] == eidx) ++j;
+      z_seg_spans.emplace(eidx, std::make_pair(i, j));
+      i = j;
+    }
+  }
+
+  // 5. Convert each FastEGR routed net directly to RouteTree3D and inject late/early RC.
+  uint32_t routed_cnt = star_cnt;
+  for (size_t fn = 0; fn < n_fe_nets; ++fn) {
+    const ieco::NetId nid = fe_to_net[fn];
+    ieco::RouteTree3D rt;
+    rt.net = nid;
+    const int32_t eb = net_edge_start[fn];
+    const int32_t ee = net_edge_start[fn + 1];
+
+    auto emit_via = [&](int32_t x, int32_t y) {
+      if (h_layer != v_layer) {
+        rt.segments.push_back({x, y, h_layer, x, y, v_layer});
+      }
+    };
+    auto emit_l = [&](int32_t x1, int32_t y1, int32_t x2, int32_t y2, bool h_first) {
+      if (x1 == x2 && y1 == y2) return;
+      if (y1 == y2) {
+        rt.segments.push_back({x1, y1, h_layer, x2, y2, h_layer});
+      } else if (x1 == x2) {
+        rt.segments.push_back({x1, y1, v_layer, x2, y2, v_layer});
+      } else if (h_first) {
+        rt.segments.push_back({x1, y1, h_layer, x2, y1, h_layer});
+        emit_via(x2, y1);
+        rt.segments.push_back({x2, y1, v_layer, x2, y2, v_layer});
+      } else {
+        rt.segments.push_back({x1, y1, v_layer, x1, y2, v_layer});
+        emit_via(x1, y2);
+        rt.segments.push_back({x1, y2, h_layer, x2, y2, h_layer});
+      }
+    };
+
+    for (int32_t ei = eb; ei < ee; ++ei) {
+      const int32_t e = net_edge_ids[static_cast<size_t>(ei)];
+      const int32_t u = fres.edge_from[static_cast<size_t>(e)];
+      const int32_t v = fres.edge_to[static_cast<size_t>(e)];
+      if (u < 0 || u >= num_fe_verts || v < 0 || v >= num_fe_verts) continue;
+      const int32_t ux = static_cast<int32_t>(std::llround(fres.steiner_x[static_cast<size_t>(u)]));
+      const int32_t uy = static_cast<int32_t>(std::llround(fres.steiner_y[static_cast<size_t>(u)]));
+      const int32_t vx = static_cast<int32_t>(std::llround(fres.steiner_x[static_cast<size_t>(v)]));
+      const int32_t vy = static_cast<int32_t>(std::llround(fres.steiner_y[static_cast<size_t>(v)]));
+      auto zit = z_seg_spans.find(e);
+      if (zit != z_seg_spans.end()) {
+        const auto [zb, ze] = zit->second;
+        int32_t cx = ux, cy = uy;
+        for (int32_t s = zb; s < ze; ++s) {
+          const int32_t sx1 = static_cast<int32_t>(std::llround(fres.z_seg_x1[static_cast<size_t>(s)]));
+          const int32_t sy1 = static_cast<int32_t>(std::llround(fres.z_seg_y1[static_cast<size_t>(s)]));
+          const int32_t sx2 = static_cast<int32_t>(std::llround(fres.z_seg_x2[static_cast<size_t>(s)]));
+          const int32_t sy2 = static_cast<int32_t>(std::llround(fres.z_seg_y2[static_cast<size_t>(s)]));
+          if (sx1 != cx || sy1 != cy) emit_l(cx, cy, sx1, sy1, true);
+          emit_l(sx1, sy1, sx2, sy2, true);
+          cx = sx2;
+          cy = sy2;
+        }
+        if (cx != vx || cy != vy) emit_l(cx, cy, vx, vy, true);
+      } else {
+        const bool h_first = !has_hard_l || (fres.hard_l_dir[static_cast<size_t>(e)] != irt::kFastEgrDirVFirst);
+        emit_l(ux, uy, vx, vy, h_first);
+      }
+    }
+
+    if (rt.valid() && applyGlobalRouteTreeRc(nid, rt, /*update_source=*/false)) {
+      ++routed_cnt;
+    } else if (estimateNetPlacementRc(nid, /*apply_spef_scale=*/true)) {
+      ++routed_cnt;
+    }
+  }
+
+  setSource(ParasiticsSrc::kPlacement);
+  if (out_summary) {
+    out_summary->active = true;
+    out_summary->routed_nets = routed_cnt;
+    out_summary->total_overflow_tracks = fres.est_shorts;
+    out_summary->max_gcell_overflow = max_gcell_ovf;
+    out_summary->elapsed_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+  }
+  return true;
 }
 
 ParasiticEstimatorOptions ParasiticEstimator::holdCornerSetupOptions(double override_setup_temp_c) const {

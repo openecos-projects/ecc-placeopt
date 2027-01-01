@@ -285,8 +285,8 @@ RepairBufferingStageResult run_repair_buffering_stage(
 
     analysis::ParasiticEstimator parasitics(design, timing, nullptr,
                                             buildParasiticEstimatorOptions(gr_cfg));
-    EarlyExactEgrScope early_gr(session, parasitics, gr_cfg, /*route_clock_nets=*/false,
-                                is_s5b1_w1 ? "s5b1_w1" : "s5b1");
+    EarlyFastEgrScope early_gr(session, parasitics, gr_cfg, /*route_clock_nets=*/false,
+                               is_s5b1_w1 ? "s5b1_w1" : "s5b1");
     if (!early_gr.active()) {
       parasitics.estimateAllPlacementRc();
       timing.updateIncremental();
@@ -630,28 +630,9 @@ RepairBufferingStageResult run_repair_buffering_stage(
         0, static_cast<int64_t>(alive_after) - static_cast<int64_t>(alive_before));
 
     if (early_gr.active()) {
-      res.exact_egr_overflow = session.routing().totalOverflow();
-      res.exact_egr_routed_nets = static_cast<int64_t>(design.aliveNetCount());
-      // Sample peak per-GCell overflow across the die for hotspot-tail gating.
-      const uint32_t gx = session.routing().gridSizeX();
-      const uint32_t gy = session.routing().gridSizeY();
-      const auto die = design.dieBox();
-      double max_gcell_ovf = 0.0;
-      if (gx > 0 && gy > 0 && die.xh > die.xl && die.yh > die.yl) {
-        const uint32_t sx = std::max<uint32_t>(1u, gx / 64u);
-        const uint32_t sy = std::max<uint32_t>(1u, gy / 64u);
-        const double dx = static_cast<double>(die.xh - die.xl) / static_cast<double>(gx);
-        const double dy = static_cast<double>(die.yh - die.yl) / static_cast<double>(gy);
-        for (uint32_t ix = 0; ix < gx; ix += sx) {
-          const int32_t cx = die.xl + static_cast<int32_t>((static_cast<double>(ix) + 0.5) * dx);
-          for (uint32_t iy = 0; iy < gy; iy += sy) {
-            const int32_t cy = die.yl + static_cast<int32_t>((static_cast<double>(iy) + 0.5) * dy);
-            const double ov = static_cast<double>(session.routing().congestionOverflowAt({cx, cy}));
-            if (ov > max_gcell_ovf) max_gcell_ovf = ov;
-          }
-        }
-      }
-      res.exact_egr_max_gcell_overflow = max_gcell_ovf;
+      res.exact_egr_overflow = early_gr.totalOverflow();
+      res.exact_egr_routed_nets = early_gr.routedNets();
+      res.exact_egr_max_gcell_overflow = early_gr.maxGcellOverflow();
     }
     if (do_s5b1_cone_opt) {
       const double wall_ms = std::chrono::duration<double, std::milli>(

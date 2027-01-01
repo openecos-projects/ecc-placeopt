@@ -314,7 +314,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
         (cfg.enable_midplace_abc_resyn && !cfg.enable_midplace_lowstack_resyn);
     UnifiedFlowConfig mid_gr_cfg = cfg;
     if (!midplace_needs_early_gr) mid_gr_cfg.enable_early_exact_egr = false;
-    EarlyExactEgrScope early_gr(session, parasitics, mid_gr_cfg, /*route_clock_nets=*/false, "midplace");
+    EarlyFastEgrScope early_gr(session, parasitics, mid_gr_cfg, /*route_clock_nets=*/false, "midplace");
     if (cfg.trace_phase2) tracePhase2Sta(session, "post_gp2");
 
     auto computeRawUtil = [&]() -> double {
@@ -661,7 +661,7 @@ PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
       abacus.applyPendingToDb(&init_moved);
     }
 
-    EarlyExactEgrScope early_gr(session, parasitics, cfg, /*route_clock_nets=*/false, "legalize");
+    EarlyFastEgrScope early_gr(session, parasitics, cfg, /*route_clock_nets=*/false, "legalize");
     if (!early_gr.active()) {
       parasitics.estimateAllPlacementRc();
       session.timing().updateIncremental();
@@ -1036,10 +1036,9 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
   (void)syncClockNetFlagsFromTiming(design, timing);
 
   analysis::ParasiticEstimator parasitics(design, timing, nullptr, buildParasiticEstimatorOptions(cfg));
-  // Attach live 3D ExactEgr BEFORE Phase-2 SpatialHFN so HFN anchor placement sees the
-  // real routing-congestion overflow field (instead of routing == nullptr) and clock nets
-  // are already aligned via syncClockNetFlagsFromTiming().
-  EarlyExactEgrScope early_gr(session, parasitics, cfg, /*route_clock_nets=*/false, "phase2_lens");
+  // Run FastEGR placement RC BEFORE Phase-2 SpatialHFN so HFN & lens evaluation
+  // see congestion-aware L/Z-shape RC with zero 3D ExactEgr overhead.
+  EarlyFastEgrScope early_gr(session, parasitics, cfg, /*route_clock_nets=*/false, "phase2_lens");
   if (!early_gr.active()) {
     parasitics.estimateAllPlacementRc(/*include_clocks=*/false);
     timing.updateIncremental();

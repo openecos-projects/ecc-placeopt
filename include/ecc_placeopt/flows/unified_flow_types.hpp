@@ -328,4 +328,34 @@ class EarlyExactEgrScope {
   bool route_clock_nets_ = false;
 };
 
+/// RAII scope providing fast congestion-aware placement RC via FastEGR L/Z-shape
+/// topology + CapTable3D utilization grid for all Placement stages (Phase 1.2 Lens,
+/// Midplace, S5B1 HFN/ConeOpt, Legalize) with zero 3D ExactEgr overhead.
+class EarlyFastEgrScope {
+ public:
+  EarlyFastEgrScope(ieco::EcoSession& session,
+                    analysis::ParasiticEstimator& parasitics,
+                    const UnifiedFlowConfig& cfg,
+                    bool route_clock_nets,
+                    const char* stage_tag);
+  ~EarlyFastEgrScope() = default;
+  EarlyFastEgrScope(const EarlyFastEgrScope&) = delete;
+  EarlyFastEgrScope& operator=(const EarlyFastEgrScope&) = delete;
+
+  bool active() const { return summary_.active; }
+  double totalOverflow() const { return summary_.total_overflow_tracks; }
+  int64_t routedNets() const { return static_cast<int64_t>(summary_.routed_nets); }
+  double maxGcellOverflow() const { return summary_.max_gcell_overflow; }
+  void sync(uint32_t max_ovf_iters = 2, bool include_clocks = false);
+
+ private:
+  ieco::EcoSession& session_;
+  analysis::ParasiticEstimator& parasitics_;
+  int num_threads_ = 1;
+  int min_route_layer_ = -1;
+  int max_route_layer_ = -1;
+  bool route_clock_nets_ = false;
+  analysis::FastEgrPlacementSummary summary_{};
+};
+
 }  // namespace ecc_placeopt::flows

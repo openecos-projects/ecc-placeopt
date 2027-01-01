@@ -846,4 +846,63 @@ void EarlyExactEgrScope::sync(uint32_t max_ovf_iters, bool include_clocks) const
                       include_clocks || route_clock_nets_);
 }
 
+EarlyFastEgrScope::EarlyFastEgrScope(ieco::EcoSession& session,
+                                     analysis::ParasiticEstimator& parasitics,
+                                     const UnifiedFlowConfig& cfg,
+                                     bool route_clock_nets,
+                                     const char* stage_tag)
+    : session_(session),
+      parasitics_(parasitics),
+      num_threads_(std::max(1, cfg.opensta_config.thread_count)),
+      min_route_layer_(cfg.min_route_layer),
+      max_route_layer_(cfg.max_route_layer),
+      route_clock_nets_(route_clock_nets) {
+  if (cfg.clock_policy == ClockPolicy::kPropagated) {
+    route_clock_nets_ = true;
+  } else if (cfg.clock_policy == ClockPolicy::kIdeal || cfg.clock_policy == ClockPolicy::kNone) {
+    route_clock_nets_ = false;
+  }
+  if (!cfg.use_exact_egr || !cfg.enable_early_exact_egr) return;
+  if (!session_.design().isAttached() || !session_.timing().isAttached()) return;
+  if (session_.routing().isAttached()) return;
+  if (parasitics_.source() == analysis::ParasiticsSrc::kSpef) return;
+  if (session_.design().routingLayers().size() < 2) return;
+
+  (void)syncClockNetFlagsFromTiming(session_.design(), session_.timing());
+
+  if (parasitics_.estimateAllFastEgrRc(route_clock_nets_, num_threads_, min_route_layer_,
+                                       max_route_layer_, &summary_)) {
+    if (session_.timing().isPropagatedClock()) {
+      session_.timing().setPropagatedClock(true);
+    }
+    session_.timing().updateIncremental();
+    const auto m = session_.timing().globalMetrics();
+    std::clog << "[iECO-EARLY-GR] stage=" << (stage_tag ? stage_tag : "unknown")
+              << " router=fast_egr clocks=" << (route_clock_nets_ ? 1 : 0)
+              << " ovf=" << summary_.total_overflow_tracks
+              << " wns=" << (m.setup_wns * 1e12f) << "ps"
+              << " tns=" << (m.setup_tns * 1e9f) << "ns"
+              << " elapsed_ms=" << summary_.elapsed_ms << "\n";
+  }
+}
+
+void EarlyFastEgrScope::sync(uint32_t max_ovf_iters, bool include_clocks) {
+  if (session_.routing().isAttached()) {
+    syncStageParasitics(session_, parasitics_, max_ovf_iters,
+                        include_clocks || route_clock_nets_);
+    return;
+  }
+  if (!session_.design().isAttached() || !session_.timing().isAttached()) return;
+  const bool do_clocks = include_clocks || route_clock_nets_ || session_.timing().isPropagatedClock();
+  if (parasitics_.estimateAllFastEgrRc(do_clocks, num_threads_, min_route_layer_,
+                                       max_route_layer_, &summary_)) {
+    if (session_.timing().isPropagatedClock()) {
+      session_.timing().setPropagatedClock(true);
+    }
+    session_.timing().updateIncremental();
+    return;
+  }
+  syncStageParasitics(session_, parasitics_, max_ovf_iters, do_clocks);
+}
+
 }  // namespace ecc_placeopt::flows

@@ -1188,6 +1188,16 @@ void testRcPropagation(const std::string& bin) {
                 cfg.rt_overrides.at("-top_routing_layer") == "M3", "RT bounds did not follow CLI");
       ecc_placeopt::analysis::ParasiticEstimator pe(session.design(), session.timing(), nullptr,
                                                     flows::buildParasiticEstimatorOptions(cfg));
+      {
+        flows::EarlyFastEgrScope fast_scope(session, pe, cfg, false, "parity_fast");
+        check(fast_scope.active() && !session.routing().isAttached(),
+              "EarlyFastEgrScope must activate without attaching 3D ExactEgr");
+        const auto fast_snap = pe.snapshotNetRc(session.design().findNet("data"));
+        check(fast_snap.had_rc && fast_snap.has_early_rc, "active EarlyFastEGR lost split RC");
+        fast_scope.sync();
+        check(fast_scope.active() && !session.routing().isAttached(),
+              "EarlyFastEgrScope::sync must stay on FastEGR");
+      }
       flows::EarlyExactEgrScope scope(session, pe, cfg, false, "parity");
       check(scope.active(), "three-layer fixture did not activate EarlyExactEGR");
       const auto snapshot = pe.snapshotNetRc(session.design().findNet("data"));

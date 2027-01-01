@@ -111,6 +111,55 @@ std::vector<ieco::MasterId> buildMultiTierHoldBuffers(const ieco::DesignView& de
 
 namespace detail {
 
+inline float initialHoldCushionGuard(float initial_raw_setup_wns, float setup_margin_s) {
+  return std::isfinite(initial_raw_setup_wns) && initial_raw_setup_wns > setup_margin_s
+             ? std::min(15.0e-12f, initial_raw_setup_wns - setup_margin_s)
+             : 0.0f;
+}
+
+inline bool isHoldSiblingSetupSafe(float ss, float d_sib, float cur_setup_wns,
+                                   float setup_margin_s, float post_gr_setup_guard_s) {
+  if (post_gr_setup_guard_s > 0.0f && ss > setup_margin_s + post_gr_setup_guard_s) {
+    return ss - d_sib > 2.0e-12f + post_gr_setup_guard_s;
+  }
+  if (ss > 0.0f) return ss - d_sib > 2.0e-12f;
+  return d_sib <= 1.5e-12f && ss - d_sib > cur_setup_wns + 10.0e-12f;
+}
+
+// A rollback retries the same logical pass. Only the learned setup guard persists
+// after a commit, so the next pass starts with its full buffer and retry budgets.
+struct HoldPassState {
+  static constexpr uint32_t kMaxPostGrSetupRetries = 3u;
+
+  uint32_t retry_buf_cap;
+  uint32_t committed_passes = 0u;
+  uint32_t post_gr_setup_retries = 0u;
+  float post_gr_setup_guard_s = 0.0f;
+
+  bool canAttempt(uint32_t attempt, uint32_t max_passes) const {
+    const uint32_t max_total_attempts = max_passes + 6u;
+    return committed_passes < max_passes && attempt < max_total_attempts;
+  }
+
+  bool canRetrySetup(uint32_t attempt, uint32_t max_passes) const {
+    return post_gr_setup_retries < kMaxPostGrSetupRetries && canAttempt(attempt + 1u, max_passes);
+  }
+
+  HoldPassState afterSetupRollback(float setup_overshoot_s, uint32_t rolled_bufs,
+                                   uint32_t max_buffers_per_pass) const {
+    const float step_s =
+        std::clamp(setup_overshoot_s * 1.5f + 10.0e-12f, 20.0e-12f, 80.0e-12f);
+    const uint32_t floor_cap =
+        max_buffers_per_pass > 0u ? std::min(64u, max_buffers_per_pass) : 64u;
+    return {std::max(floor_cap, rolled_bufs / 2u), committed_passes, post_gr_setup_retries + 1u,
+            post_gr_setup_guard_s + step_s};
+  }
+
+  HoldPassState afterCommit(uint32_t max_buffers_per_pass) const {
+    return {max_buffers_per_pass, committed_passes + 1u, 0u, post_gr_setup_guard_s};
+  }
+};
+
 struct EffectiveHoldBudget {
   bool emergency_dense = false;
   double eff_max_utilization = 0.968;

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -2187,6 +2188,50 @@ set_input_delay 0.500 -clock clk [get_ports d_in]
     fs::remove_all(tmp, ec);
     throw;
   }
+}
+
+void testHoldRetryPolicy() {
+  using namespace ecc_placeopt::opt::detail;
+  const float guard = initialHoldCushionGuard(80e-12f, 0.0f);
+  check(guard == 15e-12f && initialHoldCushionGuard(4e-12f, 0.0f) == 4e-12f &&
+            approx(initialHoldCushionGuard(24e-12f, 20e-12f), 4e-12f) &&
+            initialHoldCushionGuard(-10e-12f, 0.0f) == 0.0f &&
+            initialHoldCushionGuard(std::numeric_limits<float>::infinity(), 0.0f) == 0.0f &&
+            initialHoldCushionGuard(std::numeric_limits<float>::quiet_NaN(), 0.0f) == 0.0f,
+        "Initial cushion guard must use only available finite setup headroom");
+  check(isHoldSiblingSetupSafe(20e-12f, 4e-12f, 0.0f, 0.0f, 0.0f) &&
+            !isHoldSiblingSetupSafe(20e-12f, 4e-12f, 0.0f, 0.0f, guard) &&
+            isHoldSiblingSetupSafe(20e-12f, 2e-12f, 0.0f, 0.0f, guard) &&
+            isHoldSiblingSetupSafe(20e-12f, 4e-12f, 0.0f, 10e-12f, guard) &&
+            !isHoldSiblingSetupSafe(4e-12f, 2e-12f, 0.0f, 0.0f, guard) &&
+            isHoldSiblingSetupSafe(-5e-12f, 1e-12f, -20e-12f, 0.0f, guard) &&
+            !isHoldSiblingSetupSafe(-5e-12f, 2e-12f, -20e-12f, 0.0f, guard) &&
+            !isHoldSiblingSetupSafe(-5e-12f, 1e-12f, -15e-12f, 0.0f, guard),
+        "Protect guarded siblings while retaining tight and nonpositive slack checks");
+
+  constexpr uint32_t cap = 600u;
+  HoldPassState wave{cap};
+  wave.post_gr_setup_guard_s = guard;
+  wave = wave.afterSetupRollback(20e-12f, 301u, cap);
+  check(wave.committed_passes == 0u && wave.post_gr_setup_retries == 1u &&
+            wave.retry_buf_cap == 150u && approx(wave.post_gr_setup_guard_s, 55e-12f),
+        "Setup overshoot must raise the guard and halve the rolled buffer count");
+  wave = wave.afterSetupRollback(0.0f, 100u, cap);
+  check(wave.retry_buf_cap == 64u && approx(wave.post_gr_setup_guard_s, 75e-12f) &&
+            wave.canRetrySetup(2u, 2u), "Minimum retry step and third retry must be available");
+  wave = wave.afterSetupRollback(100e-12f, 64u, cap);
+  check(!wave.canRetrySetup(3u, 2u) && approx(wave.post_gr_setup_guard_s, 155e-12f),
+        "Limit each step to 80 ps and each pass to three retries");
+  wave = wave.afterCommit(cap);
+  check(wave.committed_passes == 1u && wave.retry_buf_cap == cap &&
+            wave.post_gr_setup_retries == 0u && approx(wave.post_gr_setup_guard_s, 155e-12f) &&
+            wave.canRetrySetup(4u, 2u) && wave.canAttempt(7u, 2u) && !wave.canAttempt(8u, 2u) &&
+            !wave.afterCommit(cap).canAttempt(5u, 2u),
+        "Commits reset retry budgets and retain the guard, with at most six extra attempts");
+  check(HoldPassState{0u}.afterSetupRollback(0.0f, 10u, 0u).retry_buf_cap == 64u &&
+            HoldPassState{32u}.afterSetupRollback(0.0f, 10u, 32u).retry_buf_cap == 32u &&
+            holdCushionProtectedSetupFloor(wave.post_gr_setup_guard_s, 4e-12f) == 4e-12f,
+        "Bound retry caps for unlimited and small waves and clamp the guard on tight setup");
 }
 
 void testPostGrPassTolerance() {
@@ -5290,6 +5335,268 @@ set_output_delay 0.100 -clock clk [get_ports q_o]
   }
 }
 
+void attachHoldWave(ieco::EcoSession& session, const std::filesystem::path& root) {
+  ecc_placeopt_native::resetData();
+  check(ecc_placeopt_native::initConfig({root / "db.json", "", ""}) &&
+            ecc_placeopt_native::initTechLef(root / "tech.lef") &&
+            ecc_placeopt_native::initLef({root / "cells.lef"}) &&
+            ecc_placeopt_native::readDef(root / "wave.def"), "hold wave fixture load");
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  auto& routing = session.routing();
+  check(dv.attachFromCurrentIdm(), "hold wave design attach");
+  ieco::OpenStaAttachConfig cfg;
+  cfg.max_lib_paths = {(root / "cells.lib").string(), (root / "fast.lib").string()};
+  cfg.min_lib_paths = cfg.max_lib_paths;
+  cfg.sdc_path = (root / "wave.sdc").string();
+  cfg.top_module_name = "v2_top";
+  cfg.thread_count = 1;
+  check(tv.attachFromOpenSta(cfg), "hold wave OpenSTA attach");
+  ieco::RoutingConfig gr;
+  gr.use_exact_egr = false;
+  gr.skip_timing_rc_extract = true;
+  gr.gcell_pitch_dbu = 400;
+  check(routing.attachFromGlobalRoute(gr), "attach hold wave routing");
+  routing.updateDirtyNets(0);
+}
+
+// Reuse the tiny timing design and BUF_FAST Liberty model from the VT fixture.
+void testPostGrHoldWaves(const std::filesystem::path& root) {
+  using namespace ecc_placeopt;
+  using test_support::readText;
+  using test_support::writeText;
+  auto def = readText(root / "design.def");
+  def.resize(def.find("COMPONENTS "));
+  std::ostringstream rows, cells, clocks, nets;
+  // Only path 0 has negative hold. The other paths already have a buffer and
+  // enter the cushion wave together on pass two. Path 10 has a long final net.
+  for (int i = 0; i <= 10; ++i) {
+    const int y = (i + 1) * 1000;
+    rows << "ROW row" << i << " core 1000 " << y << " N DO 180 BY 1 STEP 200 0 ;\n";
+    cells << "- src" << i << " DFFX1 + PLACED ( 2000 " << y << " ) N ;\n"
+          << "- dst" << i << " DFFX1 + PLACED ( " << (i == 10 ? 32000 : 7000)
+          << " " << y << " ) N ;\n";
+    clocks << " ( src" << i << " CK ) ( dst" << i << " CK )";
+    nets << "- data" << i << " ( src" << i << " Q )";
+    if (i > 0) {
+      cells << "- b" << i << " BUF_FAST + PLACED ( 4000 " << y << " ) N ;\n";
+      nets << " ( b" << i << " A ) ;\n- tail" << i << " ( b" << i << " Y )";
+    }
+    nets << " ( dst" << i << " D ) ;\n";
+  }
+  const auto first_row = def.find("ROW row0");
+  def.replace(first_row, def.find("TRACKS X") - first_row, rows.str());
+  writeText(root / "wave.def", def + "COMPONENTS 32 ;\n" + cells.str() +
+            "END COMPONENTS\nNETS 24 ;\n- clk ( PIN clk )" + clocks.str() +
+            " + USE CLOCK ;\n- in_a ( PIN in_a ) ( src0 D ) ;\n"
+            "- out_y ( dst0 Q ) ( PIN out_y ) ;\n" + nets.str() + "END NETS\nEND DESIGN\n");
+  writeText(root / "wave.sdc", "create_clock -name clk -period 0.260 [get_ports clk]\n");
+
+  ieco::EcoSession session;
+  attachHoldWave(session, root);
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  auto& routing = session.routing();
+  analysis::ParasiticEstimatorOptions rc;
+  rc.signal_res_ohm_per_m = 5.0e6;
+  rc.signal_cap_f_per_m = 1.0e-10;
+  rc.layer_rc_override.assign(2, {7.0e8, 1.0e-10, 1.0});
+  rc.early_layer_rc_override.assign(2, {5.0e6, 1.0e-10, 1.0});
+  analysis::ParasiticEstimator routed(dv, tv, &routing, rc);
+  routed.estimateAllPlacementRc();
+  tv.updateIncremental();
+  const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+  opt::RepairHoldOptions opts;
+  opts.zero_area_first = false;
+  opts.hold_margin_s = 40e-12f;
+  opts.max_passes = 2;
+  opts.max_iters_per_pass = 1;
+  const auto long_pin = dv.findInstPin(dv.findInst("dst10"), "D");
+  const auto long_net = dv.pinNet(long_pin);
+  const auto initial_setup = tv.pinWorstSlack(long_pin, ieco::CornerMode::kLate);
+  // Pass two sees placement RC until refresh. Rollback restores the original
+  // long net with routed RC, so its setup slack falls even without a new buffer.
+  const auto result = opt::runRepairHold(session, routed, scale, nullptr, opts);
+  check(result.inserted_buffers == 11u && dv.pinNet(long_pin) == long_net &&
+            tv.pinWorstSlack(long_pin, ieco::CornerMode::kLate) < initial_setup - 50e-12f &&
+            tv.globalMetricsDetailed().raw_setup_wns > 0.0f &&
+            routing.dirtyNetCount() == 0 && routing.activeSnapshotCount() == 0,
+        "The second pass must retry after GR rollback and preserve the long net");
+  for (int i = 0; i < 10; ++i) {
+    const auto pin = dv.findInstPin(dv.findInst("dst" + std::to_string(i)), "D");
+    check(tv.endpointWorstSlack(pin, ieco::CornerMode::kEarly) >= opts.hold_margin_s,
+          "Retry must close the safe short paths within two committed passes");
+  }
+  session.flushAllAndDetach();
+}
+
+void testPostGrSharedHold(const std::filesystem::path& root) {
+  using namespace ecc_placeopt;
+  using test_support::readText;
+  using test_support::writeText;
+  auto shared = readText(root / "design.def");
+  shared.replace(shared.find("COMPONENTS 3 ;"), std::string("COMPONENTS 3 ;").size(),
+                 "COMPONENTS 4 ;\n- ff2 DFFX1 + PLACED ( 30000 2000 ) FS ;");
+  shared.insert(shared.find("( ff1 CK )"), "( ff2 CK ) ");
+  shared.insert(shared.find("( ff1 D )"), "( ff2 D ) ");
+  writeText(root / "wave.def", shared);
+  enum class Trial { kHeavyWire, kLightWire, kNormalBatch, kGuardedBatch, kTightSetup };
+  for (const auto trial : {Trial::kHeavyWire, Trial::kLightWire, Trial::kNormalBatch,
+                           Trial::kGuardedBatch, Trial::kTightSetup}) {
+    // Match pre-insertion setup (~95 ps) on both wire loads. The two sinks
+    // alone cost 8 fF, but the heavy wire adds another 16.65 fF.
+    const bool wire_trial = trial == Trial::kHeavyWire || trial == Trial::kLightWire;
+    std::string sdc = trial == Trial::kLightWire
+                          ? "create_clock -name clk -period 0.243 [get_ports clk]\n"
+                          : "create_clock -name clk -period 0.270 [get_ports clk]\n";
+    if (trial == Trial::kTightSetup) {
+      sdc += "set_output_delay -max 0.211 -clock clk [get_ports out_y]\n";
+    }
+    writeText(root / "wave.sdc", sdc);
+    ieco::EcoSession session;
+    attachHoldWave(session, root);
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    analysis::ParasiticEstimatorOptions rc;
+    rc.signal_cap_f_per_m = trial == Trial::kHeavyWire ? 1.0e-9 : 1.0e-10;
+    rc.signal_res_ohm_per_m = 5.0e6;
+    rc.early_layer_rc_override.assign(2, {5.0e6, 1.0e-10, 1.0});
+    analysis::ParasiticEstimator initial(dv, tv, &session.routing(), rc);
+    initial.estimateAllPlacementRc();
+    tv.updateIncremental();
+    const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+    // The batch trials expose an extra RC delay only after tier selection.
+    if (!wire_trial) rc.signal_res_ohm_per_m = 7.0e8;
+    rc.layer_rc_override.assign(2, {rc.signal_res_ohm_per_m, rc.signal_cap_f_per_m, 1.0});
+    analysis::ParasiticEstimator routed(dv, tv, &session.routing(), rc);
+    const auto net = dv.findNet("buffered");
+    routed.restoreNetRc(initial.snapshotNetRc(net));
+    tv.updateIncremental();
+    opt::RepairHoldOptions opts;
+    opts.zero_area_first = false;
+    opts.hold_margin_s = 40e-12f;
+    opts.max_passes = 1;
+    opts.setup_margin_s = trial == Trial::kGuardedBatch ? 25e-12f : 0.0f;
+    const auto before = tv.globalMetricsDetailed();
+    const float cap = tv.netTotalCap(net, ieco::CornerMode::kLate);
+    const auto result = opt::runRepairHold(session, routed, scale, nullptr, opts);
+    const auto after = tv.globalMetricsDetailed();
+    if (wire_trial) {
+      check(approx(before.raw_setup_wns, 95e-12, 2e-12) && before.raw_hold_wns > 0.0f &&
+                before.raw_hold_wns < opts.hold_margin_s && result.setup_rollbacks == 0u,
+            "Shared tier selection must start with matched cushion-only setup headroom");
+      if (trial == Trial::kHeavyWire) {
+        check(cap > 24e-15f && result.inserted_buffers == 0u,
+              "Neither the normal tier nor the cushion fallback may ignore wire capacitance");
+      } else {
+        check(cap < 10e-15f && result.shared_insertions == 1u,
+              "The same two loads on a light wire must admit a shared buffer");
+      }
+    } else if (trial == Trial::kGuardedBatch) {
+      check(result.inserted_buffers == 0u && result.setup_rollbacks == 1u &&
+                after.raw_setup_wns >= 40e-12f,
+            "Adding 15 ps to the 25 ps margin must reject the marginal batch");
+    } else if (trial == Trial::kTightSetup) {
+      check(before.raw_setup_wns > 0.0f && before.raw_setup_wns < 5e-12f &&
+                result.shared_insertions == 1u && approx(after.raw_setup_wns, before.raw_setup_wns),
+            "A tight unrelated output must retain its slack without blocking a safe cushion");
+    } else {
+      check(result.shared_insertions == 1u && after.raw_setup_wns > 25e-12f &&
+                after.raw_setup_wns < 40e-12f,
+            "The default setup margin must admit the same marginal batch");
+    }
+    session.flushAllAndDetach();
+  }
+}
+
+void testSmallDelayGuardedSibling(const std::filesystem::path& root) {
+  using namespace ecc_placeopt;
+  using test_support::readText;
+  using test_support::writeText;
+  // Slightly larger buffer Cin (+0.35 fF over DFFX1/D = 4 fF) creates a positive
+  // but sub-0.5 ps sibling delay so the old `d_sib <= 0.5 ps` early return bypassed
+  // the 15 ps post-GR sibling guard.
+  auto cap_lib = readText(root / "fast.lib");
+  cap_lib.replace(cap_lib.find("capacitance : 0.004;"),
+                  std::string("capacitance : 0.004;").size(), "capacitance : 0.00435;");
+  writeText(root / "fast_sib.lib", cap_lib);
+
+  auto def = readText(root / "design.def");
+  def.replace(def.find("COMPONENTS 3 ;"), std::string("COMPONENTS 3 ;").size(),
+              "COMPONENTS 6 ;\n- u_sib BUF_FAST + PLACED ( 8000 2000 ) FS ;\n"
+              "- u_sib2 BUF_FAST + PLACED ( 10000 2000 ) FS ;\n"
+              "- ff_sib DFFX1 + PLACED ( 12000 2000 ) FS ;");
+  def.insert(def.find("( ff1 CK )"), "( ff_sib CK ) ");
+  def.insert(def.find("( ff1 D )"), "( u_sib A ) ");
+  def.replace(def.find("NETS 5 ;"), std::string("NETS 5 ;").size(),
+              "NETS 7 ;\n- sib_m ( u_sib Y ) ( u_sib2 A ) ;\n- sib_d ( u_sib2 Y ) ( ff_sib D ) ;");
+  writeText(root / "wave.def", def);
+
+  for (const bool tight_sibling : {true, false}) {
+    // Two sibling buffers (~85 ps) give ff1/D ~100 ps setup headroom while placing
+    // u_sib/A at ~17.1 ps (above 15 ps guard, below 17 ps guard + 2 ps floor) for
+    // period=0.252 vs ~30 ps for period=0.265.
+    writeText(root / "wave.sdc",
+              tight_sibling ? "create_clock -name clk -period 0.252 [get_ports clk]\n"
+                            : "create_clock -name clk -period 0.265 [get_ports clk]\n");
+    ecc_placeopt_native::resetData();
+    check(ecc_placeopt_native::initConfig({root / "db.json", "", ""}) &&
+              ecc_placeopt_native::initTechLef(root / "tech.lef") &&
+              ecc_placeopt_native::initLef({root / "cells.lef"}) &&
+              ecc_placeopt_native::readDef(root / "wave.def"), "small-delay sibling load");
+    ieco::EcoSession session;
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    auto& routing = session.routing();
+    check(dv.attachFromCurrentIdm(), "small-delay sibling design attach");
+    ieco::OpenStaAttachConfig cfg;
+    cfg.max_lib_paths = {(root / "cells.lib").string(), (root / "fast_sib.lib").string()};
+    cfg.min_lib_paths = cfg.max_lib_paths;
+    cfg.sdc_path = (root / "wave.sdc").string();
+    cfg.top_module_name = "v2_top";
+    cfg.thread_count = 1;
+    check(tv.attachFromOpenSta(cfg), "small-delay sibling OpenSTA attach");
+    ieco::RoutingConfig gr;
+    gr.use_exact_egr = false;
+    gr.skip_timing_rc_extract = true;
+    gr.gcell_pitch_dbu = 400;
+    check(routing.attachFromGlobalRoute(gr), "small-delay sibling routing attach");
+    routing.updateDirtyNets(0);
+    analysis::ParasiticEstimatorOptions rc;
+    rc.signal_res_ohm_per_m = 5.0e6;
+    rc.signal_cap_f_per_m = 1.0e-10;
+    rc.layer_rc_override.assign(2, {5.0e6, 1.0e-10, 1.0});
+    rc.early_layer_rc_override.assign(2, {5.0e6, 1.0e-10, 1.0});
+    analysis::ParasiticEstimator routed(dv, tv, &routing, rc);
+    routed.estimateAllPlacementRc();
+    tv.updateIncremental();
+    const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+    const auto sib_pin = dv.findInstPin(dv.findInst("u_sib"), "A");
+    const float sib_ss = tv.pinWorstSlack(sib_pin, ieco::CornerMode::kLate);
+    const auto ff1_pin = dv.findInstPin(dv.findInst("ff1"), "D");
+    const float ff1_hold = tv.endpointWorstSlack(ff1_pin, ieco::CornerMode::kEarly);
+    check(ff1_hold > 0.0f && ff1_hold < 40e-12f, "ff1/D must enter cushion hold mode");
+    opt::RepairHoldOptions opts;
+    opts.zero_area_first = false;
+    opts.hold_margin_s = 40e-12f;
+    opts.max_passes = 1;
+    opts.max_iters_per_pass = 1;
+    const auto result = opt::runRepairHold(session, routed, scale, nullptr, opts);
+    if (tight_sibling) {
+      check(sib_ss > 15e-12f && sib_ss < 17.5e-12f && result.inserted_buffers == 0u,
+            "Sub-0.5 ps sibling delay must still honor the active post-GR sibling guard (sib_ss=" +
+                std::to_string(sib_ss * 1e12f) + "ps bufs=" +
+                std::to_string(result.inserted_buffers) + ")");
+    } else {
+      check(sib_ss > 25e-12f && result.inserted_buffers == 1u,
+            "Ample sibling headroom must admit the same cushion hold buffer (sib_ss=" +
+                std::to_string(sib_ss * 1e12f) + "ps bufs=" +
+                std::to_string(result.inserted_buffers) + ")");
+    }
+    session.flushAllAndDetach();
+  }
+}
+
 // Two same-footprint buffers in separate leakage groups. The slower buffer
 // adds a constant 20 or 40 ps to the only constrained register path.
 void testOpenStaMandatoryHoldSwap() {
@@ -5351,6 +5658,9 @@ END )LEF" + name + "\n");
     };
     writeText(root / "fast.lib", bufferLib("BUF_FAST", 100, 41));
     writeText(root / "m2.lib", bufferLib("BUF_M2", 100, 41));
+    testPostGrHoldWaves(root);
+    testPostGrSharedHold(root);
+    testSmallDelayGuardedSibling(root);
     for (int spend_ps : {20, 40}) {
       writeText(root / "slow.lib", bufferLib("BUF_SLOW", 1, 41 + spend_ps));
       ecc_placeopt_native::resetData();
@@ -5978,6 +6288,7 @@ int main() {
     testC5UsefulSkew();
     testDaboulHeldEdgeWeightsAndRound2Options();
     testHoldDisplacementBudget();
+    testHoldRetryPolicy();
     testPostGrPassTolerance();
     testHoldUpstreamEdgeAndCushion();
     testHoldMarginFloorAndColdVtReserve();

@@ -13,6 +13,8 @@
 #include <map>
 #include <queue>
 #include <set>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 
@@ -607,10 +609,9 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
       !opts.zero_displacement_only && eval.abacus() && eval.abacus()->active() &&
       eval.abacus()->averageSubrowUtilization() >= opts.max_utilization;
 
-  // Precompute critical arc baseline ONCE per driver for conservative analytical pre-filtering
-  // (never skips any candidate when local DRV exists, cell is sequential, or slew/cap improves).
-  const bool can_ana_prefilter =
-      (base.totalLocalDrv() == 0u) && !design.isInstSequential(inst) && (cur_info != nullptr);
+  // A sequential driver's launch arc starts at CK. Without a usable arc, keep the trial.
+  const bool is_seq = design.isInstSequential(inst);
+  const bool can_ana_prefilter = (base.totalLocalDrv() == 0u) && (cur_info != nullptr);
   std::string_view ana_in_term;
   std::string_view ana_out_term;
   float ana_load_cap_f = 0.0f;
@@ -643,6 +644,11 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
     ieco::PinId crit_in_p = ieco::kInvalidId;
     float worst_o_slk = std::numeric_limits<float>::infinity();
     float worst_i_slk = std::numeric_limits<float>::infinity();
+    auto lateSlew = [&](ieco::PinId p) {
+      const float rise = eval.timing().pinSlew(p, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      const float fall = eval.timing().pinSlew(p, ieco::CornerMode::kLate, ieco::RiseFall::kFall);
+      return std::max(std::isfinite(rise) ? rise : 0.0f, std::isfinite(fall) ? fall : 0.0f);
+    };
     for (ieco::PinId p : design.instPins(inst)) {
       if (!design.isPinAlive(p)) continue;
       const auto dir = design.pinDir(p);
@@ -652,7 +658,15 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
           worst_o_slk = std::isfinite(sl) ? sl : worst_o_slk;
           crit_out_p = p;
         }
-      } else if (dir == ieco::PinDir::kInput && !eval.timing().isClockPin(p)) {
+      } else if (dir == ieco::PinDir::kInput && eval.timing().isClockPin(p) == is_seq) {
+        if (is_seq) {
+          const float slew = lateSlew(p);
+          if (slew > ana_in_slew_s) {
+            ana_in_slew_s = slew;
+            crit_in_p = p;
+          }
+          continue;
+        }
         const float sl = eval.timing().pinWorstSlack(p, ieco::CornerMode::kLate);
         if (crit_in_p == ieco::kInvalidId || (std::isfinite(sl) && sl < worst_i_slk)) {
           worst_i_slk = std::isfinite(sl) ? sl : worst_i_slk;
@@ -664,9 +678,7 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
       const ieco::NetId on = design.pinNet(crit_out_p);
       if (on != ieco::kInvalidId && design.isNetAlive(on)) {
         const float lc = eval.timing().netTotalCap(on, ieco::CornerMode::kLate);
-        const float slr = eval.timing().pinSlew(crit_in_p, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
-        const float slf = eval.timing().pinSlew(crit_in_p, ieco::CornerMode::kLate, ieco::RiseFall::kFall);
-        const float islw = std::max(std::isfinite(slr) ? slr : 0.0f, std::isfinite(slf) ? slf : 0.0f);
+        const float islw = is_seq ? ana_in_slew_s : lateSlew(crit_in_p);
         if (std::isfinite(lc) && lc > 0.0f && islw > 0.0f) {
           ana_in_term = design.pinTermName(crit_in_p);
           ana_out_term = design.pinTermName(crit_out_p);
@@ -680,6 +692,7 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
   }
 
   for (ieco::MasterId cand_m : cands) {
+    if (opts.trial_budget.exhausted(eval)) break;
     if (cand_m == cur_m) continue;
     if (opts.rejected_trial_cache && opts.rejected_trial_cache->isRejected(inst, cand_m)) {
       continue;
@@ -702,13 +715,36 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
 
     const auto* ni = candidates.info(cand_m);
     if (ana_base_delay_s > 0.0f && ni != nullptr) {
-      float cd = -1.0f, cslew = -1.0f;
-      predictArcWorst(cand_m, ana_in_term, ana_out_term, ana_load_cap_f, ana_in_slew_s, cd, cslew);
-      if (detail::isAnalyticallyDominatedUpsize(base.totalLocalDrv(), ana_base_delay_s,
-                                                ana_base_slew_s, cd, cslew, cur_info->input_cap_f,
-                                                ni->input_cap_f, cs.w, ns.w)) {
-        if (opts.rejected_trial_cache) opts.rejected_trial_cache->markRejected(inst, cand_m);
-        continue;
+      bool seq_reduces_data_cap = false;
+      if (is_seq) {
+        for (ieco::PinId p : design.instPins(inst)) {
+          if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput ||
+              eval.timing().isClockPin(p)) {
+            continue;
+          }
+          const std::string_view term = design.pinTermName(p);
+          if (term.empty()) continue;
+          for (const auto rf : {ieco::RiseFall::kRise, ieco::RiseFall::kFall}) {
+            const float cur_c = eval.timing().masterPinCap(cur_m, term, ieco::CornerMode::kLate, rf);
+            const float cand_c = eval.timing().masterPinCap(cand_m, term, ieco::CornerMode::kLate, rf);
+            if (std::isfinite(cur_c) && std::isfinite(cand_c) && cand_c < cur_c - 1e-18f) {
+              seq_reduces_data_cap = true;
+              break;
+            }
+          }
+          if (seq_reduces_data_cap) break;
+        }
+      }
+      if (!seq_reduces_data_cap) {
+        float cd = -1.0f, cslew = -1.0f;
+        predictArcWorst(cand_m, ana_in_term, ana_out_term, ana_load_cap_f, ana_in_slew_s, cd,
+                        cslew);
+        if (detail::isAnalyticallyDominatedUpsize(base.totalLocalDrv(), ana_base_delay_s,
+                                                  ana_base_slew_s, cd, cslew, cur_info->input_cap_f,
+                                                  ni->input_cap_f, cs.w, ns.w)) {
+          if (opts.rejected_trial_cache) opts.rejected_trial_cache->markRejected(inst, cand_m);
+          continue;
+        }
       }
     }
 
@@ -844,6 +880,7 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
     if (opts.dry_run) {
       return best_outcome;
     }
+    if (opts.trial_budget.exhausted(eval)) return out;
     analysis::LocalConeEvaluator::TrialScope commit_trial(eval, {&inst, 1}, local_nets);
     if (design.replaceMaster(inst, best_m)) {
       if (!opts.zero_displacement_only && eval.abacus()) {
@@ -899,6 +936,7 @@ analysis::LocalConeMetrics polishFrozenConeInTrial(
       analysis::LocalConeMetrics win_metrics = best;
 
       for (ieco::MasterId cm : cands) {
+        if (opts.trial_budget.exhausted(eval)) break;
         if (cm == cur_m) continue;
         const int32_t nw = design.masterSize(cm).w;
         if (at_util_cap && nw > cur_w) continue;
@@ -1034,6 +1072,7 @@ std::optional<StructuralProposal> probeUpsizePair(ieco::InstId drv_inst, ieco::I
 
   for (ieco::MasterId cd : dcands) {
     for (ieco::MasterId cs : scands) {
+      if (opts.trial_budget.exhausted(eval)) return best_prop;
       if (at_util_cap &&
           (design.masterSize(cd).w > design.masterSize(cur_d).w ||
            design.masterSize(cs).w > design.masterSize(cur_s).w)) {
@@ -1182,6 +1221,7 @@ std::optional<StructuralProposal> probeUpsizePair(ieco::InstId drv_inst, ieco::I
       const ieco::PinId p0 = s_ins.front();
       const std::string_view t0 = design.pinTermName(p0);
       for (size_t j = 1; j < s_ins.size(); ++j) {
+        if (opts.trial_budget.exhausted(eval)) return best_prop;
         const ieco::PinId pj = s_ins[j];
         if (design.pinNet(pj) == design.pinNet(p0)) continue;
         if (!candidates.areInputTermsSymmetric(best_cs, t0, design.pinTermName(pj))) continue;
@@ -1335,6 +1375,7 @@ SetupOpOutcome trySwapEquivalentPins(ieco::InstId inst, analysis::LocalConeEvalu
     const ieco::NetId na = design.pinNet(p0);
     const ieco::NetId nb = design.pinNet(pj);
     if (na == nb) continue;
+    if (opts.trial_budget.exhausted(eval)) return out;
     analysis::LocalConeEvaluator::TrialScope trial(eval, {&inst, 1}, local_nets);
     trial.markEquivalentPinSwapNet(na);
     trial.markEquivalentPinSwapNet(nb);
@@ -1398,6 +1439,7 @@ SetupOpOutcome trySwapEquivalentPins(ieco::InstId inst, analysis::LocalConeEvalu
         const ieco::NetId na1 = design.pinNet(pa1), na2 = design.pinNet(pa2);
         const ieco::NetId nb1 = design.pinNet(pb1), nb2 = design.pinNet(pb2);
         if ((na1 == nb1 && na2 == nb2) || (na1 == nb2 && na2 == nb1)) continue;
+        if (opts.trial_budget.exhausted(eval)) return out;
         analysis::LocalConeEvaluator::TrialScope trial(eval, {&inst, 1}, local_nets);
         for (ieco::NetId nn : {na1, na2, nb1, nb2}) trial.markEquivalentPinSwapNet(nn);
         detail::PinPermutation perm;
@@ -1627,6 +1669,7 @@ std::optional<StructuralProposal> probeCloneInst(ieco::InstId inst,
           ? measureNegativeSlackSum(design, timing, sib_watched)
           : 0.0;
   const auto base = eval.measureCone(watched, local_nets);
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   const auto eval_base = (opts.use_gr_routes && rv != nullptr)
                              ? eval.measureSteinerBaseline({&inst, 1}, watched, local_nets)
                              : base;
@@ -1690,6 +1733,7 @@ std::optional<StructuralProposal> probeCloneInst(ieco::InstId inst,
         opts.field_port ? opts.field_port->localAreaPenaltyFactor(clone_loc) : 1.0f;
 
     for (const auto& [om, pm] : master_pairs) {
+      if (opts.trial_budget.exhausted(eval)) return best_prop;
       if (blocksStructuralEdit(timing, om) || blocksStructuralEdit(timing, pm)) continue;
       analysis::LocalConeEvaluator::TrialScope trial(eval, {&inst, 1}, local_nets);
       trial.trackAllIncidentOriginalNets(inst);
@@ -1965,6 +2009,7 @@ std::optional<StructuralProposal> probeMoveInstTowardCriticalCenter(
 
   std::optional<StructuralProposal> best_mv;
   for (double frac : step_fracs) {
+    if (opts.trial_budget.exhausted(eval)) break;
     int64_t dx = static_cast<int64_t>(std::llround(static_cast<double>(full_dx) * frac));
     int64_t dy = static_cast<int64_t>(std::llround(static_cast<double>(full_dy) * frac));
     const int64_t d_step = std::abs(dx) + std::abs(dy);
@@ -2454,6 +2499,7 @@ std::optional<StructuralProposal> evaluateVgPlan(
     const CellCandidates& candidates, const SetupOpOptions& opts, const DualPolarityVgResult& vg,
     const std::vector<ieco::PinId>& siblings, bool split_branch, bool unload,
     bool allow_polish = true, VgEvalCache* cache = nullptr) {
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   auto& design = eval.design();
   auto& timing = eval.timing();
   const auto dp = design.netDriverPin(net);
@@ -2558,6 +2604,7 @@ std::optional<StructuralProposal> evaluateVgPlan(
       cache->eval_base[ridx] = eval_base;
     }
   }
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   std::optional<analysis::LocalConeMetrics> resize_only;
   if (resize) {
     if (cache) {
@@ -2585,6 +2632,7 @@ std::optional<StructuralProposal> evaluateVgPlan(
   double added_leak_w = 0.0;
   double field_mult = 1.0;
 
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
   if (resize) {
     const auto old_sz = design.masterSize(design.instMaster(di));
@@ -3670,6 +3718,7 @@ std::optional<StructuralProposal> probeLoadIsolation(ieco::NetId net,
   // When live ExactEgr + CapTable3D trial routing is active, evaluate against the live 3D GR
   // baseline `base` (consistent with TrialScope's estimateNetTrialGlobalRouteRc) instead of
   // falling back to 2D Steiner!
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   const auto eval_base = (opts.use_gr_routes && rv != nullptr && !rv->isUsingExactEgr())
                              ? eval.measureSteinerBaseline(seeds, watched, {&net, 1})
                              : base;
@@ -3678,6 +3727,7 @@ std::optional<StructuralProposal> probeLoadIsolation(ieco::NetId net,
 
   std::optional<StructuralProposal> best_prop;
   for (const auto& cand : screened) {
+    if (opts.trial_budget.exhausted(eval)) break;
     const bool whole_logic = logic && cand.moved_pins.size() == linfo.size();
     ieco::BufferTreePlan plan;
     plan.net = net;
@@ -3734,6 +3784,7 @@ std::optional<StructuralProposal> probeLoadIsolation(ieco::NetId net,
                                 (base.totalLocalDrv() > 0 && fast.totalLocalDrv() < base.totalLocalDrv());
       if (fw < -opts.wns_tolerance_s - 3e-12f) continue;
       if (!(fc > 0.5e-12f || fw > 0.5e-12f || ft > 2e-12f || fast_drv_win)) continue;
+      if (opts.trial_budget.exhausted(eval)) break;
       after = trial.evaluateFullIncremental(watched, created_nets);
     } else {
       after = trial.evaluateTrial(watched, created_nets);
@@ -3963,6 +4014,7 @@ std::optional<StructuralProposal> probeInverterPair(ieco::NetId net,
   // When live ExactEgr + CapTable3D trial routing is active, evaluate against the live 3D GR
   // baseline `base` (consistent with TrialScope's estimateNetTrialGlobalRouteRc) instead of
   // falling back to 2D Steiner!
+  if (opts.trial_budget.exhausted(eval)) return std::nullopt;
   const auto eval_base = (opts.use_gr_routes && rv != nullptr && !rv->isUsingExactEgr())
                              ? eval.measureSteinerBaseline(seeds, watched, {&net, 1})
                              : base;
@@ -3973,6 +4025,7 @@ std::optional<StructuralProposal> probeInverterPair(ieco::NetId net,
   std::optional<StructuralProposal> best_prop;
   std::set<std::pair<ieco::MasterId, ieco::MasterId>> tried_pairs;
   for (const auto& [i1, i2] : pairs) {
+    if (opts.trial_budget.exhausted(eval)) break;
     const auto& m1 = fast_invs[i1];
     const auto& m2 = fast_invs[i2];
     if (!tried_pairs.emplace(m1.master, m2.master).second) continue;
@@ -4063,6 +4116,7 @@ std::optional<StructuralProposal> probeInverterPair(ieco::NetId net,
                                 (base.totalLocalDrv() > 0 && fast.totalLocalDrv() < base.totalLocalDrv());
       if (fw < -opts.wns_tolerance_s - 3e-12f) continue;
       if (!(fc > 0.5e-12f || fw > 0.5e-12f || ft > 2e-12f || fast_drv_win)) continue;
+      if (opts.trial_budget.exhausted(eval)) break;
       after = trial.evaluateFullIncremental(watched, created_nets);
     } else {
       after = trial.evaluateTrial(watched, created_nets);
@@ -4149,28 +4203,13 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
       !design.isPinAlive(endpoint_pin) || design.pinInst(endpoint_pin) != ff_inst) {
     return out;
   }
+  if (detail::isProtectedClockComb(design, timing, ff_inst)) return out;
   const ieco::MasterId cur_m = design.instMaster(ff_inst);
-  if (timing.isMasterClockGating(cur_m) || timing.isMasterMacro(cur_m)) return out;
+  if (timing.isMasterMacro(cur_m) || timing.isMasterClockGating(cur_m) ||
+      !design.isMasterCore(cur_m)) return out;
 
-  const std::string data_term(design.pinTermName(endpoint_pin));
-  auto cands = candidates.endpointFfCandidates(
-      cur_m, design, timing, data_term, opts.zero_displacement_only, 8);
-  // ALWAYS include faster same-drive same-footprint VT siblings
-  // (0 displacement, 0 area, 0 CK-cap growth!) so HVT->RVT->LVT Capture FF promotions
-  // (+38..+84ps t_su(D) reduction) are never missed by drive-sorted candidate truncation!
-  const auto* cur_ci_ep = candidates.info(cur_m);
-  if (cur_ci_ep) {
-    const auto cur_sz_ep = design.masterSize(cur_m);
-    for (ieco::MasterId vm : candidates.sameDriveVtCandidates(cur_m)) {
-      const auto* vci = candidates.info(vm);
-      if (!vci || vci->vt_rank <= cur_ci_ep->vt_rank) continue;
-      const auto vsz = design.masterSize(vm);
-      if (vsz.w != cur_sz_ep.w || vsz.h != cur_sz_ep.h) continue;
-      if (std::find(cands.begin(), cands.end(), vm) == cands.end()) {
-        cands.insert(cands.begin(), vm);
-      }
-    }
-  }
+  const auto cands = candidates.endpointFfCandidates(
+      cur_m, design, timing, design.pinTermName(endpoint_pin), opts.zero_displacement_only, 5);
   if (cands.empty()) return out;
 
   // Capture FF clock-pin baseline cap for two-sided CK-cap protection.
@@ -4265,12 +4304,21 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
       !opts.zero_displacement_only && eval.abacus() && eval.abacus()->active() &&
       eval.abacus()->averageSubrowUtilization() >= opts.max_utilization;
 
+  const auto cs = design.masterSize(cur_m);
+  auto* cache = opts.rejected_trial_cache;
+  auto reject = [&](ieco::MasterId master) {
+    if (cache) cache->markRejected(ff_inst, master);
+  };
+  bool any_theta_reject = false;
   for (ieco::MasterId cand_m : cands) {
-    if (cand_m == cur_m) continue;
-    const auto cs = design.masterSize(cur_m);
+    if (opts.trial_budget.exhausted(eval)) break;
+    if (cache && cache->isRejected(ff_inst, cand_m)) continue;
     const auto ns = design.masterSize(cand_m);
-    if (opts.zero_displacement_only && (ns.w > cs.w || ns.h != cs.h)) continue;
-    if (at_util_cap && ns.w > cs.w) continue;
+    if ((opts.zero_displacement_only && (ns.w > cs.w || ns.h != cs.h)) ||
+        (at_util_cap && ns.w > cs.w)) {
+      reject(cand_m);
+      continue;
+    }
     float delta_ck_cap = 0.0f;
     if (!ck_term.empty() && cur_ck_cap > 0.0f) {
       const float ncr = timing.masterPinCap(cand_m, ck_term, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
@@ -4278,37 +4326,58 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
       const float cand_ck = std::max(std::isfinite(ncr) ? ncr : 0.0f, std::isfinite(ncf) ? ncf : 0.0f);
       delta_ck_cap = std::max(0.0f, cand_ck - cur_ck_cap);
       // Avoid blowing up clock-tree load cap when wider FFs double CK cap on a critical leaf.
-      if (ns.w > cs.w && cand_ck > cur_ck_cap * 1.40f + 1.5e-15f) continue;
+      if (ns.w > cs.w && cand_ck > cur_ck_cap * 1.40f + 1.5e-15f) {
+        reject(cand_m);
+        continue;
+      }
     }
 
     analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
-    if (!design.replaceMaster(ff_inst, cand_m)) continue;
+    if (!design.replaceMaster(ff_inst, cand_m)) {
+      reject(cand_m);
+      continue;
+    }
     if (!opts.zero_displacement_only && eval.abacus() && ns.w != cs.w) {
       eval.abacus()->resizeCell(ff_inst, ns.w);
-      if (!trial.flushAbacusMoves()) continue;
+      if (!trial.flushAbacusMoves()) {
+        reject(cand_m);
+        continue;
+      }
       const auto new_loc = design.instLocation(ff_inst);
       const int64_t disp =
           std::abs(static_cast<int64_t>(new_loc.x) - static_cast<int64_t>(orig_loc.x)) +
           std::abs(static_cast<int64_t>(new_loc.y) - static_cast<int64_t>(orig_loc.y));
-      if (disp > max_disp_dbu || trial.maxAbacusDisplacementDbu() > max_neighbor_disp_dbu) continue;
+      if (disp > max_disp_dbu || trial.maxAbacusDisplacementDbu() > max_neighbor_disp_dbu) {
+        reject(cand_m);
+        continue;
+      }
     }
 
     const auto after = trial.evaluateTrial(watched, local_nets);
-    if (!passesHoldAndDrvGuard(base, after, opts)) continue;
+    if (!passesHoldAndDrvGuard(base, after, opts)) {
+      reject(cand_m);
+      continue;
+    }
     const float after_ep_slack = timing.pinWorstSlack(endpoint_pin, ieco::CornerMode::kLate);
     const float after_out_slack = worstSlackOf(out_watched);
-    if (!std::isfinite(after_ep_slack)) continue;
+    if (!std::isfinite(after_ep_slack)) {
+      reject(cand_m);
+      continue;
+    }
 
     const float ep_g = after_ep_slack - base_ep_slack;
     const float wns_g = after.global_wns - base.global_wns;
     const float cone_g = after.cone_worst_slack - base.cone_worst_slack;
     // Require real improvement on the capture endpoint itself (prevents Q-drive ping-pong!).
-    if (ep_g <= std::max(opts.min_gain_s, 1e-12f)) continue;
-    if (wns_g < -opts.wns_tolerance_s) continue;
-    if (cone_g < -opts.wns_tolerance_s) continue;
+    if (ep_g <= std::max(opts.min_gain_s, 1e-12f) || wns_g < -opts.wns_tolerance_s ||
+        cone_g < -opts.wns_tolerance_s) {
+      reject(cand_m);
+      continue;
+    }
     // Never turn an outgoing Q path into a worse bottleneck than the endpoint itself!
     if (std::isfinite(base_out_slack) && std::isfinite(after_out_slack) &&
         after_out_slack < std::min(base_out_slack, base_ep_slack) - opts.wns_tolerance_s) {
+      reject(cand_m);
       continue;
     }
     // Two-sided outgoing Q early-hold guard when dual corner is active.
@@ -4323,7 +4392,10 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
           break;
         }
       }
-      if (q_hold_bad) continue;
+      if (q_hold_bad) {
+        reject(cand_m);
+        continue;
+      }
     }
     // Mild physical CK-cap growth tie-break penalty (~500 Ohm * delta_ck_cap) so zero-width
     // HVT->LVT Capture FF promotions cleanly beat wider FFs with extra clock load!
@@ -4344,11 +4416,17 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
       const double t_val = opts.bonn_cost_model->evaluateTimingValue(
           opts.cone_weight, static_cast<double>(ep_g) * cal, static_cast<double>(wns_g) * cal,
           0.0, rem_gap, 0.0);
-      if (t_val <= 0.0) continue;
+      if (t_val <= 0.0) {
+        reject(cand_m);
+        continue;
+      }
       const auto cb = opts.bonn_cost_model->evaluateCost(d_area_um2, d_leak_w, tot_disp_um, 0,
                                                          static_cast<double>(field_mult));
       const double roi = opts.bonn_cost_model->computeRoi(t_val, cb);
-      if (!cb.is_tier0 && roi < opts.roi_shadow_price_s) continue;
+      if (!cb.is_tier0 && roi < opts.roi_shadow_price_s) {
+        any_theta_reject = true;
+        continue;
+      }
       const bool beats = (best_m == ieco::kInvalidId) || (roi > best_score);
       if (beats) {
         best_score = roi;
@@ -4378,7 +4456,11 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
     const double eff_gain =
         std::max(static_cast<double>(ep_g), static_cast<double>(wns_g)) -
         std::max(0.0, dap_pen * pen_scale) - ck_pen_s;
-    if (eff_gain > std::max<double>(opts.min_gain_s, 1e-12) && eff_gain > best_score) {
+    if (!(eff_gain > std::max<double>(opts.min_gain_s, 1e-12))) {
+      reject(cand_m);
+      continue;
+    }
+    if (eff_gain > best_score) {
       best_score = eff_gain;
       best_m = cand_m;
       best_outcome.wns_gain_s = wns_g;
@@ -4391,27 +4473,32 @@ SetupOpOutcome tryEndpointFFMove(ieco::InstId ff_inst, ieco::PinId endpoint_pin,
     }
   }
 
-  if (best_m != ieco::kInvalidId) {
-    if (opts.dry_run) {
-      return best_outcome;
-    }
-    analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, local_nets);
-    if (design.replaceMaster(ff_inst, best_m)) {
-      if (!opts.zero_displacement_only && eval.abacus()) {
-        const auto cs = design.masterSize(cur_m);
-        const auto ns = design.masterSize(best_m);
-        if (ns.w != cs.w) {
-          eval.abacus()->resizeCell(ff_inst, ns.w);
-          if (!commit_trial.flushAbacusMoves()) return out;
-        }
+  if (best_m == ieco::kInvalidId) {
+    out.rejected_by_theta_only = any_theta_reject;
+    return out;
+  }
+  if (opts.dry_run) return best_outcome;
+  if (opts.trial_budget.exhausted(eval)) return out;
+
+  analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, local_nets);
+  if (!design.replaceMaster(ff_inst, best_m)) {
+    reject(best_m);
+    return out;
+  }
+  if (!opts.zero_displacement_only && eval.abacus()) {
+    const auto ns = design.masterSize(best_m);
+    if (ns.w != cs.w) {
+      eval.abacus()->resizeCell(ff_inst, ns.w);
+      if (!commit_trial.flushAbacusMoves()) {
+        reject(best_m);
+        return out;
       }
-      commit_trial.evaluateTrial(watched, local_nets);
-      commit_trial.commit();
-      best_outcome.committed = true;
-      return best_outcome;
     }
   }
-  return out;
+  commit_trial.evaluateTrial(watched, local_nets);
+  commit_trial.commit();
+  best_outcome.committed = true;
+  return best_outcome;
 }
 
 std::optional<float> singleOutputLoadSlack(const ieco::DesignView& design,
@@ -4591,6 +4678,7 @@ SetupOpOutcome tryLoadDownsizeOnNet(ieco::NetId crit_net, float side_slack_floor
     float best_tns_g = 0.0f;
 
     for (ieco::MasterId cand_m : dcands) {
+      if (opts.trial_budget.exhausted(eval)) return out;
       const auto* ci = candidates.info(cand_m);
       if (!ci || ci->input_cap_f >= cur_info->input_cap_f * 0.96f) continue;
 
@@ -4630,6 +4718,7 @@ SetupOpOutcome tryLoadDownsizeOnNet(ieco::NetId crit_net, float side_slack_floor
       }
     }
     if (best_cand != ieco::kInvalidId) {
+      if (opts.trial_budget.exhausted(eval)) return out;
       analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, local_nets);
       if (design.replaceMaster(sib_inst, best_cand)) {
         bool legal_ok = true;
@@ -4949,6 +5038,7 @@ std::optional<StructuralProposal> probeChainResize(std::span<const ieco::InstId>
   const float chain_gain_floor = agg_ops ? 2.5e-12f : 6e-12f;
 
   for (const auto& cm : assignments) {
+    if (opts.trial_budget.exhausted(eval)) break;
     std::vector<std::pair<ieco::InstId, ieco::MasterId>> replacements;
     replacements.reserve(K);
     for (size_t i = 0; i < K; ++i) {
@@ -5195,6 +5285,7 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
       if (di != ieco::kInvalidId && design.isInstAlive(di)) seeds.push_back(di);
     }
     const auto base = eval.measureCone(watched, orig_nets);
+    if (opts.trial_budget.exhausted(eval)) return out;
     analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, orig_nets);
     if (design.removeBuffer(inst) && design.removeBuffer(prev_inst)) {
       if (eval.abacus()) {
@@ -5307,6 +5398,7 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
       if (opts.zero_displacement_only && (nsz.w > cur_sz.w || nsz.h != cur_sz.h)) continue;
       if (nsz.h != cur_sz.h) continue;
 
+      if (opts.trial_budget.exhausted(eval)) return out;
       analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, orig_nets);
       if (!applyFusion(fm, fc.pin_map)) continue;
       if (eval.abacus()) {
@@ -5348,6 +5440,7 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
       }
     }
     if (best_fused != ieco::kInvalidId) {
+      if (opts.trial_budget.exhausted(eval)) return out;
       analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, orig_nets);
       if (applyFusion(best_fused, best_pin_map)) {
         if (eval.abacus()) {
@@ -5512,6 +5605,7 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
         std::vector<ieco::InstId> seeds{prev_inst, inst};
         const auto base = eval.measureCone(watched, local_nets);
 
+        if (opts.trial_budget.exhausted(eval)) return out;
         analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
         if (design.disconnectPin(p_late) && design.disconnectPin(p_early) &&
             design.connectPin(p_late, net_early) && design.connectPin(p_early, net_late)) {
@@ -5540,6 +5634,7 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
 SetupOpOutcome tryUnbufferInst(ieco::InstId buf_inst, analysis::LocalConeEvaluator& eval,
                                const SetupOpOptions& opts, const CellCandidates* candidates) {
   SetupOpOutcome out;
+  if (opts.trial_budget.exhausted(eval)) return out;
   auto& design = eval.design();
   auto& timing = eval.timing();
   ieco::PinId in_drv;
@@ -5613,6 +5708,7 @@ SetupOpOutcome tryUnbufferInst(ieco::InstId buf_inst, analysis::LocalConeEvaluat
   SetupOpOutcome best_out;
 
   for (ieco::MasterId up_m : up_cands) {
+    if (opts.trial_budget.exhausted(eval)) break;
     analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, pair_nets);
     if (!design.removeBuffer(buf_inst)) continue;
     if (eval.abacus()) eval.abacus()->removeCell(buf_inst);
@@ -5659,6 +5755,7 @@ SetupOpOutcome tryUnbufferInst(ieco::InstId buf_inst, analysis::LocalConeEvaluat
       best_out.committed = false;
       return best_out;
     }
+    if (opts.trial_budget.exhausted(eval)) return out;
     analysis::LocalConeEvaluator::TrialScope commit_trial(eval, seeds, pair_nets);
     if (design.removeBuffer(buf_inst)) {
       if (eval.abacus()) eval.abacus()->removeCell(buf_inst);
@@ -5690,6 +5787,7 @@ SetupOpOutcome applyStructuralProposal(const StructuralProposal& prop,
                                        const analysis::TechDesignScale& scale,
                                        const SetupOpOptions& opts) {
   SetupOpOutcome out;
+  if (opts.trial_budget.exhausted(eval)) return out;
   auto& design = eval.design();
   auto& timing = eval.timing();
   const ieco::RoutingView* rv = eval.routing().isAttached() ? &eval.routing() : nullptr;
@@ -5783,6 +5881,7 @@ SetupOpOutcome applyStructuralProposal(const StructuralProposal& prop,
                                  : base;
       const int64_t max_clone_nb_disp = row_h * (opts.use_gr_routes ? 8 : 12);
 
+      if (opts.trial_budget.exhausted(eval)) return out;
       analysis::LocalConeEvaluator::TrialScope trial(eval, {&inst, 1}, local_nets);
       trial.trackAllIncidentOriginalNets(inst);
       const ieco::InstId cloned =
@@ -6003,10 +6102,12 @@ SetupOpOutcome applyStructuralProposal(const StructuralProposal& prop,
                                  : base;
       std::optional<analysis::LocalConeMetrics> resize_only;
       if (resize) {
+        if (opts.trial_budget.exhausted(eval)) return out;
         resize_only = measureVgResizeOnly(eval, di, net, prop.vg_driver_master, watched, local_nets);
         if (!resize_only) return out;
       }
 
+      if (opts.trial_budget.exhausted(eval)) return out;
       analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
       if (resize) {
         if (!design.replaceMaster(di, prop.vg_driver_master)) return out;

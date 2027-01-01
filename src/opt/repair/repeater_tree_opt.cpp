@@ -580,6 +580,7 @@ void populateTreeDriverCandidates(const ExtractedRepeaterTree& tree,
   input.driver_res_ohm = 0.5f * (cur_dc.drive_res_rise_ohm + cur_dc.drive_res_fall_ohm);
   if (include_driver_candidates && !design.isInstProtected(tree.root_inst) &&
       !design.isInstFixed(tree.root_inst) && !design.isInstDontTouch(tree.root_inst) &&
+      !detail::isProtectedClockComb(design, timing, tree.root_inst) &&
       !timing.isMasterThreeState(mid)) {
     const float cur_cin = !drv_in_t.empty() ? std::max(0.0f, timing.masterPinCap(mid, drv_in_t)) : 0.0f;
     input.driver_candidates.push_back(cur_dc);
@@ -3291,6 +3292,7 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
       const bool do_root_resize =
           (root_drv_master != ieco::kInvalidId && tree.root_inst != ieco::kInvalidId &&
            design.isInstAlive(tree.root_inst) && !design.isInstProtected(tree.root_inst) &&
+           !detail::isProtectedClockComb(design, timing, tree.root_inst) &&
            root_drv_master != design.instMaster(tree.root_inst));
       double area_delta = -static_cast<double>(orig_rep_area_dbu2);
       if (do_root_resize) {
@@ -3551,11 +3553,15 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
                           false);
       }
       if (opts.enable_dual_polarity_vg && tree.worst_leaf_slack_s < opts.slack_cutoff_s) {
+        const bool allow_root_driver_candidates =
+            opts.enable_post_rebuild_polish &&
+            (tree.root_inst == ieco::kInvalidId ||
+             !detail::isProtectedClockComb(design, timing, tree.root_inst));
         if (all_positive && tree.internal_repeaters.empty()) {
           const auto vg = solveDualPolarityVgForNet(
               tree.root_net, design, timing, eval.parasitics(), scale, candidates, rv,
               rto_resolve_site, /*include_inverters=*/true,
-              /*include_driver_candidates=*/opts.enable_post_rebuild_polish, opts.use_gr_routes);
+              /*include_driver_candidates=*/allow_root_driver_candidates, opts.use_gr_routes);
           if (vg.valid && !vg.plan.nodes.empty()) {
             evalPortfolioPlan(WinKind::kVg2p, vg.plan, false, vg.chosen_driver_master);
           }
@@ -3655,6 +3661,7 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
         }
         if (ok && best.root_driver_master != ieco::kInvalidId &&
             tree.root_inst != ieco::kInvalidId && design.isInstAlive(tree.root_inst) &&
+            !detail::isProtectedClockComb(design, timing, tree.root_inst) &&
             best.root_driver_master != design.instMaster(tree.root_inst)) {
           const int32_t old_rw = design.masterSize(design.instMaster(tree.root_inst)).w;
           ok = design.replaceMaster(tree.root_inst, best.root_driver_master);
@@ -3834,6 +3841,7 @@ RepeaterTreeOptResult runRepeaterTreeOpt(analysis::LocalConeEvaluator& eval,
         bool ok = true;
         if (best.root_driver_master != ieco::kInvalidId && tree.root_inst != ieco::kInvalidId &&
             design.isInstAlive(tree.root_inst) &&
+            !detail::isProtectedClockComb(design, timing, tree.root_inst) &&
             best.root_driver_master != design.instMaster(tree.root_inst)) {
           const int32_t old_rw = design.masterSize(design.instMaster(tree.root_inst)).w;
           ok = design.replaceMaster(tree.root_inst, best.root_driver_master);

@@ -615,6 +615,14 @@ add_test(NAME no_python_runtime_pin_tristate_drv_and_icg_guards
   COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_pin_tristate_drv_and_icg_guards>
           -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
 
+add_executable(test_seq_trial_guards test_seq_trial_guards.cpp)
+target_link_libraries(test_seq_trial_guards PRIVATE ecc_placeopt_core)
+set_target_properties(test_seq_trial_guards PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")
+add_test(NAME seq_trial_guards COMMAND test_seq_trial_guards)
+add_test(NAME no_python_runtime_seq_trial_guards
+  COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:test_seq_trial_guards>
+          -P ${PROJECT_SOURCE_DIR}/cmake/CheckNoPython.cmake)
+
 add_executable(test_dp_mig_07_12 flows/test_dp_mig_07_12.cpp)
 target_link_libraries(test_dp_mig_07_12 PRIVATE ecc_placeopt_core)
 set_target_properties(test_dp_mig_07_12 PROPERTIES BUILD_RPATH "${EccToolsPlaceopt_RUNTIME_DIRS}")

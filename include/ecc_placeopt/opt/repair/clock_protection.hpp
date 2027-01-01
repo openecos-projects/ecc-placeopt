@@ -11,12 +11,36 @@
 
 namespace ecc_placeopt::opt::detail {
 
+// Only a clock on the driven side distinguishes a divider from an ordinary data FF.
+inline bool isClockDrivingSequential(const ieco::DesignView& design,
+                                     const ieco::TimingView& timing,
+                                     ieco::InstId inst) {
+  if (inst == ieco::kInvalidId || !design.isInstAlive(inst) ||
+      !design.isInstSequential(inst)) {
+    return false;
+  }
+  for (ieco::PinId p : design.instPins(inst)) {
+    if (!design.isPinAlive(p)) continue;
+    const auto dir = design.pinDir(p);
+    if (dir != ieco::PinDir::kOutput && dir != ieco::PinDir::kInout) continue;
+    if (timing.isClockPin(p)) return true;
+    const ieco::NetId n = design.pinNet(p);
+    if (n != ieco::kInvalidId && design.isNetAlive(n) &&
+        (design.isClockNet(n) || timing.isClockNet(n))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // A Liberty ICG can be non-sequential and have no SDC clock or clock-pin
 // annotation. Protect it before considering ordinary combinational logic.
 inline bool isProtectedClockComb(const ieco::DesignView& design, const ieco::TimingView& timing,
                                  ieco::InstId inst) {
   if (timing.isMasterClockGating(design.instMaster(inst))) return true;
-  if (design.isInstSequential(inst)) return false;
+  if (design.isInstSequential(inst)) {
+    return isClockDrivingSequential(design, timing, inst);
+  }
   const std::string_view iname = design.instName(inst);
   if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
   for (ieco::PinId p : design.instPins(inst)) {

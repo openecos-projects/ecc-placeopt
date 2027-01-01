@@ -106,6 +106,9 @@ struct RepairSetupOptions {
   // Unlock multi-stage forward-slew ChainResize DP, FO>=2 multi-partition CloneGate,
   // and Elmore/2-pin symmetric PinSwap on whitespace-rich uncongested violating dies.
   bool unlock_aggressive_ops = false;
+  // Per-pass limits on actual timing evaluations. Zero disables the respective limit.
+  uint32_t max_eval_trials_per_pass = 1024u;
+  uint32_t max_slow_trials_per_pass = 16u;
 };
 
 namespace detail {
@@ -404,6 +407,8 @@ struct ZeroDispPolishResult {
   uint32_t slew_after = 0;
   uint32_t cap_after = 0;
   double elapsed_s = 0.0;
+  uint32_t ep_ff_probes = 0;
+  uint32_t queue_probes = 0;
 };
 
 /// Strictly zero-displacement (same/smaller width, same height, zero buffers,

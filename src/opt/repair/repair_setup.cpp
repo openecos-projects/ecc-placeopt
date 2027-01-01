@@ -690,6 +690,20 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
   SetupOpOptions probe_opts = op_opts;
   probe_opts.dry_run = true;
 
+  auto startPassBudget = [&] {
+    op_opts.trial_budget = {eval.trialEvaluations(), eval.slowTrialEvaluations(),
+                            opts.max_eval_trials_per_pass, opts.max_slow_trials_per_pass};
+    probe_opts.trial_budget = op_opts.trial_budget;
+  };
+  auto passTrialBudgetExhausted = [&] { return op_opts.trial_budget.exhausted(eval); };
+  auto reportSlowBreaker = [&](uint32_t pass) {
+    if (!op_opts.trial_budget.slowBreakerTripped(eval)) return false;
+    std::clog << "[SETUP-CIRCUIT] pass=" << pass + 1
+              << " slow_trials=" << eval.slowTrialEvaluations() - op_opts.trial_budget.slow_trial_start
+              << " sta_trials=" << eval.trialEvaluations() - op_opts.trial_budget.trial_start << '\n';
+    return true;
+  };
+
   const float eff_side_floor = std::max(opts.side_slack_floor_s, opts.slack_margin_s);
   constexpr size_t kWaveBatch = 32;
 
@@ -767,7 +781,10 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
     size_t adaptive_wave_batch = kWaveBatch;
     std::unordered_set<ieco::InstId> failed_hard;
     std::unordered_set<ieco::InstId> failed_by_theta;
+    std::unordered_set<ieco::InstId> ep_ff_failed_hard;
+    std::unordered_set<ieco::InstId> ep_ff_failed_by_theta;
     detail::RejectedTrialCache rejected_cache;
+    detail::RejectedTrialCache ep_ff_rejected_cache;
     probe_opts.rejected_trial_cache = &rejected_cache;
     uint32_t total_commits = progress.commits;
     uint32_t relaxations_used = 0;
@@ -794,7 +811,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
     auto invalidateFailedAroundInsts = [&](const std::unordered_set<ieco::InstId>& committed) {
       if (committed.empty()) return;
       rejected_cache.invalidateNeighborhood(design, committed);
-      if (failed_hard.empty() && failed_by_theta.empty()) return;
+      ep_ff_rejected_cache.invalidateNeighborhood(design, committed);
+      if (failed_hard.empty() && failed_by_theta.empty() &&
+          ep_ff_failed_hard.empty() && ep_ff_failed_by_theta.empty()) return;
       std::unordered_set<ieco::NetId> dirty_nets;
       for (ieco::InstId ci : committed) {
         if (!design.isInstAlive(ci)) continue;
@@ -811,6 +830,8 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           const ieco::InstId ni = design.pinInst(p);
           failed_hard.erase(ni);
           failed_by_theta.erase(ni);
+          ep_ff_failed_hard.erase(ni);
+          ep_ff_failed_by_theta.erase(ni);
         }
       }
     };
@@ -867,7 +888,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         }
       }
       const uint32_t previous_probes = vg_probes, previous_vg_commits = vg_commits;
-      const auto trial_start = eval.trialEvaluations();
+      startPassBudget();
       struct OpCount {
         uint32_t probes = 0, offered = 0, blocked = 0, tried = 0, kept = 0;
         uint32_t budget = 0, price = 0, slack = 0;
@@ -997,7 +1018,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
           std::vector<const analysis::ConeInstInfo*> next_unbuf_queue;
           while (!unbuf_queue.empty() && total_commits < opts.max_commits &&
-                 unbuf_checks < p0_check_cap && unbuf_misses < 64u) {
+                 unbuf_checks < p0_check_cap && unbuf_misses < 64u && !passTrialBudgetExhausted()) {
             next_unbuf_queue.clear();
             bool wave_made_progress = false;
             for (size_t qi = 0; qi < unbuf_queue.size(); ++qi) {
@@ -1008,7 +1029,8 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                                         unbuf_queue.end());
                 break;
               }
-              if (unbuf_checks >= p0_check_cap || unbuf_misses >= 64u) break;
+              if (unbuf_checks >= p0_check_cap || unbuf_misses >= 64u ||
+                  passTrialBudgetExhausted()) break;
               const auto* ci = unbuf_queue[qi];
               const ieco::InstId inst = ci->inst;
               if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
@@ -1103,7 +1125,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
         // Sub-step 0b: Area-Safe LogicRestructure and Side-LoadDownsize.
         for (const auto* ci : p0_order) {
-          if (total_commits >= opts.max_commits) break;
+          if (total_commits >= opts.max_commits || passTrialBudgetExhausted()) break;
           const ieco::InstId inst = ci->inst;
           if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
               detail::isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
@@ -1157,6 +1179,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             }
           }
 
+          if (passTrialBudgetExhausted()) break;
           if (opts.allow_load_downsize && ld_checks < p0_check_cap && ld_misses < 64u &&
               ci->worst_out_pin != ieco::kInvalidId && design.isPinAlive(ci->worst_out_pin)) {
             const ieco::NetId out_n = design.pinNet(ci->worst_out_pin);
@@ -1190,8 +1213,10 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         if (p0_commits > 0) {
           invalidateFailedAroundInsts(p0_touched);
           timing.updateIncremental();
-          cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
-          if (cone.empty()) break;
+          if (!passTrialBudgetExhausted()) {
+            cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+            if (cone.empty()) break;
+          }
         }
       }
 
@@ -1215,6 +1240,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                                   !areaExhausted(total_area_cap_um2);
       const uint32_t sizing_limit = opts.max_commits - static_cast<uint32_t>(reserve_buffer);
       for (int wave_idx = 0; wave_idx < 3 && total_commits < sizing_limit; ++wave_idx) {
+        if (passTrialBudgetExhausted()) break;
         if (wave_idx > 0) {
           cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
           if (cone.empty()) break;
@@ -1230,18 +1256,22 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           std::unordered_set<ieco::InstId> seen_ff;
           uint32_t ff_probed = 0;
           for (const auto& [ep_pin, ep_slk] : cone.activeEndpoints()) {
-            if (ff_probed >= 24) break;
+            if (ff_probed >= 24 || passTrialBudgetExhausted()) break;
             if (!design.isPinAlive(ep_pin) || design.pinIsIoPort(ep_pin)) continue;
             const ieco::InstId ep_ff = design.pinInst(ep_pin);
             if (ep_ff == ieco::kInvalidId || !design.isInstAlive(ep_ff) ||
                 design.isInstProtected(ep_ff) || !design.isInstSequential(ep_ff) ||
-                timing.isMasterClockGating(design.instMaster(ep_ff)) ||
-                !seen_ff.insert(ep_ff).second || failed_hard.count(ep_ff) > 0) {
+                detail::isProtectedClockComb(design, timing, ep_ff) ||
+                timing.isMasterMacro(design.instMaster(ep_ff)) ||
+                !design.isMasterCore(design.instMaster(ep_ff)) ||
+                !seen_ff.insert(ep_ff).second || ep_ff_failed_hard.count(ep_ff) > 0 ||
+                ep_ff_failed_by_theta.count(ep_ff) > 0) {
               continue;
             }
             ++ff_probed;
             ++res.trial_probes;
             SetupOpOptions ff_opts = probe_opts;
+            ff_opts.rejected_trial_cache = &ep_ff_rejected_cache;
             ff_opts.bonn_cost_model = &cost_model;
             ff_opts.gain_calibrator = &calibrator;
             const uint32_t ep_idx = cone.pinIndex(ep_pin);
@@ -1281,11 +1311,19 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               p.upstream_cap_deltas =
                   computeInstUpstreamCapDeltas(design, timing, ep_ff, ef.chosen_master);
               proposals.push_back(std::move(p));
+            } else if (passTrialBudgetExhausted()) {
+              // A partially probed FF must remain eligible in the next pass without
+              // recording either a hard or theta-only failure.
+              break;
+            } else if (ef.rejected_by_theta_only && wave_theta > eff_roi_floor * 1.05) {
+              ep_ff_failed_by_theta.insert(ep_ff);
             } else {
-              failed_by_theta.insert(ep_ff);
+              ep_ff_failed_hard.insert(ep_ff);
             }
           }
         }
+
+        if (passTrialBudgetExhausted() && proposals.empty()) break;
 
         // A2. Fast read-only 2-stage NLDM analytical pre-prober across up to 1,024 cone drivers!
         std::unordered_set<ieco::InstId> skip_set = failed_hard;
@@ -1375,6 +1413,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
         // A3. Exact TrialScope dry-run verification ONLY on shortlisted Top-K winners.
         for (ieco::InstId inst : verify_list) {
+          if (passTrialBudgetExhausted()) break;
           if (!design.isInstAlive(inst) || design.isInstProtected(inst)) continue;
           const auto* cinfo = cone.instInfo(inst);
           const double wg = cinfo ? cinfo->weight : 1.0;
@@ -1408,7 +1447,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           }
           // In aggressive/coordinated mode, let zero-area PinSwap compete alongside Upsize
           // on the same combinational driver instead of short-circuiting after Upsize!
-          if (!design.isInstSequential(inst) && opts.allow_pin_swap &&
+          if (!passTrialBudgetExhausted() && !design.isInstSequential(inst) && opts.allow_pin_swap &&
               (!proposed_any || agg_ops)) {
             const auto ps = trySwapEquivalentPins(inst, eval, inst_opts, &candidates);
             if (!ps.pin_perm.empty() ||
@@ -1430,6 +1469,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             }
           }
           if (proposed_any) continue;
+          if (passTrialBudgetExhausted()) break;
           if (wave_theta > eff_roi_floor * 1.05) {
             failed_by_theta.insert(inst);
           } else {
@@ -1526,7 +1566,13 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         // so consecutive passes do not repeatedly collide on the same pair.
         if (c.rollbacks > 0) {
           for (const auto& pe : pending) {
-            if (wave_committed.count(pe.inst) == 0) failed_by_theta.insert(pe.inst);
+            if (wave_committed.count(pe.inst) == 0) {
+              if (pe.kind == BatchEditKind::kEndpointFF) {
+                ep_ff_failed_by_theta.insert(pe.inst);
+              } else {
+                failed_by_theta.insert(pe.inst);
+              }
+            }
           }
         }
         invalidateFailedAroundInsts(wave_committed);
@@ -1563,7 +1609,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
            (opts.allow_vg_rebuffer || allow_iso || allow_inv2 || opts.allow_clone || opts.allow_gate_move ||
             opts.allow_chain_resize));
       auto runStructuralWave = [&](bool probe_buffers, bool probe_others, bool rebuild) {
-        if (total_commits >= opts.max_commits ||
+        if (total_commits >= opts.max_commits || passTrialBudgetExhausted() ||
             !(timing.globalMetrics().setup_wns < opts.slack_margin_s)) return;
         if (rebuild) {
           cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
@@ -1778,6 +1824,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           constexpr uint32_t kMaxConsecBufferMisses = 16u;
           auto probeBufferNets = [&](bool backfill) {
             for (const auto& bi : topo_overload_list) {
+              if (passTrialBudgetExhausted()) break;
               const bool iso_active = allow_iso && !iso_budget.full() && iso_misses < kMaxConsecBufferMisses;
               const bool inv2_active = allow_inv2 && !inv2_budget.full() && inv2_misses < kMaxConsecBufferMisses;
               const bool vg_active = !per_net && opts.allow_vg_rebuffer && !vg_budget.full() &&
@@ -1840,6 +1887,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 }
               }
 
+              if (passTrialBudgetExhausted()) break;
               // B1b. Tapered InverterPair probe (long/heavy-cap nets!)
               if (inv2_active && inv2_budget.claim(out_n, is_r2r_inst, backfill)) {
                 ++res.inverter_pair_probes;
@@ -1858,6 +1906,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 }
               }
 
+              if (passTrialBudgetExhausted()) break;
               // B1c. Dual-Polarity VG Rebuffer probe
               if (vg_active) {
                 if (opts.vg_policy == VgProbePolicy::kPrefilter &&
@@ -1880,7 +1929,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             const auto queue = buildVgDriverQueue(design, timing, scale, cone, vg_light);
             auto visit = [&](bool backfill) {
               for (const auto& driver : queue) {
-                if (vg_budget.full()) break;
+                if (vg_budget.full() || passTrialBudgetExhausted()) break;
                 const auto& nd = cone.nodes()[driver.node];
                 const bool r2r = (nd.ep_group_mask & analysis::kEpGroupMaskReg2Reg) != 0;
                 if (!vg_budget.claim(driver.net, r2r, backfill)) continue;
@@ -1913,6 +1962,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 vg_budget.needsBackfill()) {
               probeBufferNets(true);
             }
+            if (passTrialBudgetExhausted()) return;
             if (per_net && opts.allow_vg_rebuffer && !vg_budget.full()) probeVgDrivers();
           }
 
@@ -1981,6 +2031,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           };
 
           for (const auto& bi : bot_list) {
+            if (passTrialBudgetExhausted()) break;
             const auto& ci = *bi.info;
             const ieco::InstId inst = ci.inst;
             if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
@@ -2020,6 +2071,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               }
             }
 
+            if (passTrialBudgetExhausted()) break;
             // B3. Compound 2-gate PairResize probe (Bucket 0, or Bucket 0/1 under agg_ops)
             const ieco::InstId prev_i =
                 (!areaExhausted(total_area_cap_um2) && (in_b0 || (agg_ops && in_b1)))
@@ -2036,6 +2088,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               }
             }
 
+            if (passTrialBudgetExhausted()) break;
             // B4. Independent Compound 3..6-gate ChainResize DP probe (decoupled from PairResize
             //     budget/eligibility so saturated pair slots never starve multi-stage chain DP!).
             if (allow_pos_push_struct && opts.allow_chain_resize && prev_i != ieco::kInvalidId &&
@@ -2075,6 +2128,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               }
             }
 
+            if (passTrialBudgetExhausted()) break;
             // B5. GateMove probe (zero area growth!)
             const uint32_t max_mv_p =
                 post_gr_move ? std::min(opts.max_phase_b_move_probes, 24u)
@@ -2285,7 +2339,8 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           std::vector<size_t> next_remaining;
           next_remaining.reserve(b_proposals.size());
 
-          while (!remaining.empty() && total_commits < opts.max_commits) {
+          while (!remaining.empty() && total_commits < opts.max_commits &&
+                 !passTrialBudgetExhausted()) {
             next_remaining.clear();
             for (size_t ri = 0; ri < remaining.size(); ++ri) {
               if (total_commits + static_cast<uint32_t>(b_batch_items.size()) >= opts.max_commits ||
@@ -2433,7 +2488,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         progress.observe(rho_tns, vg_probes - previous_probes, vg_commits - previous_vg_commits);
       if (opts.search.enabled()) {
         std::clog << "[SETUP-PASS] pass=" << progress.passes << " commits=" << pass_commits
-                  << " sta_trials=" << eval.trialEvaluations() - trial_start
+                  << " sta_trials=" << eval.trialEvaluations() - op_opts.trial_budget.trial_start
                   << " vg_limit=" << limit << " vg_probes=" << vg_probes - previous_probes
                   << " vg_commits=" << vg_commits - previous_vg_commits
                   << " setup_tns_ps=" << pass_after.setup_tns * 1e12
@@ -2456,7 +2511,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           }
         }
       }
-      if (progress.plateau || areaExhausted(total_area_cap_um2)) break;
+      if (reportSlowBreaker(pass) || progress.plateau || areaExhausted(total_area_cap_um2)) break;
       // Stop immediately once setup is cleanly closed if no positive over-target was requested.
       if (opts.slack_margin_s <= 0.0f && pass_after.setup_wns >= 0.0f &&
           pass_after.setup_tns >= 0.0f) {
@@ -2517,6 +2572,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         if (consecutive_zero_commits == 1u && theta_anneal > eff_roi_floor * 1.05) {
           theta_anneal = eff_roi_floor;
           failed_by_theta.clear();
+          ep_ff_failed_by_theta.clear();
           ++relaxations_used;
           continue;
         }
@@ -2532,6 +2588,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         if (theta_anneal > eff_roi_floor * 1.05 && relaxations_used == 0u) {
           theta_anneal = eff_roi_floor;
           failed_by_theta.clear();
+          ep_ff_failed_by_theta.clear();
           ++relaxations_used;
           consecutive_no_qor_gain = max_no_qor_passes - 1u;  // Allow 1 relaxed probe pass, then stop!
           continue;
@@ -2549,6 +2606,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         if (theta_anneal > eff_roi_floor * 1.05 && relaxations_used < max_relax) {
           theta_anneal = std::max(eff_roi_floor, decay * theta_anneal);
           failed_by_theta.clear();
+          ep_ff_failed_by_theta.clear();
           ++relaxations_used;
         }
       }
@@ -2607,6 +2665,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
   uint32_t total_commits = 0;
   for (uint32_t pass = 0; pass < opts.max_passes && total_commits < opts.max_commits; ++pass) {
+    startPassBudget();
     const auto ends = timing.findPathEnds(ieco::CornerMode::kLate, opts.max_paths_per_pass);
     if (ends.empty() || ends.front().slack_s >= opts.slack_margin_s) break;
 
@@ -2630,7 +2689,8 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           const ieco::InstId ep_ff = design.pinInst(pe.endpoint_pin);
           if (ep_ff != ieco::kInvalidId && design.isInstAlive(ep_ff) &&
               !design.isInstProtected(ep_ff) && design.isInstSequential(ep_ff) &&
-              !timing.isMasterClockGating(design.instMaster(ep_ff)) &&
+              !detail::isProtectedClockComb(design, timing, ep_ff) &&
+              !timing.isMasterMacro(design.instMaster(ep_ff)) &&
               seen_ep_ffs.insert(ep_ff).second) {
             ep_ff_queue.emplace_back(ep_ff, pe.endpoint_pin);
           }
@@ -2678,7 +2738,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       };
 
       for (const auto& [ep_ff, ep_pin] : ep_ff_queue) {
-        if (total_commits + pending.size() >= opts.max_commits) break;
+        if (total_commits + pending.size() >= opts.max_commits || passTrialBudgetExhausted()) break;
         if (!design.isInstAlive(ep_ff) || design.isInstProtected(ep_ff)) continue;
         // Lock the FF's clock leaf net in `wave` so FFs sharing the same clock buffer aren't
         // simultaneously widened in one batch (which hides cumulative CK-cap skew impact!).
@@ -2707,10 +2767,11 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       std::vector<ieco::InstId> remaining = std::move(path_inst_queue);
       std::vector<ieco::InstId> deferred;
       for (int subwave = 0;
-           subwave < 12 && !remaining.empty() && total_commits < opts.max_commits; ++subwave) {
+           subwave < 12 && !remaining.empty() && total_commits < opts.max_commits &&
+           !passTrialBudgetExhausted(); ++subwave) {
         deferred.clear();
         for (ieco::InstId inst : remaining) {
-          if (total_commits + pending.size() >= opts.max_commits) break;
+          if (total_commits + pending.size() >= opts.max_commits || passTrialBudgetExhausted()) break;
           if (!design.isInstAlive(inst) || design.isInstProtected(inst)) continue;
           if (!isInstNetDisjointFromWave(design, timing, inst, /*lock_all_inputs=*/false,
                                          /*lock_small_inputs=*/true, wave)) {
@@ -2730,7 +2791,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               continue;
             }
           }
-          if (!design.isInstSequential(inst) && opts.allow_pin_swap &&
+          if (!passTrialBudgetExhausted() && !design.isInstSequential(inst) && opts.allow_pin_swap &&
               isInstNetDisjointFromWave(design, timing, inst, /*lock_all_inputs=*/true,
                                         /*lock_small_inputs=*/true, wave)) {
             const auto ps = trySwapEquivalentPins(inst, eval, probe_opts, &candidates);
@@ -2759,7 +2820,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
     const bool need_phase_b =
         (opts.allow_unbuffer || opts.allow_logic_restructure || !opts.zero_displacement_only ||
          opts.allow_load_downsize || opts.allow_vg_rebuffer);
-    if (need_phase_b && total_commits < opts.max_commits &&
+    if (need_phase_b && !passTrialBudgetExhausted() && total_commits < opts.max_commits &&
         timing.globalMetrics().setup_wns < opts.slack_margin_s) {
       std::unordered_set<ieco::InstId> visited_insts = phase_a_committed;
       std::unordered_set<ieco::NetId> visited_nets;
@@ -2772,6 +2833,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       uint32_t vg_attempts = 0;
 
       for (const auto& pe : ends) {
+        if (passTrialBudgetExhausted()) break;
         if (pe.slack_s >= opts.slack_margin_s || total_commits >= opts.max_commits) continue;
         const bool positive_push = (pe.slack_s >= 0.0f);
         const bool in_pair_band = (pe.slack_s <= worst_end_slack + 40e-12f);
@@ -2781,7 +2843,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         ieco::InstId prev_prev_inst = ieco::kInvalidId;
         ieco::InstId prev_inst = ieco::kInvalidId;
         for (ieco::PinId p : pe.path_pins) {
-          if (total_commits >= opts.max_commits) break;
+          if (total_commits >= opts.max_commits || passTrialBudgetExhausted()) break;
           if (!design.isPinAlive(p)) continue;
           const ieco::InstId inst = design.pinInst(p);
           auto advancePrev = [&](ieco::InstId cur_i) {
@@ -2993,7 +3055,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       }
     }
 
-    if (pass_commits == 0 || areaExhausted(total_area_cap_um2)) break;
+    if (reportSlowBreaker(pass) || pass_commits == 0 || areaExhausted(total_area_cap_um2)) break;
     timing.updateIncremental();
   }
 
@@ -3083,7 +3145,16 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   res.slew_before = before.slew_violations;
   res.cap_before = before.cap_violations;
 
+  constexpr uint32_t kMaxEpFfProbes = 64u;
+  constexpr uint32_t kMaxEpFfConsecutiveMisses = 24u;
+  constexpr uint32_t kMaxQueueConsecutiveMisses = 64u;
+  const uint64_t polish_slow_start = eval.slowTrialEvaluations();
+  detail::RejectedTrialCache polish_rejected_cache;
+  detail::RejectedTrialCache ep_ff_polish_rejected_cache;
   SetupOpOptions probe_opts;
+  probe_opts.rejected_trial_cache = &polish_rejected_cache;
+  probe_opts.trial_budget = {eval.trialEvaluations(), polish_slow_start, 0u, 12u};
+  auto slowBreakerTripped = [&] { return probe_opts.trial_budget.slowBreakerTripped(eval); };
   probe_opts.zero_displacement_only = true;  // STRICTLY zero displacement!
   probe_opts.check_hold = (hold_margin_s > -0.5f);
   probe_opts.enforce_local_hold_floor = enforce_local_hold_floor;
@@ -3093,11 +3164,16 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   std::unordered_set<ieco::InstId> tried;
   std::unordered_set<ieco::InstId> tried_ep_ffs;
   std::vector<ieco::InstId> queue;
-  std::vector<std::pair<ieco::InstId, ieco::PinId>> ep_ff_queue;
+  struct Endpoint {
+    ieco::InstId ff;
+    ieco::PinId pin;
+    float slack_s;
+  };
+  std::vector<Endpoint> ep_ff_queue;
 
   std::vector<ieco::InstId> non_r2r_queue;
   for (const auto& pe : timing.findPathEnds(ieco::CornerMode::kLate, 250)) {
-    if (pe.slack_s >= slack_cutoff_s) continue;
+    if (!std::isfinite(pe.slack_s) || pe.slack_s >= slack_cutoff_s) continue;
     bool is_r2r_path = true;
     if (pe.endpoint_pin != ieco::kInvalidId && design.isPinAlive(pe.endpoint_pin)) {
       if (design.pinIsIoPort(pe.endpoint_pin)) {
@@ -3105,10 +3181,11 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
       } else {
         const ieco::InstId ep_ff = design.pinInst(pe.endpoint_pin);
         if (ep_ff != ieco::kInvalidId && design.isInstAlive(ep_ff)) {
-          if (timing.isMasterClockGating(design.instMaster(ep_ff))) {
+          if (detail::isProtectedClockComb(design, timing, ep_ff) ||
+              timing.isMasterMacro(design.instMaster(ep_ff))) {
             is_r2r_path = false;
-          } else if (design.isInstSequential(ep_ff) && tried_ep_ffs.insert(ep_ff).second) {
-            ep_ff_queue.emplace_back(ep_ff, pe.endpoint_pin);
+          } else if (design.isInstSequential(ep_ff)) {
+            ep_ff_queue.push_back({ep_ff, pe.endpoint_pin, pe.slack_s});
           }
         }
       }
@@ -3123,6 +3200,12 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
       }
     }
   }
+  // Deduplicate after sorting so a multi-bit FF is probed on its worst endpoint.
+  std::sort(ep_ff_queue.begin(), ep_ff_queue.end(), [](const Endpoint& a, const Endpoint& b) {
+    if (a.slack_s != b.slack_s) return a.slack_s < b.slack_s;
+    if (a.ff != b.ff) return a.ff < b.ff;
+    return a.pin < b.pin;
+  });
   queue.insert(queue.end(), non_r2r_queue.begin(), non_r2r_queue.end());
   for (uint32_t nid = 0; nid < design.numNetSlots(); ++nid) {
     if (!design.isNetAlive(nid) || design.isClockNet(nid) || timing.isClockNet(nid)) continue;
@@ -3186,6 +3269,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     }
     const auto base = eval.measureCone(watched, local_nets);
     for (ieco::MasterId cand_m : vt_cands) {
+      if (slowBreakerTripped()) break;
       const auto* ci = candidates.info(cand_m);
       if (!ci || ci->vt_rank <= cur_info->vt_rank) continue;  // Faster VT only for setup/DRV
       analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
@@ -3221,31 +3305,42 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
 
   auto flushPolishWave = [&]() {
     if (pending.empty()) return;
+    std::unordered_set<ieco::InstId> committed;
     const auto c = applyBatchedSingleGateWave(
         eval, pending, /*zero_displacement_only=*/true, probe_opts.check_hold,
-        probe_opts.hold_margin_s, probe_opts.wns_tolerance_s, 1.0, nullptr);
+        probe_opts.hold_margin_s, probe_opts.wns_tolerance_s, 1.0, &committed);
+    polish_rejected_cache.invalidateNeighborhood(design, committed);
+    ep_ff_polish_rejected_cache.invalidateNeighborhood(design, committed);
     res.swapped += c.upsized + c.endpoint_ffs;
     res.pin_swapped += c.pin_swapped;
     pending.clear();
     wave.clear();
   };
 
-  for (const auto& [ep_ff, ep_pin] : ep_ff_queue) {
-    if (res.swapped + res.pin_swapped + pending.size() >= max_swaps) break;
-    if (!design.isInstAlive(ep_ff) || design.isInstProtected(ep_ff)) continue;
+  SetupOpOptions ep_ff_probe_opts = probe_opts;
+  ep_ff_probe_opts.rejected_trial_cache = &ep_ff_polish_rejected_cache;
+  uint32_t ep_ff_consec_misses = 0;
+  for (const auto& ep : ep_ff_queue) {
+    if (res.ep_ff_probes >= kMaxEpFfProbes || ep_ff_consec_misses >= kMaxEpFfConsecutiveMisses ||
+        slowBreakerTripped() || res.swapped + res.pin_swapped + pending.size() >= max_swaps) break;
+    const auto ep_ff = ep.ff;
+    if (!design.isInstAlive(ep_ff) || design.isInstProtected(ep_ff) ||
+        !tried_ep_ffs.insert(ep_ff).second) continue;
     if (!isInstNetDisjointFromWave(design, timing, ep_ff, false, lock_small_in, wave,
                                    /*lock_clock_net=*/true)) {
       flushPolishWave();
       if (res.swapped + res.pin_swapped >= max_swaps) break;
     }
-    ieco::MasterId chosen = ieco::kInvalidId;
-    if (vt_only_pin_identical) {
-      chosen = probeVtOnlySwap(ep_ff, ep_pin);
+    ++res.ep_ff_probes;
+    const auto chosen = vt_only_pin_identical
+                            ? probeVtOnlySwap(ep_ff, ep.pin)
+                            : tryEndpointFFMove(ep_ff, ep.pin, eval, candidates, nullptr,
+                                                ep_ff_probe_opts)
+                                  .chosen_master;
+    if (chosen == ieco::kInvalidId) {
+      ++ep_ff_consec_misses;
     } else {
-      const auto ef = tryEndpointFFMove(ep_ff, ep_pin, eval, candidates, nullptr, probe_opts);
-      chosen = ef.chosen_master;
-    }
-    if (chosen != ieco::kInvalidId) {
+      ep_ff_consec_misses = 0;
       pending.push_back(
           {BatchEditKind::kEndpointFF, ep_ff, chosen, ieco::kInvalidId, ieco::kInvalidId});
       lockInstInWave(design, timing, ep_ff, false, lock_small_in, wave, /*lock_clock_net=*/true);
@@ -3259,38 +3354,35 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   // the next sub-wave instead of dropping them or flushing size-1 batches on every edge!).
   std::vector<ieco::InstId> remaining = std::move(queue);
   std::vector<ieco::InstId> deferred;
-  for (int subwave = 0;
-       subwave < 12 && !remaining.empty() && res.swapped + res.pin_swapped < max_swaps;
-       ++subwave) {
+  uint32_t queue_consec_misses = 0;
+  auto stopQueue = [&] {
+    return queue_consec_misses >= kMaxQueueConsecutiveMisses || slowBreakerTripped() ||
+           res.swapped + res.pin_swapped + pending.size() >= max_swaps;
+  };
+  for (int subwave = 0; subwave < 12 && !remaining.empty() && !stopQueue(); ++subwave) {
     deferred.clear();
     for (ieco::InstId inst : remaining) {
-      if (res.swapped + res.pin_swapped + pending.size() >= max_swaps) break;
+      if (stopQueue()) break;
       if (!design.isInstAlive(inst) || design.isInstProtected(inst)) continue;
       if (!isInstNetDisjointFromWave(design, timing, inst, false, lock_small_in, wave)) {
         deferred.push_back(inst);
         continue;
       }
 
-      if (vt_only_pin_identical) {
-        const ieco::MasterId chosen = probeVtOnlySwap(inst, ieco::kInvalidId);
-        if (chosen != ieco::kInvalidId) {
-          pending.push_back(
-              {BatchEditKind::kUpsize, inst, chosen, ieco::kInvalidId, ieco::kInvalidId});
-          lockInstInWave(design, timing, inst, false, lock_small_in, wave);
-          if (pending.size() >= kPolishBatch) flushPolishWave();
-        }
-        continue;
-      }
-
-      const auto up = tryUpsizeInst(inst, eval, candidates, nullptr, probe_opts);
-      if (up.chosen_master != ieco::kInvalidId) {
+      ++res.queue_probes;
+      const auto chosen = vt_only_pin_identical
+                              ? probeVtOnlySwap(inst, ieco::kInvalidId)
+                              : tryUpsizeInst(inst, eval, candidates, nullptr, probe_opts).chosen_master;
+      if (chosen != ieco::kInvalidId) {
+        queue_consec_misses = 0;
         pending.push_back(
-            {BatchEditKind::kUpsize, inst, up.chosen_master, ieco::kInvalidId, ieco::kInvalidId});
+            {BatchEditKind::kUpsize, inst, chosen, ieco::kInvalidId, ieco::kInvalidId});
         lockInstInWave(design, timing, inst, false, lock_small_in, wave);
         if (pending.size() >= kPolishBatch) flushPolishWave();
         continue;
       }
-      if (design.isInstSequential(inst)) continue;
+      ++queue_consec_misses;
+      if (vt_only_pin_identical || design.isInstSequential(inst) || slowBreakerTripped()) continue;
       if (!isInstNetDisjointFromWave(design, timing, inst, true, true, wave)) {
         deferred.push_back(inst);
         continue;
@@ -3298,6 +3390,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
       const auto ps = trySwapEquivalentPins(inst, eval, probe_opts, &candidates);
       if (!ps.pin_perm.empty() ||
           (ps.swap_pin_a != ieco::kInvalidId && ps.swap_pin_b != ieco::kInvalidId)) {
+        queue_consec_misses = 0;
         detail::PinPermutation perm = ps.pin_perm;
         if (perm.empty()) perm.setSingle(ps.swap_pin_a, ps.swap_pin_b);
         pending.push_back({BatchEditKind::kPinSwap, inst, ieco::kInvalidId, ps.swap_pin_a,
@@ -3311,6 +3404,10 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     remaining.swap(deferred);
   }
 
+  if (slowBreakerTripped()) {
+    std::clog << "[POLISH-CIRCUIT] slow_trials=" << eval.slowTrialEvaluations() - polish_slow_start
+              << " ep_ff_probes=" << res.ep_ff_probes << " queue_probes=" << res.queue_probes << '\n';
+  }
   if (res.swapped > 0 || res.pin_swapped > 0) {
     timing.updateIncremental();
   }

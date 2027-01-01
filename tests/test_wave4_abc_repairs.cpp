@@ -2656,18 +2656,25 @@ int main() {
               check(prop1.has_value() && prop2.has_value(),
                     "15e: probeLoadIsolation must propose both disjoint branches");
 
-              // (a) Clean disjoint batch: commits both in a single transaction with 0 rollbacks.
+              // (a) Clean disjoint batch: commits both in a single transaction with 0 rollbacks
+              //     and strictly 1 authoritative STA sync (no per-created-net mid-wave syncs!).
               {
                 ieco::EcoTransaction tx_clean(dv);
+                tv.resetTrialEvalStats();
                 std::vector<ecc_placeopt::opt::BatchedProposalItem> items = {
                     {&*prop1, bopts},
                     {&*prop2, bopts},
                 };
                 const auto bres = ecc_placeopt::opt::applyStructuralProposalsBatched(
                     items, e15e, scale, /*check_hold=*/false, -1.0f, bopts.wns_tolerance_s, 0.96);
+                const auto st_pb = tv.trialEvalStats();
                 check(bres.committed_count == 2u && bres.batch_rollbacks == 0u &&
                           bres.outcomes[0].committed && bres.outcomes[1].committed,
                       "15e: applyStructuralProposalsBatched must commit 2 disjoint proposals in 1 wave");
+                if (tv.activeBackend() == ieco::TimingBackendKind::kOpenSta) {
+                  check(st_pb.full_sync_updates == 1u && st_pb.drv_full_rebuilds == 0u,
+                        "15e: 2-item LoadIsolation batch must use exactly 1 STA sync and 0 drv_rb");
+                }
                 check(tv.globalMetrics().setup_wns >= wns_before - 1e-12f,
                       "15e: batched Phase B commit must not regress setup WNS");
                 tx_clean.rollback();
@@ -2700,11 +2707,400 @@ int main() {
               est.estimateAllPlacementRc();
               tv.updateIncremental();
             }
+
+            // 15f: Route A inner-loop full-STA prohibition + batched LoadDownsize + telemetry gate.
+            {
+              ieco::EcoTransaction tx_ra(dv);
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+
+              ecc_placeopt::opt::CellCandidates c15f;
+              c15f.build(dv, tv, true);
+              ecc_placeopt::analysis::LocalConeEvaluator e15f(session, est, nullptr);
+              e15f.resetTrialStats();
+              tv.resetTrialEvalStats();
+
+              // (a) ScopedForbidExplicitFullTrials must intercept accidental evaluateFullIncremental()
+              //     and downgrade to local projection while recording blocked_explicit_full_trials.
+              const ieco::InstId g1 = dv.findInst("u_g1");
+              if (g1 != ieco::kInvalidId && dv.isInstAlive(g1)) {
+                const auto cur_m = dv.instMaster(g1);
+                const auto up_cands = c15f.upsizeCandidates(cur_m, false, 4);
+                if (!up_cands.empty()) {
+                  ecc_placeopt::analysis::LocalConeEvaluator::ScopedForbidExplicitFullTrials guard(e15f);
+                  std::vector<ieco::NetId> lnets;
+                  for (ieco::PinId p : dv.instPins(g1)) {
+                    const auto n = dv.pinNet(p);
+                    if (n != ieco::kInvalidId && !dv.isClockNet(n)) lnets.push_back(n);
+                  }
+                  ecc_placeopt::analysis::LocalConeEvaluator::TrialScope ts(e15f, {&g1, 1}, lnets);
+                  check(dv.replaceMaster(g1, up_cands.front()), "15f guard replaceMaster");
+                  (void)ts.evaluateFullIncremental({}, lnets);
+                }
+                const auto st_guard = e15f.trialStats();
+                check(st_guard.blocked_explicit_full_trials == 1u &&
+                          st_guard.explicit_full_trials == 0u &&
+                          st_guard.local_trials == 1u,
+                      "15f: ScopedForbidExplicitFullTrials must block explicit full trial and stay local");
+              }
+
+              // (b) runRepairSetup in Placement mode (`use_gr_routes = false`) with
+              //     allow_load_isolation = true, allow_inverter_pair = true, allow_load_downsize = true
+              //     must keep explicit_full_trials == 0, blocked_explicit_full_trials == 0,
+              //     and fallback_full_trials == 0 while syncing authoritatively at batch boundaries.
+              e15f.resetTrialStats();
+              tv.resetTrialEvalStats();
+              ecc_placeopt::opt::RepairSetupOptions ropts;
+              ropts.use_gr_routes = false;
+              ropts.check_hold = false;
+              ropts.hold_margin_s = -1.0f;
+              ropts.allow_load_isolation = true;
+              ropts.allow_inverter_pair = true;
+              ropts.allow_load_downsize = true;
+              ropts.allow_vg_rebuffer = true;
+              ropts.max_passes = 2;
+              ropts.max_commits = 16;
+              const auto rres = ecc_placeopt::opt::runRepairSetup(e15f, scale, c15f, nullptr, ropts);
+              check(rres.explicit_full_trials == 0u,
+                    "15f: inner Placement repairSetup must never execute explicit_full_trials");
+              check(rres.blocked_explicit_full_trials == 0u,
+                    "15f: inner Placement repairSetup must never attempt blocked explicit full trials");
+              check(rres.fallback_full_trials == 0u,
+                    "15f: inner Placement repairSetup must have zero silent fallback_full_trials");
+              check(rres.sta_trials == rres.local_trials,
+                    "15f: every inner repairSetup STA trial must complete in kLocalProjection");
+              check(std::abs(tv.globalMetrics().setup_wns - rres.wns_after_s) < 1e-12f,
+                    "15f: post-repairSetup WNS must match authoritative TimingView");
+              const uint64_t ph_sum = rres.sync_p0a + rres.sync_p0b_ld + rres.sync_p0b_lr +
+                                      rres.sync_pa + rres.sync_pb_buf + rres.sync_pb_oth +
+                                      rres.sync_cone;
+              check(ph_sum <= rres.full_sync_updates,
+                    "15f: per-phase sync breakdown must not exceed total full_sync_updates");
+
+              tx_ra.rollback();
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+            }
+
+            // 15g: Batched Phase-0b LogicRestructure (`probeLogicRestructure` +
+            //      `applyLogicRestructureBatch`) commits disjoint INV-INV pairs in 1 STA sync
+            //      with zero full DRV rebuilds (`drv_full_rebuilds == 0`).
+            {
+              ieco::EcoTransaction tx_lr(dv);
+              const ieco::PinId ffa_q = dv.findInstPin(ff_a, "Q");
+              const ieco::PinId ffb_q = dv.findInstPin(ff_b, "Q");
+              const ieco::PinId ffout_d = dv.findInstPin(ff_out, "D");
+              const ieco::PinId ffhold_d = dv.findInstPin(ff_hold, "D");
+
+              const ieco::NetId n_a0 = dv.createNet("n_15g_a0");
+              const ieco::NetId n_a1 = dv.createNet("n_15g_a1");
+              const ieco::NetId n_a2 = dv.createNet("n_15g_a2");
+              const ieco::NetId n_b0 = dv.createNet("n_15g_b0");
+              const ieco::NetId n_b1 = dv.createNet("n_15g_b1");
+              const ieco::NetId n_b2 = dv.createNet("n_15g_b2");
+              const ieco::InstId i1a = dv.createInst("u_15g_i1a", m_inv, {2000, 2000});
+              const ieco::InstId i2a = dv.createInst("u_15g_i2a", m_inv, {2400, 2000});
+              const ieco::InstId i1b = dv.createInst("u_15g_i1b", m_inv, {2000, 3000});
+              const ieco::InstId i2b = dv.createInst("u_15g_i2b", m_inv, {2400, 3000});
+              check(dv.disconnectPin(ffa_q) && dv.connectPin(ffa_q, n_a0), "15g ffa->n_a0");
+              connTerm(i1a, "A", n_a0);
+              connTerm(i1a, "Y", n_a1);
+              connTerm(i2a, "A", n_a1);
+              connTerm(i2a, "Y", n_a2);
+              check(dv.disconnectPin(ffout_d) && dv.connectPin(ffout_d, n_a2), "15g ffout->n_a2");
+
+              check(dv.disconnectPin(ffb_q) && dv.connectPin(ffb_q, n_b0), "15g ffb->n_b0");
+              connTerm(i1b, "A", n_b0);
+              connTerm(i1b, "Y", n_b1);
+              connTerm(i2b, "A", n_b1);
+              connTerm(i2b, "Y", n_b2);
+              check(dv.disconnectPin(ffhold_d) && dv.connectPin(ffhold_d, n_b2),
+                    "15g ffhold->n_b2");
+
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+              const float wns_before = tv.globalMetrics().setup_wns;
+
+              ecc_placeopt::opt::CellCandidates c15g;
+              c15g.build(dv, tv, true);
+              ecc_placeopt::analysis::LocalConeEvaluator e15g(session, est, nullptr);
+              ecc_placeopt::opt::SetupOpOptions lopts;
+              lopts.check_hold = false;
+              lopts.hold_margin_s = -1.0f;
+              lopts.use_gr_routes = false;
+              lopts.dry_run = true;
+
+              tv.resetTrialEvalStats();
+              const auto p1 = ecc_placeopt::opt::probeLogicRestructure(i1a, i2a, e15g, c15g, lopts);
+              const auto p2 = ecc_placeopt::opt::probeLogicRestructure(i1b, i2b, e15g, c15g, lopts);
+              check(p1.has_value() && p2.has_value(),
+                    "15g: probeLogicRestructure must propose both disjoint INV-INV pairs");
+              check(dv.isInstAlive(i1a) && dv.isInstAlive(i2a) && dv.isInstAlive(i1b) &&
+                        dv.isInstAlive(i2b),
+                    "15g: probeLogicRestructure must remain strictly read-only");
+              const auto st_probe = tv.trialEvalStats();
+              check(st_probe.full_sync_updates == 0u,
+                    "15g: probeLogicRestructure must execute 0 full STA syncs");
+
+              lopts.dry_run = false;
+              std::vector<ecc_placeopt::opt::PendingLogicRestructure> lbatch{*p1, *p2};
+              std::vector<bool> lflags;
+              const uint32_t lc =
+                  ecc_placeopt::opt::applyLogicRestructureBatch(lbatch, e15g, lopts, c15g, &lflags);
+              const auto st_commit = tv.trialEvalStats();
+              check(lc == 2u && lflags.size() == 2u && lflags[0] && lflags[1],
+                    "15g: applyLogicRestructureBatch must commit both disjoint pairs in 1 wave");
+              check(!dv.isInstAlive(i1a) && !dv.isInstAlive(i2a) && !dv.isInstAlive(i1b) &&
+                        !dv.isInstAlive(i2b),
+                    "15g: all 4 bypassed inverters must be removed after batch commit");
+              if (tv.activeBackend() == ieco::TimingBackendKind::kOpenSta) {
+                check(st_commit.full_sync_updates == 1u && st_commit.drv_full_rebuilds == 0u,
+                      "15g: 2-item LogicRestructure batch must use exactly 1 STA sync and 0 drv_rb");
+              }
+              check(tv.globalMetrics().setup_wns >= wns_before - 1e-12f,
+                    "15g: batched LogicRestructure must not regress setup WNS");
+
+              tx_lr.rollback();
+              est.estimateAllPlacementRc();
+              tv.updateIncremental();
+            }
           }
         }
       }
 
       session.flushAllAndDetach();
+    }
+
+    // ------------------------------------------------------------------------
+    // 16. OpenSTA sync-storm discipline regression: verify WaveDrvTracker
+    //     never triggers mid-wave syncs on created nets, batched Phase-0b
+    //     LogicRestructure commits in 1 STA sync with 0 drv_rb, and
+    //     runRepairSetup keeps syncs & per-phase breakdown tightly bounded.
+    // ------------------------------------------------------------------------
+    if (ieco::TimingView::isOpenStaAvailable()) {
+      ieco::EcoSession osess;
+      auto& odv = osess.design();
+      auto& otv = osess.timing();
+      check(odv.attachFromCurrentIdm(), "16: attachFromCurrentIdm failed");
+      ieco::OpenStaAttachConfig ocfg;
+      ocfg.max_lib_paths = {max_lib.string()};
+      ocfg.min_lib_paths = {min_lib.string()};
+      ocfg.sdc_path = sdc_path.string();
+      ocfg.top_module_name = "wave4_top";
+      ocfg.thread_count = 1;
+      check(otv.attachFromOpenSta(ocfg), "16: attachFromOpenSta failed");
+
+      const auto oscale = ecc_placeopt::analysis::TechDesignScale::calibrate(odv, otv);
+      ecc_placeopt::analysis::ParasiticEstimator oest(odv, otv, nullptr);
+      oest.estimateAllPlacementRc();
+      otv.updateIncremental();
+
+      const ieco::MasterId om_buf4 = odv.findMaster("BUFX4");
+      const ieco::MasterId om_inv = odv.findMaster("INVX1");
+      const ieco::InstId off_a = odv.findInst("u_ff_a");
+      const ieco::InstId off_b = odv.findInst("u_ff_b");
+      const ieco::InstId off_out = odv.findInst("u_ff_out");
+      const ieco::InstId off_hold = odv.findInst("u_ff_hold_dst");
+      auto oConn = [&](ieco::InstId inst, const char* term, ieco::NetId nid) {
+        const ieco::PinId p = odv.findInstPin(inst, term);
+        check(p != ieco::kInvalidId && odv.connectPin(p, nid),
+              std::string("16: connect ") + term);
+      };
+
+      // 16a: Two disjoint LoadIsolation buffer insertions must commit in EXACTLY 1 OpenSTA sync
+      //      (0 mid-wave syncs from WaveDrvTracker::bindCreatedNetToEdit, 0 drv_rb).
+      {
+        ieco::EcoTransaction tx_pb(odv);
+        const ieco::PinId ffa_q = odv.findInstPin(off_a, "Q");
+        const ieco::PinId ffb_q = odv.findInstPin(off_b, "Q");
+        const ieco::PinId ffout_d = odv.findInstPin(off_out, "D");
+        const ieco::PinId ffhold_d = odv.findInstPin(off_hold, "D");
+
+        auto buildHeavy = [&](const std::string& tag, ieco::PinId launch_q, ieco::PinId cap_d,
+                              int32_t base_y) -> ieco::NetId {
+          const ieco::NetId n_iso = odv.createNet("n_16a_iso_" + tag);
+          check(odv.disconnectPin(launch_q) && odv.connectPin(launch_q, n_iso), "16a launch");
+          if (odv.pinNet(cap_d) != ieco::kInvalidId) check(odv.disconnectPin(cap_d), "16a disc cap");
+          ieco::NetId cur = n_iso;
+          for (int k = 0; k < 8; ++k) {
+            const ieco::InstId g =
+                odv.createInst("u_16a_" + tag + "_c" + std::to_string(k), om_inv,
+                               {1800 + k * 400, base_y});
+            oConn(g, "A", cur);
+            const ieco::NetId nxt = odv.createNet("n_16a_" + tag + "_c" + std::to_string(k));
+            oConn(g, "Y", nxt);
+            cur = nxt;
+          }
+          check(odv.connectPin(cap_d, cur), "16a cap");
+          for (int k = 0; k < 6; ++k) {
+            const ieco::InstId off =
+                odv.createInst("u_16a_" + tag + "_off" + std::to_string(k), om_buf4,
+                               {26000 + k * 600, base_y + (k % 2) * 1000});
+            oConn(off, "A", n_iso);
+          }
+          return n_iso;
+        };
+
+        const ieco::NetId n1 = buildHeavy("b1", ffa_q, ffout_d, 2000);
+        const ieco::NetId n2 = buildHeavy("b2", ffb_q, ffhold_d, 3000);
+        oest.estimateAllPlacementRc();
+        otv.updateIncremental();
+
+        ecc_placeopt::opt::CellCandidates oc;
+        oc.build(odv, otv, true);
+        ecc_placeopt::analysis::LocalConeEvaluator oe(osess, oest, nullptr);
+        ecc_placeopt::opt::SetupOpOptions bopts;
+        bopts.check_hold = false;
+        bopts.hold_margin_s = -1.0f;
+        bopts.use_gr_routes = false;
+        bopts.full_incremental_buffer_trial = false;
+
+        auto prop1 = ecc_placeopt::opt::probeLoadIsolation(n1, oe, oscale, oc, bopts);
+        auto prop2 = ecc_placeopt::opt::probeLoadIsolation(n2, oe, oscale, oc, bopts);
+        check(prop1.has_value() && prop2.has_value(),
+              "16a: OpenSTA probeLoadIsolation must propose both disjoint branches");
+
+        otv.updateIncremental();
+        otv.resetTrialEvalStats();
+        std::vector<ecc_placeopt::opt::BatchedProposalItem> items = {
+            {&*prop1, bopts},
+            {&*prop2, bopts},
+        };
+        const auto bres = ecc_placeopt::opt::applyStructuralProposalsBatched(
+            items, oe, oscale, /*check_hold=*/false, -1.0f, bopts.wns_tolerance_s, 0.96);
+        const auto st = otv.trialEvalStats();
+        check(bres.committed_count == 2u && bres.batch_rollbacks == 0u,
+              "16a: OpenSTA 2-item LoadIsolation batch must commit both cleanly");
+        check(st.full_sync_updates == 1u && st.drv_full_rebuilds == 0u,
+              "16a: OpenSTA 2-item LoadIsolation batch must use exactly 1 STA sync and 0 drv_rb "
+              "(got syncs=" + std::to_string(st.full_sync_updates) +
+                  " drv_rb=" + std::to_string(st.drv_full_rebuilds) + ")");
+
+        tx_pb.rollback();
+        otv.reconcileReclaimedSlots();
+        oest.estimateAllPlacementRc();
+        otv.updateIncremental();
+      }
+
+      // 16b: Two disjoint INV-INV pairs probed & committed via applyLogicRestructureBatch
+      //      under OpenSTA must use 0 probe syncs, 1 commit sync, and 0 drv_rb.
+      {
+        ieco::EcoTransaction tx_lr(odv);
+        const ieco::PinId ffa_q = odv.findInstPin(off_a, "Q");
+        const ieco::PinId ffb_q = odv.findInstPin(off_b, "Q");
+        const ieco::PinId ffout_d = odv.findInstPin(off_out, "D");
+        const ieco::PinId ffhold_d = odv.findInstPin(off_hold, "D");
+
+        const ieco::NetId n_a_pre = odv.createNet("n_16b_a_pre");
+        const ieco::NetId n_a0 = odv.createNet("n_16b_a0");
+        const ieco::NetId n_a1 = odv.createNet("n_16b_a1");
+        const ieco::NetId n_a2 = odv.createNet("n_16b_a2");
+        const ieco::NetId n_b_pre = odv.createNet("n_16b_b_pre");
+        const ieco::NetId n_b0 = odv.createNet("n_16b_b0");
+        const ieco::NetId n_b1 = odv.createNet("n_16b_b1");
+        const ieco::NetId n_b2 = odv.createNet("n_16b_b2");
+        const ieco::InstId da = odv.createInst("u_16b_da", om_buf4, {1600, 2000});
+        const ieco::InstId i1a = odv.createInst("u_16b_i1a", om_inv, {2000, 2000});
+        const ieco::InstId i2a = odv.createInst("u_16b_i2a", om_inv, {2400, 2000});
+        const ieco::InstId db = odv.createInst("u_16b_db", om_buf4, {1600, 3000});
+        const ieco::InstId i1b = odv.createInst("u_16b_i1b", om_inv, {2000, 3000});
+        const ieco::InstId i2b = odv.createInst("u_16b_i2b", om_inv, {2400, 3000});
+        check(odv.disconnectPin(ffa_q) && odv.connectPin(ffa_q, n_a_pre), "16b ffa->n_a_pre");
+        oConn(da, "A", n_a_pre);
+        oConn(da, "Y", n_a0);
+        oConn(i1a, "A", n_a0);
+        oConn(i1a, "Y", n_a1);
+        oConn(i2a, "A", n_a1);
+        oConn(i2a, "Y", n_a2);
+        check(odv.disconnectPin(ffout_d) && odv.connectPin(ffout_d, n_a2), "16b ffout->n_a2");
+
+        check(odv.disconnectPin(ffb_q) && odv.connectPin(ffb_q, n_b_pre), "16b ffb->n_b_pre");
+        oConn(db, "A", n_b_pre);
+        oConn(db, "Y", n_b0);
+        oConn(i1b, "A", n_b0);
+        oConn(i1b, "Y", n_b1);
+        oConn(i2b, "A", n_b1);
+        oConn(i2b, "Y", n_b2);
+        check(odv.disconnectPin(ffhold_d) && odv.connectPin(ffhold_d, n_b2), "16b ffhold->n_b2");
+
+        oest.estimateAllPlacementRc();
+        otv.updateIncremental();
+
+        ecc_placeopt::opt::CellCandidates oc;
+        oc.build(odv, otv, true);
+        ecc_placeopt::analysis::LocalConeEvaluator oe(osess, oest, nullptr);
+        ecc_placeopt::opt::SetupOpOptions lopts;
+        lopts.check_hold = false;
+        lopts.hold_margin_s = -1.0f;
+        lopts.use_gr_routes = false;
+        lopts.dry_run = true;
+
+        otv.resetTrialEvalStats();
+        const auto p1 = ecc_placeopt::opt::probeLogicRestructure(i1a, i2a, oe, oc, lopts);
+        const auto p2 = ecc_placeopt::opt::probeLogicRestructure(i1b, i2b, oe, oc, lopts);
+        check(p1.has_value() && p2.has_value(),
+              "16b: OpenSTA probeLogicRestructure must propose both INV-INV pairs");
+        check(otv.trialEvalStats().full_sync_updates == 0u,
+              "16b: OpenSTA probeLogicRestructure must execute 0 full STA syncs");
+
+        lopts.dry_run = false;
+        std::vector<ecc_placeopt::opt::PendingLogicRestructure> lbatch{*p1, *p2};
+        std::vector<bool> lflags;
+        const uint32_t lc =
+            ecc_placeopt::opt::applyLogicRestructureBatch(lbatch, oe, lopts, oc, &lflags);
+        const auto st = otv.trialEvalStats();
+        check(lc == 2u && lflags.size() == 2u && lflags[0] && lflags[1],
+              "16b: OpenSTA applyLogicRestructureBatch must commit both pairs");
+        check(st.full_sync_updates == 1u && st.drv_full_rebuilds == 0u,
+              "16b: OpenSTA 2-item LogicRestructure batch must use exactly 1 STA sync and 0 drv_rb "
+              "(got syncs=" + std::to_string(st.full_sync_updates) +
+                  " drv_rb=" + std::to_string(st.drv_full_rebuilds) + ")");
+
+        tx_lr.rollback();
+        otv.reconcileReclaimedSlots();
+        oest.estimateAllPlacementRc();
+        otv.updateIncremental();
+      }
+
+      // 16c: OpenSTA runRepairSetup per-phase sync breakdown & tight sync discipline.
+      {
+        ieco::EcoTransaction tx_rs(odv);
+        ecc_placeopt::opt::CellCandidates oc;
+        oc.build(odv, otv, true);
+        ecc_placeopt::analysis::LocalConeEvaluator oe(osess, oest, nullptr);
+        oe.resetTrialStats();
+        otv.resetTrialEvalStats();
+
+        ecc_placeopt::opt::RepairSetupOptions ropts;
+        ropts.use_gr_routes = false;
+        ropts.check_hold = false;
+        ropts.hold_margin_s = -1.0f;
+        ropts.allow_load_isolation = true;
+        ropts.allow_inverter_pair = true;
+        ropts.allow_load_downsize = true;
+        ropts.allow_vg_rebuffer = true;
+        ropts.allow_logic_restructure = true;
+        ropts.max_passes = 2;
+        ropts.max_commits = 16;
+        const auto rres = ecc_placeopt::opt::runRepairSetup(oe, oscale, oc, nullptr, ropts);
+        check(rres.explicit_full_trials == 0u && rres.blocked_explicit_full_trials == 0u &&
+                  rres.fallback_full_trials == 0u,
+              "16c: OpenSTA runRepairSetup must stay 100% local projection");
+        check(rres.drv_full_rebuilds == 0u,
+              "16c: OpenSTA runRepairSetup must incur 0 full DRV rebuilds");
+        const uint64_t ph_sum = rres.sync_p0a + rres.sync_p0b_ld + rres.sync_p0b_lr +
+                                rres.sync_pa + rres.sync_pb_buf + rres.sync_pb_oth +
+                                rres.sync_cone;
+        check(ph_sum <= rres.full_sync_updates && rres.full_sync_updates <= 12u,
+              "16c: OpenSTA runRepairSetup syncs must remain bounded (syncs=" +
+                  std::to_string(rres.full_sync_updates) + " ph_sum=" +
+                  std::to_string(ph_sum) + ")");
+
+        tx_rs.rollback();
+        otv.reconcileReclaimedSlots();
+      }
+
+      osess.flushAllAndDetach();
     }
 
     ecc_placeopt_native::resetData();

@@ -93,11 +93,28 @@ class WaveDrvTracker {
         design.isClockNet(nid) || timing.isClockNet(nid)) {
       return;
     }
-    captureNetBaseline(design, timing, nid);
+    // Never invoke captureNetBaseline()/measureNetDrv() here: bindNetToEdit() is called
+    // mid-wave after DesignView mutations have set metrics_dirty_=true, so querying
+    // timing.pinSlew() would trigger a full-chip incremental STA sync per item!
+    // Pre-existing nets must be snapshotted via capture*Baseline() before mutating;
+    // newly created nets should use bindCreatedNetToEdit().
     auto& entry = net_owners_[nid];
     auto& vec = is_direct ? entry.direct : entry.ripple;
     if (vec.empty() || vec.back() != edit_idx) {
       vec.push_back(edit_idx);
+    }
+  }
+
+  void bindCreatedNetToEdit(const ieco::DesignView& design, const ieco::TimingView& timing,
+                            ieco::NetId nid, size_t edit_idx) {
+    if (nid == ieco::kInvalidId || !design.isNetAlive(nid) ||
+        design.isClockNet(nid) || timing.isClockNet(nid)) {
+      return;
+    }
+    before_drv_.try_emplace(nid, NetDrvState{});
+    auto& entry = net_owners_[nid];
+    if (entry.direct.empty() || entry.direct.back() != edit_idx) {
+      entry.direct.push_back(edit_idx);
     }
   }
 

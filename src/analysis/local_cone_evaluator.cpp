@@ -528,6 +528,11 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateTrial(
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
     tm = timing_scope_->evaluateTrial();
+    if (timing_scope_->lastActualAccuracy() == ieco::TrialAccuracy::kLocalProjection) {
+      ++eval_.local_trial_evaluations_;
+    } else {
+      ++eval_.fallback_full_trial_evaluations_;
+    }
     tm_ptr = &tm;
   }
   return eval_.measureCone(watched_pins, local_nets, tm_ptr);
@@ -535,6 +540,10 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateTrial(
 
 LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateFullIncremental(
     std::span<const ieco::PinId> watched_pins, std::span<const ieco::NetId> extra_local_nets) {
+  if (eval_.explicitFullTrialsForbidden()) {
+    ++eval_.blocked_explicit_full_trials_;
+    return evaluateTrial(watched_pins, extra_local_nets);
+  }
   std::vector<ieco::NetId> local_nets;
   local_nets.reserve(saved_orig_rc_.size() + created_nets_.size() + extra_local_nets.size());
   std::unordered_set<ieco::NetId> uniq;
@@ -582,6 +591,7 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateFullIncremental(
   const ieco::TrialTimingResult* det_ptr = nullptr;
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
+    ++eval_.explicit_full_trial_evaluations_;
     detailed = timing_scope_->evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
     det_ptr = &detailed;
   }
@@ -608,6 +618,11 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateSteinerBaseline(
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
     tm = timing_scope_->evaluateTrial();
+    if (timing_scope_->lastActualAccuracy() == ieco::TrialAccuracy::kLocalProjection) {
+      ++eval_.local_trial_evaluations_;
+    } else {
+      ++eval_.fallback_full_trial_evaluations_;
+    }
     tm_ptr = &tm;
   }
   return eval_.measureCone(watched_pins, local_nets, tm_ptr);

@@ -97,6 +97,15 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
     res.inverter_pair_commits += sub.inverter_pair_commits;
     res.wave_rollbacks += sub.wave_rollbacks;
     res.wave_bisections += sub.wave_bisections;
+    res.sta_trials += sub.sta_trials;
+    res.local_trials += sub.local_trials;
+    res.explicit_full_trials += sub.explicit_full_trials;
+    res.fallback_full_trials += sub.fallback_full_trials;
+    res.blocked_explicit_full_trials += sub.blocked_explicit_full_trials;
+    res.full_sync_updates += sub.full_sync_updates;
+    res.begin_scope_syncs += sub.begin_scope_syncs;
+    res.drv_full_rebuilds += sub.drv_full_rebuilds;
+    res.dcalc_level_resizes += sub.dcalc_level_resizes;
     phase_commits += sub.upsized_cells + sub.endpoint_ff_swaps + sub.load_downsizes +
                      sub.restructures + sub.unbuffered_cells + sub.pin_swaps +
                      sub.cloned_cells + sub.moved_cells + sub.rebuffered_nets;

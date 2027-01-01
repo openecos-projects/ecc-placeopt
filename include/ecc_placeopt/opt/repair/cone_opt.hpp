@@ -104,6 +104,15 @@ struct ConeOptResult {
   uint32_t inverter_pair_probes = 0, inverter_pair_proposals = 0, inverter_pair_commits = 0;
   uint32_t wave_rollbacks = 0;
   uint32_t wave_bisections = 0;
+  uint64_t sta_trials = 0;
+  uint64_t local_trials = 0;
+  uint64_t explicit_full_trials = 0;
+  uint64_t fallback_full_trials = 0;
+  uint64_t blocked_explicit_full_trials = 0;
+  uint64_t full_sync_updates = 0;
+  uint64_t begin_scope_syncs = 0;
+  uint64_t drv_full_rebuilds = 0;
+  uint64_t dcalc_level_resizes = 0;
   float wns_before_s = 0.0f;
   float wns_after_s = 0.0f;
   float tns_before_s = 0.0f;

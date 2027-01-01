@@ -664,6 +664,14 @@ RepairBufferingStageResult run_repair_buffering_stage(
           << ",tri=" << s5b1_co.trial_probes
           << ",pb=" << s5b1_co.phase_b_proposals
           << ",rb=" << s5b1_co.wave_rollbacks << ")"
+          << " sta_trials(loc=" << s5b1_co.local_trials
+          << ",full=" << s5b1_co.explicit_full_trials
+          << ",fb=" << s5b1_co.fallback_full_trials
+          << ",blk=" << s5b1_co.blocked_explicit_full_trials
+          << ",syncs=" << s5b1_co.full_sync_updates
+          << ",ssyncs=" << s5b1_co.begin_scope_syncs
+          << ",drv_rb=" << s5b1_co.drv_full_rebuilds
+          << ",dcalc_lv=" << s5b1_co.dcalc_level_resizes << ")"
           << std::setprecision(2)
           << " area=" << (area_delta_pct >= 0.0 ? "+" : "") << area_delta_pct
           << "%(bud=" << (s5b1_area_budget_frac * 100.0)

@@ -92,9 +92,18 @@ struct LocalConeMetrics {
   }
 };
 
+struct LocalTrialStats {
+  uint64_t total_trials = 0;
+  uint64_t local_trials = 0;
+  uint64_t explicit_full_trials = 0;
+  uint64_t fallback_full_trials = 0;
+  uint64_t blocked_explicit_full_trials = 0;
+};
+
 class LocalConeEvaluator {
  public:
   class TrialScope;
+  class ScopedForbidExplicitFullTrials;
 
   LocalConeEvaluator(ieco::EcoSession& session, ParasiticEstimator& parasitics,
                      legalizer::IncrementalAbacus* abacus = nullptr);
@@ -122,6 +131,24 @@ class LocalConeEvaluator {
 
   // Actual calls into a reversible STA evaluation, including reference trials.
   uint64_t trialEvaluations() const { return trial_evaluations_; }
+  uint64_t localTrialEvaluations() const { return local_trial_evaluations_; }
+  uint64_t explicitFullTrialEvaluations() const { return explicit_full_trial_evaluations_; }
+  uint64_t fallbackFullTrialEvaluations() const { return fallback_full_trial_evaluations_; }
+  uint64_t blockedExplicitFullTrialEvaluations() const {
+    return blocked_explicit_full_trials_;
+  }
+  LocalTrialStats trialStats() const {
+    return {trial_evaluations_, local_trial_evaluations_, explicit_full_trial_evaluations_,
+            fallback_full_trial_evaluations_, blocked_explicit_full_trials_};
+  }
+  void resetTrialStats() {
+    trial_evaluations_ = 0;
+    local_trial_evaluations_ = 0;
+    explicit_full_trial_evaluations_ = 0;
+    fallback_full_trial_evaluations_ = 0;
+    blocked_explicit_full_trials_ = 0;
+  }
+  bool explicitFullTrialsForbidden() const { return forbid_explicit_full_trials_depth_ > 0; }
 
   ieco::EcoSession& session() { return session_; }
   ieco::DesignView& design() { return session_.design(); }
@@ -134,9 +161,34 @@ class LocalConeEvaluator {
 
  private:
   uint64_t trial_evaluations_ = 0;
+  uint64_t local_trial_evaluations_ = 0;
+  uint64_t explicit_full_trial_evaluations_ = 0;
+  uint64_t fallback_full_trial_evaluations_ = 0;
+  uint64_t blocked_explicit_full_trials_ = 0;
+  uint32_t forbid_explicit_full_trials_depth_ = 0;
   ieco::EcoSession& session_;
   ParasiticEstimator& parasitics_;
   legalizer::IncrementalAbacus* abacus_ = nullptr;
+};
+
+/// RAII guard forbidding explicit full-incremental STA trials inside inner screening loops.
+/// Any accidental `evaluateFullIncremental()` call while active increments
+/// `blockedExplicitFullTrialEvaluations()` and falls back to fast local projection.
+class LocalConeEvaluator::ScopedForbidExplicitFullTrials {
+ public:
+  explicit ScopedForbidExplicitFullTrials(LocalConeEvaluator& eval) : eval_(eval) {
+    ++eval_.forbid_explicit_full_trials_depth_;
+  }
+  ~ScopedForbidExplicitFullTrials() {
+    if (eval_.forbid_explicit_full_trials_depth_ > 0) {
+      --eval_.forbid_explicit_full_trials_depth_;
+    }
+  }
+  ScopedForbidExplicitFullTrials(const ScopedForbidExplicitFullTrials&) = delete;
+  ScopedForbidExplicitFullTrials& operator=(const ScopedForbidExplicitFullTrials&) = delete;
+
+ private:
+  LocalConeEvaluator& eval_;
 };
 
 /// RAII transactional trial sandbox. Rolls back DesignView, IncrementalAbacus,

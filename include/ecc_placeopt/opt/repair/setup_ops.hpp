@@ -409,6 +409,13 @@ SetupOpOutcome tryLoadDownsizeOnNet(ieco::NetId crit_net, float side_slack_floor
                                     const CellCandidates& candidates,
                                     const SetupOpOptions& opts = {});
 
+/// Side-effect-free dry-run prober returning winning `(sibling_inst, target_master)`
+/// downsizes on `crit_net` for batched wave commitment (zero per-edit STA syncs).
+std::vector<std::pair<ieco::InstId, ieco::MasterId>> probeLoadDownsizeOnNet(
+    ieco::NetId crit_net, float side_slack_floor_s, analysis::LocalConeEvaluator& eval,
+    const analysis::TechDesignScale& scale, const CellCandidates& candidates,
+    const SetupOpOptions& opts = {});
+
 /// Try joint 2-to-3 gate chain resizing along a critical path when single/pair upsizing stalls.
 SetupOpOutcome tryChainResize(std::span<const ieco::InstId> chain_insts,
                               analysis::LocalConeEvaluator& eval,
@@ -424,6 +431,36 @@ SetupOpOutcome tryLogicRestructure(ieco::InstId prev_inst, ieco::InstId inst,
                                    analysis::LocalConeEvaluator& eval,
                                    const CellCandidates& candidates,
                                    const SetupOpOptions& opts = {});
+
+enum class LogicRestructureKind : uint8_t {
+  kInvPairBypass = 0,
+  kGateInvFusion = 1,
+  kAssocPinPush = 2,
+};
+
+struct PendingLogicRestructure {
+  LogicRestructureKind kind = LogicRestructureKind::kInvPairBypass;
+  ieco::InstId prev_inst = ieco::kInvalidId;
+  ieco::InstId inst = ieco::kInvalidId;
+  ieco::MasterId fused_master = ieco::kInvalidId;
+  std::vector<std::pair<std::string, std::string>> pin_map;
+  ieco::PinId pin_late = ieco::kInvalidId;
+  ieco::PinId pin_early = ieco::kInvalidId;
+  std::vector<ieco::NetId> write_nets;
+  std::vector<ieco::NetId> read_nets;
+};
+
+/// Read-only local-projection probe for formally-equivalent local logic restructuring.
+std::optional<PendingLogicRestructure> probeLogicRestructure(
+    ieco::InstId prev_inst, ieco::InstId inst, analysis::LocalConeEvaluator& eval,
+    const CellCandidates& candidates, const SetupOpOptions& opts = {});
+
+/// Commit a batch of strictly disjoint Phase 0b logic restructures with a single incremental
+/// timing update, pinpoint DRV culprit pruning, and bounded binary-split fallback.
+uint32_t applyLogicRestructureBatch(std::span<const PendingLogicRestructure> batch,
+                                    analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
+                                    const CellCandidates& candidates,
+                                    std::vector<bool>* committed_flags_out = nullptr);
 
 /// Fast in-cone single buffer dissolve (unbuf) on a critical path buffer `buf_inst`.
 /// When `candidates != nullptr` and `opts.search.ops` is enabled, also tries atomic

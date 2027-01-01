@@ -22,7 +22,7 @@
 namespace ecc_placeopt::opt {
 namespace {
 
-enum class BatchEditKind : uint8_t { kUpsize, kEndpointFF, kPinSwap };
+enum class BatchEditKind : uint8_t { kUpsize, kEndpointFF, kPinSwap, kLoadDownsize };
 
 struct PendingGateEdit {
   BatchEditKind kind = BatchEditKind::kUpsize;
@@ -37,9 +37,10 @@ struct BatchCommitCounts {
   uint32_t upsized = 0;
   uint32_t endpoint_ffs = 0;
   uint32_t pin_swapped = 0;
+  uint32_t load_downsized = 0;
   uint32_t rollbacks = 0;
   uint32_t bisections = 0;
-  uint32_t total() const { return upsized + endpoint_ffs + pin_swapped; }
+  uint32_t total() const { return upsized + endpoint_ffs + pin_swapped + load_downsized; }
 };
 
 int64_t computeNetHpwlDbu(const ieco::DesignView& dv, ieco::NetId nid) {
@@ -483,6 +484,7 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
       if (e.kind == BatchEditKind::kUpsize) ++counts.upsized;
       else if (e.kind == BatchEditKind::kEndpointFF) ++counts.endpoint_ffs;
       else if (e.kind == BatchEditKind::kPinSwap) ++counts.pin_swapped;
+      else if (e.kind == BatchEditKind::kLoadDownsize) ++counts.load_downsized;
     }
     if (committed_insts_out) {
       committed_insts_out->insert(wave_displaced_neighbors.begin(), wave_displaced_neighbors.end());
@@ -554,6 +556,7 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
   counts.upsized = left.upsized + right.upsized;
   counts.endpoint_ffs = left.endpoint_ffs + right.endpoint_ffs;
   counts.pin_swapped = left.pin_swapped + right.pin_swapped;
+  counts.load_downsized = left.load_downsized + right.load_downsized;
   counts.rollbacks += left.rollbacks + right.rollbacks;
   counts.bisections += left.bisections + right.bisections;
   return counts;
@@ -572,7 +575,7 @@ BatchCommitCounts applyBatchedSingleGateWave(
       (hold_margin_s > 0.0f && eval.timing().hasDualCorner())
           ? detail::computeAchievedHoldFloor(top_raw_hold, hold_margin_s)
           : std::min(top_m.hold_wns, hold_margin_s);
-  uint32_t split_budget = 8u;
+  uint32_t split_budget = 4u;
   return applyBatchedSingleGateWaveImpl(
       eval, edits, zero_displacement_only, check_hold, hold_margin_s, wns_tol_s, max_utilization,
       top_m.setup_wns, top_hold_floor, split_budget, /*pinpoint_retries=*/2u, committed_insts_out);
@@ -673,6 +676,8 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
   res.wns_before_s = before.setup_wns;
   res.tns_before_s = before.setup_tns;
   res.hold_wns_before_s = before.hold_wns;
+  const auto eval_stats_init = eval.trialStats();
+  const auto backend_stats_init = timing.trialEvalStats();
 
   SetupOpOptions op_opts;
   op_opts.zero_displacement_only = opts.zero_displacement_only;
@@ -874,7 +879,18 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         }
       }
       const uint32_t previous_probes = vg_probes, previous_vg_commits = vg_commits;
-      const auto trial_start = eval.trialEvaluations();
+      const auto trial_stats_start = eval.trialStats();
+      const auto backend_stats_start = timing.trialEvalStats();
+      uint64_t sync_p0a_pass = 0;
+      uint64_t sync_p0b_ld_pass = 0;
+      uint64_t sync_p0b_lr_pass = 0;
+      uint64_t sync_pa_pass = 0;
+      uint64_t sync_pb_buf_pass = 0;
+      uint64_t sync_pb_oth_pass = 0;
+      uint64_t sync_cone_pass = 0;
+      auto syncCountNow = [&]() -> uint64_t {
+        return timing.trialEvalStats().full_sync_updates;
+      };
       struct OpCount {
         uint32_t probes = 0, offered = 0, blocked = 0, tried = 0, kept = 0;
         uint32_t budget = 0, price = 0, slack = 0;
@@ -891,7 +907,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       c_opts.wns_weight = opts.wns_weight;
       c_opts.tns_weight = opts.tns_weight;
       c_opts.fallback_max_paths = std::max(opts.max_paths_per_pass, 128u);
+      const uint64_t sync_before_cone0 = syncCountNow();
       auto cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+      sync_cone_pass += syncCountNow() - sync_before_cone0;
       if (cone.empty()) break;
       const uint32_t cone_n = static_cast<uint32_t>(cone.insts().size());
       auto scaleProbeLimit = [&](uint32_t base_limit, uint32_t divisor, uint32_t max_lim) -> uint32_t {
@@ -955,10 +973,11 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         // Sub-step 0a: Batched defer-on-clash Phase 0 unbuffer waves.
         // Probes disjoint buffers in read-only TrialScope (keeping rollback_baseline_valid_
         // intact) and packs up to 32 disjoint unbuffers per wave into a single incremental
-        // timing update + pinpoint/binary-split fallback, deferring clashing buffers to the
-        // next wave instead of flushing tiny batches early.
+        // timing update + pinpoint/binary-split fallback, separating write nets (in/out)
+        // from read-only upstream driver inputs so non-resized drivers pack in the same wave.
         if (opts.allow_unbuffer) {
           constexpr size_t kUnbufBatchMax = 32u;
+          constexpr uint32_t kMaxUnbufWaves = 3u;
           std::vector<const analysis::ConeInstInfo*> unbuf_queue;
           for (const auto* ci : p0_order) {
             const ieco::InstId inst = ci->inst;
@@ -975,15 +994,19 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           std::vector<std::vector<ieco::InstId>> pending_unbuf_neighbors;
           std::vector<ieco::InstId> pending_unbuf_area_insts;
           std::unordered_set<ieco::InstId> pending_unbuf_locked_insts;
-          std::unordered_set<ieco::NetId> pending_unbuf_locked_nets;
+          std::unordered_set<ieco::NetId> pending_unbuf_write_nets;
+          std::unordered_set<ieco::NetId> pending_unbuf_read_nets;
+          WaveLockState unbuf_cap_wave;
 
           auto flushPendingUnbuf = [&]() {
             if (pending_unbuf.empty()) return;
+            const uint64_t s0 = syncCountNow();
             const auto ub_ag = area_tracker.beginEdit(design, pending_unbuf_area_insts);
             std::vector<bool> flags;
             const uint32_t c_cnt =
                 applyUnbufferBatch(pending_unbuf, eval, op_opts, &candidates, &flags);
             area_tracker.commitEdit(design, ub_ag);
+            sync_p0a_pass += syncCountNow() - s0;
             if (c_cnt > 0u) {
               res.unbuffered_cells += c_cnt;
               p0_commits += c_cnt;
@@ -999,12 +1022,17 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             pending_unbuf_neighbors.clear();
             pending_unbuf_area_insts.clear();
             pending_unbuf_locked_insts.clear();
-            pending_unbuf_locked_nets.clear();
+            pending_unbuf_write_nets.clear();
+            pending_unbuf_read_nets.clear();
+            unbuf_cap_wave.clear();
           };
 
           std::vector<const analysis::ConeInstInfo*> next_unbuf_queue;
-          while (!unbuf_queue.empty() && total_commits < opts.max_commits &&
-                 unbuf_checks < p0_check_cap && unbuf_misses < 64u) {
+          for (uint32_t ub_wave = 0;
+               ub_wave < kMaxUnbufWaves && !unbuf_queue.empty() &&
+               total_commits < opts.max_commits && unbuf_checks < p0_check_cap &&
+               unbuf_misses < 64u;
+               ++ub_wave) {
             next_unbuf_queue.clear();
             bool wave_made_progress = false;
             for (size_t qi = 0; qi < unbuf_queue.size(); ++qi) {
@@ -1024,16 +1052,19 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 continue;
               }
 
-              // Capture upstream driver AND incident neighbors/nets BEFORE deletion.
+              // Capture buffer write nets (in_net, out_net), upstream driver, and read-only
+              // upstream input nets separately so pure buffer removals don't clash on shared
+              // upstream read-only inputs.
               std::vector<ieco::InstId> ub_area_insts{inst};
               std::vector<ieco::InstId> ub_neighbors;
-              std::vector<ieco::NetId> ub_nets;
+              std::vector<ieco::NetId> ub_write_nets;
+              std::vector<ieco::NetId> ub_up_in_nets;
               ieco::InstId up_drv_inst = ieco::kInvalidId;
               for (ieco::PinId p : design.instPins(inst)) {
                 if (!design.isPinAlive(p)) continue;
                 const ieco::NetId n = design.pinNet(p);
                 if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.isClockNet(n)) continue;
-                ub_nets.push_back(n);
+                ub_write_nets.push_back(n);
                 if (design.pinDir(p) == ieco::PinDir::kInput) {
                   const ieco::PinId dp = design.netDriverPin(n);
                   if (dp != ieco::kInvalidId && !design.pinIsIoPort(dp)) {
@@ -1043,11 +1074,14 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                       ub_area_insts.push_back(di);
                       ub_neighbors.push_back(di);
                       for (ieco::PinId up : design.instPins(di)) {
-                        if (!design.isPinAlive(up)) continue;
+                        if (!design.isPinAlive(up) || design.pinDir(up) != ieco::PinDir::kInput) {
+                          continue;
+                        }
                         const ieco::NetId un = design.pinNet(up);
                         if (un != ieco::kInvalidId && design.isNetAlive(un) &&
-                            !design.isClockNet(un) && design.netPins(un).size() <= 64u) {
-                          ub_nets.push_back(un);
+                            !design.isClockNet(un) && !timing.isClockNet(un) &&
+                            design.netPins(un).size() <= 64u) {
+                          ub_up_in_nets.push_back(un);
                         }
                       }
                     }
@@ -1063,15 +1097,15 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 }
               }
 
-              // Defer overlapping buffers to the next wave instead of flushing prematurely!
               bool clash = (pending_unbuf_locked_insts.count(inst) > 0);
               if (!clash && up_drv_inst != ieco::kInvalidId &&
                   pending_unbuf_locked_insts.count(up_drv_inst) > 0) {
                 clash = true;
               }
               if (!clash) {
-                for (ieco::NetId un : ub_nets) {
-                  if (pending_unbuf_locked_nets.count(un) > 0) {
+                for (ieco::NetId wn : ub_write_nets) {
+                  if (pending_unbuf_write_nets.count(wn) > 0 ||
+                      pending_unbuf_read_nets.count(wn) > 0) {
                     clash = true;
                     break;
                   }
@@ -1088,13 +1122,39 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               ub_probe_opts.dry_run = true;
               auto ub = tryUnbufferInst(inst, eval, ub_probe_opts, &candidates);
               if (ub.removed_cells > 0u) {
+                // If upstream driver is co-resized, check its input nets against write nets & cap ledger.
+                std::vector<std::pair<ieco::NetId, float>> up_cap_deltas;
+                if (ub.co_resized_inst != ieco::kInvalidId && ub.chosen_master != ieco::kInvalidId) {
+                  bool up_clash = false;
+                  for (ieco::NetId rn : ub_up_in_nets) {
+                    if (pending_unbuf_write_nets.count(rn) > 0) {
+                      up_clash = true;
+                      break;
+                    }
+                  }
+                  if (!up_clash) {
+                    up_cap_deltas = computeInstUpstreamCapDeltas(
+                        design, timing, ub.co_resized_inst, ub.chosen_master);
+                    if (!passesWaveCapLedger(design, timing, up_cap_deltas, unbuf_cap_wave)) {
+                      up_clash = true;
+                    }
+                  }
+                  if (up_clash) {
+                    next_unbuf_queue.push_back(ci);
+                    continue;
+                  }
+                }
                 unbuf_misses = 0;
                 pending_unbuf.push_back({inst, ub.co_resized_inst, ub.chosen_master});
                 pending_unbuf_neighbors.push_back(std::move(ub_neighbors));
                 for (ieco::InstId ai : ub_area_insts) pending_unbuf_area_insts.push_back(ai);
                 pending_unbuf_locked_insts.insert(inst);
                 if (up_drv_inst != ieco::kInvalidId) pending_unbuf_locked_insts.insert(up_drv_inst);
-                for (ieco::NetId un : ub_nets) pending_unbuf_locked_nets.insert(un);
+                for (ieco::NetId wn : ub_write_nets) pending_unbuf_write_nets.insert(wn);
+                if (ub.co_resized_inst != ieco::kInvalidId && ub.chosen_master != ieco::kInvalidId) {
+                  for (ieco::NetId rn : ub_up_in_nets) pending_unbuf_read_nets.insert(rn);
+                  recordWaveCapLedger(up_cap_deltas, unbuf_cap_wave);
+                }
               } else {
                 ++unbuf_misses;
               }
@@ -1108,96 +1168,239 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           }
         }
 
-        // Sub-step 0b: Area-Safe LogicRestructure and Side-LoadDownsize.
-        for (const auto* ci : p0_order) {
-          if (total_commits >= opts.max_commits) break;
-          const ieco::InstId inst = ci->inst;
-          if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
-              isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
-            continue;
-          }
+        // Sub-step 0b: Area-Safe Batched Side-LoadDownsize and Batched LogicRestructure.
+        // Dry-run probe under local projection and commit in net-disjoint waves (1 authoritative
+        // STA sync per batch instead of 1 per cell!).
+        std::vector<PendingGateEdit> pending_ld;
+        WaveLockState ld_wave;
+        pending_ld.reserve(kWaveBatch);
+        auto flushPendingLoadDownsize = [&]() {
+          if (pending_ld.empty()) return;
+          const uint64_t s0 = syncCountNow();
+          std::vector<ieco::InstId> ld_area_insts;
+          ld_area_insts.reserve(pending_ld.size());
+          for (const auto& pe : pending_ld) ld_area_insts.push_back(pe.inst);
+          const auto ld_ag = area_tracker.beginEdit(design, ld_area_insts);
+          std::unordered_set<ieco::InstId> ld_committed;
+          const auto ldc = applyBatchedSingleGateWave(
+              eval, pending_ld, opts.zero_displacement_only, opts.check_hold, opts.hold_margin_s,
+              op_opts.wns_tolerance_s, opts.max_utilization, &ld_committed);
+          area_tracker.commitEdit(design, ld_ag);
+          sync_p0b_ld_pass += syncCountNow() - s0;
+          res.load_downsizes += ldc.load_downsized;
+          res.wave_rollbacks += ldc.rollbacks;
+          res.wave_bisections += ldc.bisections;
+          p0_commits += ldc.load_downsized;
+          pass_commits += ldc.load_downsized;
+          total_commits += ldc.load_downsized;
+          for (ieco::InstId ci : ld_committed) p0_touched.insert(ci);
+          pending_ld.clear();
+          ld_wave.clear();
+        };
 
-          if (opts.allow_logic_restructure && !design.isInstSequential(inst) &&
-              rest_checks < p0_check_cap && rest_misses < 64u) {
-            // Find critical direct single-fanout predecessor driving an input pin of `inst`.
-            ieco::InstId prev_i = ieco::kInvalidId;
-            float best_in_slk = std::numeric_limits<float>::infinity();
-            for (ieco::PinId p : design.instPins(inst)) {
-              if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput ||
-                  timing.isClockPin(p)) {
-                continue;
-              }
-              const ieco::NetId n = design.pinNet(p);
-              if (n == ieco::kInvalidId || !design.isNetAlive(n) || design.netPins(n).size() != 2) {
-                continue;
-              }
-              const ieco::PinId dp = design.netDriverPin(n);
-              if (dp == ieco::kInvalidId || design.pinIsIoPort(dp)) continue;
-              const ieco::InstId di = design.pinInst(dp);
-              if (di == ieco::kInvalidId || di == inst || !design.isInstAlive(di) ||
-                  design.isInstSequential(di) || p0_touched.count(di) > 0) {
-                continue;
-              }
-              const float sl = timing.pinWorstSlack(p, ieco::CornerMode::kLate);
-              if (std::isfinite(sl) && sl < best_in_slk) {
-                best_in_slk = sl;
-                prev_i = di;
-              }
+        {
+          analysis::LocalConeEvaluator::ScopedForbidExplicitFullTrials forbid_p0_full(eval);
+          for (const auto* ci : p0_order) {
+            if (total_commits + static_cast<uint32_t>(pending_ld.size()) >= opts.max_commits) break;
+            const ieco::InstId inst = ci->inst;
+            if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+                isProtectedClockComb(design, timing, inst) || p0_touched.count(inst) > 0) {
+              continue;
             }
-            if (prev_i != ieco::kInvalidId) {
-              ++rest_checks;
-              const std::array<ieco::InstId, 2> lr_touched{prev_i, inst};
-              const auto lr_ag = area_tracker.beginEdit(design, lr_touched);
-              auto lr = tryLogicRestructure(prev_i, inst, eval, candidates, op_opts);
-              if (lr.committed) {
-                area_tracker.commitEdit(design, lr_ag);
-                rest_misses = 0;
-                ++res.restructures;
-                ++p0_commits;
-                ++pass_commits;
-                ++total_commits;
-                p0_touched.insert(prev_i);
-                p0_touched.insert(inst);
-                continue;
-              }
-              ++rest_misses;
-            }
-          }
 
-          if (opts.allow_load_downsize && ld_checks < p0_check_cap && ld_misses < 64u &&
-              ci->worst_out_pin != ieco::kInvalidId && design.isPinAlive(ci->worst_out_pin)) {
-            const ieco::NetId out_n = design.pinNet(ci->worst_out_pin);
-            if (out_n != ieco::kInvalidId && design.isNetAlive(out_n) &&
-                p0_ld_nets.insert(out_n).second) {
-              ++ld_checks;
-              std::vector<ieco::InstId> ld_net_insts;
-              for (ieco::PinId p : design.netPins(out_n)) {
-                if (design.isPinAlive(p) && !design.pinIsIoPort(p)) {
-                  ld_net_insts.push_back(design.pinInst(p));
+            if (opts.allow_load_downsize && ld_checks < p0_check_cap && ld_misses < 64u &&
+                ci->worst_out_pin != ieco::kInvalidId && design.isPinAlive(ci->worst_out_pin)) {
+              const ieco::NetId out_n = design.pinNet(ci->worst_out_pin);
+              if (out_n != ieco::kInvalidId && design.isNetAlive(out_n) &&
+                  p0_ld_nets.insert(out_n).second) {
+                ++ld_checks;
+                const auto ld_wins = probeLoadDownsizeOnNet(
+                    out_n, eff_side_floor, eval, scale, candidates, probe_opts);
+                if (!ld_wins.empty()) {
+                  ld_misses = 0;
+                  for (const auto& [sib_inst, cand_m] : ld_wins) {
+                    if (total_commits + static_cast<uint32_t>(pending_ld.size()) >= opts.max_commits) {
+                      break;
+                    }
+                    if (!design.isInstAlive(sib_inst) || p0_touched.count(sib_inst) > 0) continue;
+                    if (!isInstNetDisjointFromWave(design, timing, sib_inst,
+                                                   /*lock_all_inputs=*/false,
+                                                   /*lock_small_inputs=*/false, ld_wave,
+                                                   /*lock_clock_net=*/false)) {
+                      continue;
+                    }
+                    pending_ld.push_back({BatchEditKind::kLoadDownsize, sib_inst, cand_m});
+                    lockInstInWave(design, timing, sib_inst, /*lock_all_inputs=*/false,
+                                   /*lock_small_inputs=*/false, ld_wave,
+                                   /*lock_clock_net=*/false);
+                    if (pending_ld.size() >= kWaveBatch) {
+                      flushPendingLoadDownsize();
+                    }
+                  }
+                } else {
+                  ++ld_misses;
                 }
               }
-              const auto ld_ag = area_tracker.beginEdit(design, ld_net_insts);
-              auto ld =
-                  tryLoadDownsizeOnNet(out_n, eff_side_floor, eval, scale, candidates, op_opts);
-              if (ld.committed) {
-                area_tracker.commitEdit(design, ld_ag);
-                ld_misses = 0;
-                ++res.load_downsizes;
-                ++p0_commits;
-                ++pass_commits;
-                ++total_commits;
-                p0_touched.insert(inst);
-                for (ieco::InstId li : ld_net_insts) p0_touched.insert(li);
-              } else {
-                ++ld_misses;
+            }
+          }
+          flushPendingLoadDownsize();
+
+          // Batched Phase 0b LogicRestructure: probe in read-only TrialScope and pack up to
+          // kWaveBatch disjoint restructures per wave (at most 2 waves/pass).
+          if (opts.allow_logic_restructure) {
+            constexpr uint32_t kMaxLrWaves = 2u;
+            std::vector<PendingLogicRestructure> pending_lr;
+            std::vector<ieco::InstId> pending_lr_area_insts;
+            std::unordered_set<ieco::InstId> lr_locked_insts;
+            std::unordered_set<ieco::NetId> lr_write_nets;
+            std::unordered_set<ieco::NetId> lr_read_nets;
+            pending_lr.reserve(kWaveBatch);
+
+            auto flushPendingLr = [&]() {
+              if (pending_lr.empty()) return;
+              const uint64_t s0 = syncCountNow();
+              const auto lr_ag = area_tracker.beginEdit(design, pending_lr_area_insts);
+              std::vector<bool> flags;
+              const uint32_t c_cnt =
+                  applyLogicRestructureBatch(pending_lr, eval, op_opts, candidates, &flags);
+              area_tracker.commitEdit(design, lr_ag);
+              sync_p0b_lr_pass += syncCountNow() - s0;
+              if (c_cnt > 0u) {
+                res.restructures += c_cnt;
+                p0_commits += c_cnt;
+                pass_commits += c_cnt;
+                total_commits += c_cnt;
+                for (size_t li = 0; li < pending_lr.size(); ++li) {
+                  if (!flags[li]) continue;
+                  p0_touched.insert(pending_lr[li].prev_inst);
+                  p0_touched.insert(pending_lr[li].inst);
+                }
               }
+              pending_lr.clear();
+              pending_lr_area_insts.clear();
+              lr_locked_insts.clear();
+              lr_write_nets.clear();
+              lr_read_nets.clear();
+            };
+
+            std::vector<const analysis::ConeInstInfo*> lr_queue;
+            lr_queue.reserve(p0_order.size());
+            for (const auto* ci : p0_order) {
+              const ieco::InstId inst = ci->inst;
+              if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+                  design.isInstSequential(inst) || isProtectedClockComb(design, timing, inst) ||
+                  p0_touched.count(inst) > 0) {
+                continue;
+              }
+              lr_queue.push_back(ci);
+            }
+            std::vector<const analysis::ConeInstInfo*> next_lr_queue;
+
+            for (uint32_t lr_wave = 0;
+                 lr_wave < kMaxLrWaves && !lr_queue.empty() && total_commits < opts.max_commits &&
+                 rest_checks < p0_check_cap && rest_misses < 64u;
+                 ++lr_wave) {
+              next_lr_queue.clear();
+              bool wave_made_progress = false;
+              for (size_t qi = 0; qi < lr_queue.size(); ++qi) {
+                if (total_commits + static_cast<uint32_t>(pending_lr.size()) >= opts.max_commits ||
+                    pending_lr.size() >= kWaveBatch) {
+                  next_lr_queue.insert(next_lr_queue.end(),
+                                       lr_queue.begin() + static_cast<ptrdiff_t>(qi),
+                                       lr_queue.end());
+                  break;
+                }
+                if (rest_checks >= p0_check_cap || rest_misses >= 64u) break;
+                const auto* ci = lr_queue[qi];
+                const ieco::InstId inst = ci->inst;
+                if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+                    design.isInstSequential(inst) || isProtectedClockComb(design, timing, inst) ||
+                    p0_touched.count(inst) > 0) {
+                  continue;
+                }
+                // Find critical direct single-fanout predecessor driving an input pin of `inst`.
+                ieco::InstId prev_i = ieco::kInvalidId;
+                float best_in_slk = std::numeric_limits<float>::infinity();
+                for (ieco::PinId p : design.instPins(inst)) {
+                  if (!design.isPinAlive(p) || design.pinDir(p) != ieco::PinDir::kInput ||
+                      timing.isClockPin(p)) {
+                    continue;
+                  }
+                  const ieco::NetId n = design.pinNet(p);
+                  if (n == ieco::kInvalidId || !design.isNetAlive(n) ||
+                      design.netPins(n).size() != 2) {
+                    continue;
+                  }
+                  const ieco::PinId dp = design.netDriverPin(n);
+                  if (dp == ieco::kInvalidId || design.pinIsIoPort(dp)) continue;
+                  const ieco::InstId di = design.pinInst(dp);
+                  if (di == ieco::kInvalidId || di == inst || !design.isInstAlive(di) ||
+                      design.isInstSequential(di) || p0_touched.count(di) > 0) {
+                    continue;
+                  }
+                  const float sl = timing.pinWorstSlack(p, ieco::CornerMode::kLate);
+                  if (std::isfinite(sl) && sl < best_in_slk) {
+                    best_in_slk = sl;
+                    prev_i = di;
+                  }
+                }
+                if (prev_i == ieco::kInvalidId) continue;
+
+                if (lr_locked_insts.count(prev_i) > 0 || lr_locked_insts.count(inst) > 0) {
+                  next_lr_queue.push_back(ci);
+                  continue;
+                }
+
+                ++rest_checks;
+                wave_made_progress = true;
+                auto lr_prop = probeLogicRestructure(prev_i, inst, eval, candidates, probe_opts);
+                if (lr_prop.has_value()) {
+                  bool net_clash = false;
+                  for (ieco::NetId wn : lr_prop->write_nets) {
+                    if (lr_write_nets.count(wn) > 0 || lr_read_nets.count(wn) > 0) {
+                      net_clash = true;
+                      break;
+                    }
+                  }
+                  if (!net_clash) {
+                    for (ieco::NetId rn : lr_prop->read_nets) {
+                      if (lr_write_nets.count(rn) > 0) {
+                        net_clash = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (net_clash) {
+                    next_lr_queue.push_back(ci);
+                    continue;
+                  }
+                  rest_misses = 0;
+                  lr_locked_insts.insert(prev_i);
+                  lr_locked_insts.insert(inst);
+                  pending_lr_area_insts.push_back(prev_i);
+                  pending_lr_area_insts.push_back(inst);
+                  for (ieco::NetId wn : lr_prop->write_nets) lr_write_nets.insert(wn);
+                  for (ieco::NetId rn : lr_prop->read_nets) lr_read_nets.insert(rn);
+                  pending_lr.push_back(std::move(*lr_prop));
+                } else {
+                  ++rest_misses;
+                }
+              }
+              if (!pending_lr.empty()) {
+                flushPendingLr();
+              } else if (!wave_made_progress) {
+                break;
+              }
+              lr_queue.swap(next_lr_queue);
             }
           }
         }
         if (p0_commits > 0) {
           invalidateFailedAroundInsts(p0_touched);
+          const uint64_t s0 = syncCountNow();
           timing.updateIncremental();
           cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+          sync_cone_pass += syncCountNow() - s0;
           if (cone.empty()) break;
         }
       }
@@ -1223,7 +1426,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       const uint32_t sizing_limit = opts.max_commits - static_cast<uint32_t>(reserve_buffer);
       for (int wave_idx = 0; wave_idx < 3 && total_commits < sizing_limit; ++wave_idx) {
         if (wave_idx > 0) {
+          const uint64_t s_c = syncCountNow();
           cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+          sync_cone_pass += syncCountNow() - s_c;
           if (cone.empty()) break;
           vgraph = cone.makeVirtualSlackGraph();
         }
@@ -1381,7 +1586,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         }
 
         // A3. Exact TrialScope dry-run verification ONLY on shortlisted Top-K winners.
-        for (ieco::InstId inst : verify_list) {
+        {
+          analysis::LocalConeEvaluator::ScopedForbidExplicitFullTrials forbid_phase_a_full(eval);
+          for (ieco::InstId inst : verify_list) {
           if (!design.isInstAlive(inst) || design.isInstProtected(inst)) continue;
           const auto* cinfo = cone.instInfo(inst);
           const double wg = cinfo ? cinfo->weight : 1.0;
@@ -1441,6 +1648,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             failed_by_theta.insert(inst);
           } else {
             failed_hard.insert(inst);
+          }
           }
         }
 
@@ -1513,12 +1721,14 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         std::vector<ieco::InstId> wave_insts;
         wave_insts.reserve(pending.size());
         for (const auto& pe : pending) wave_insts.push_back(pe.inst);
+        const uint64_t s_pa = syncCountNow();
         const auto wave_ag = area_tracker.beginEdit(design, wave_insts);
         std::unordered_set<ieco::InstId> wave_committed;
         const auto c = applyBatchedSingleGateWave(
             eval, pending, opts.zero_displacement_only, opts.check_hold, opts.hold_margin_s,
             op_opts.wns_tolerance_s, opts.max_utilization, &wave_committed);
         area_tracker.commitEdit(design, wave_ag);
+        sync_pa_pass += syncCountNow() - s_pa;
         ++pass_waves;
         res.upsized_cells += c.upsized;
         res.endpoint_ff_swaps += c.endpoint_ffs;
@@ -1573,7 +1783,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         if (total_commits >= opts.max_commits ||
             !(timing.globalMetrics().setup_wns < opts.slack_margin_s)) return;
         if (rebuild) {
+          const uint64_t s_c = syncCountNow();
           cone = analysis::CriticalConeGraph::build(design, timing, scale, c_opts);
+          sync_cone_pass += syncCountNow() - s_c;
         }
         if (!cone.empty()) {
           const BonnRoiCostModel b_cost_model = BonnRoiCostModel::fromScale(
@@ -1836,8 +2048,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 recordProbe(StructuralProposalKind::kLoadIsolation);
                 ++res.trial_probes;
                 auto iso_opts = b_opts;
-                iso_opts.full_incremental_buffer_trial =
-                    opts.allow_load_isolation == true && !opts.use_gr_routes;
+                // Inner candidate screening stays strictly local-projection; authoritative
+                // timing sync runs once per committed batch in flushPhaseBBatch().
+                iso_opts.full_incremental_buffer_trial = false;
                 if (auto prop = probeLoadIsolation(out_n, eval, scale, candidates, iso_opts)) {
                   iso_misses = 0;
                   ++res.load_isolation_proposals;
@@ -1854,8 +2067,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 ++res.trial_probes;
                 auto inv_opts = b_opts;
                 inv_opts.use_centroid_inverter_pair_sites = opts.allow_inverter_pair == true;
-                inv_opts.full_incremental_buffer_trial =
-                    opts.allow_inverter_pair == true && !opts.use_gr_routes;
+                inv_opts.full_incremental_buffer_trial = false;
                 if (auto prop = probeInverterPair(out_n, eval, scale, candidates, inv_opts)) {
                   inv2_misses = 0;
                   ++res.inverter_pair_proposals;
@@ -1911,6 +2123,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               !positive_push ||
               (cone.activeWns() < 80e-12f && cur_setup_util < 0.85 && cur_setup_ovf < 50.0);
           if (probe_buffers && allow_pos_push_struct && !areaExhausted(total_area_cap_um2)) {
+            analysis::LocalConeEvaluator::ScopedForbidExplicitFullTrials forbid_pb_buf_full(eval);
             ++buffer_waves;
             iso_budget.beginWave(b_protect_r2r);
             inv2_budget.beginWave(b_protect_r2r);
@@ -1987,7 +2200,9 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             return sinks >= min_clone_sinks;
           };
 
-          for (const auto& bi : bot_list) {
+          {
+            analysis::LocalConeEvaluator::ScopedForbidExplicitFullTrials forbid_pb_other_full(eval);
+            for (const auto& bi : bot_list) {
             const auto& ci = *bi.info;
             const ieco::InstId inst = ci.inst;
             if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
@@ -2096,6 +2311,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 b_proposals.push_back(std::move(*prop));
               }
             }
+            }
           }
 
           if (resize_lib && probe_others) {
@@ -2139,58 +2355,164 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           uint32_t move_commits_pass = 0;
           const uint32_t max_mv_com = post_gr_move ? 24u : 48u;
 
-          // Batched non-overlapping Phase B commit: packs up to 32 strictly inst- and
-          // net-disjoint ROI-ordered structural proposals into a single EcoTransaction +
-          // single timing.updateIncremental(), with automatic binary-split fallback to
-          // exact singleton `applyStructuralProposal` on the rare (~2%) rollback.
+          // Batched non-overlapping Phase B commit: packs up to 32 hazard-free ROI-ordered
+          // structural proposals into a single EcoTransaction + single timing.updateIncremental().
+          // Separates write nets (mutated topology/output nets) from read-only input nets +
+          // WaveCapLedger so parallel slices sharing common inputs AND pure bufferings on
+          // non-repeater cones pack into the same wave instead of fragmenting into size-1 waves.
           constexpr size_t kPhaseBBatchMax = 32u;
+          constexpr uint32_t kMaxPhaseBWaves = 3u;
           std::vector<BatchedProposalItem> b_batch_items;
           std::vector<ieco::InstId> b_batch_area_insts;
           std::unordered_set<ieco::InstId> b_batch_insts;
-          std::unordered_set<ieco::NetId> b_batch_nets;
+          std::unordered_set<ieco::NetId> b_batch_write_nets;
+          std::unordered_set<ieco::NetId> b_batch_read_nets;
+          WaveLockState b_batch_cap_wave;
           double b_batch_area_um2 = 0.0;
           uint32_t b_batch_moves = 0u;
           b_batch_items.reserve(kPhaseBBatchMax);
 
+          struct ProposalFootprint {
+            std::vector<ieco::InstId> write_insts;
+            std::vector<ieco::NetId> write_nets;
+            std::vector<ieco::NetId> read_nets;
+            std::vector<std::pair<ieco::NetId, float>> cap_deltas;
+          };
+
           auto collectProposalFootprint = [&](const StructuralProposal& p,
-                                              std::vector<ieco::InstId>& out_insts,
-                                              std::vector<ieco::NetId>& out_nets) {
-            out_insts.clear();
-            out_nets.clear();
+                                              ProposalFootprint& fp) {
+            fp.write_insts.clear();
+            fp.write_nets.clear();
+            fp.read_nets.clear();
+            fp.cap_deltas.clear();
+            std::unordered_set<ieco::InstId> seen_i;
+            std::unordered_set<ieco::NetId> seen_w;
+            std::unordered_set<ieco::NetId> seen_r;
             auto pushI = [&](ieco::InstId iid) {
-              if (iid != ieco::kInvalidId && design.isInstAlive(iid)) out_insts.push_back(iid);
+              if (iid != ieco::kInvalidId && design.isInstAlive(iid) && seen_i.insert(iid).second) {
+                fp.write_insts.push_back(iid);
+              }
             };
+            auto pushW = [&](ieco::NetId nid) {
+              if (nid != ieco::kInvalidId && design.isNetAlive(nid) && !design.isClockNet(nid) &&
+                  !timing.isClockNet(nid) && seen_w.insert(nid).second) {
+                fp.write_nets.push_back(nid);
+              }
+            };
+            auto pushR = [&](ieco::NetId nid) {
+              if (nid != ieco::kInvalidId && design.isNetAlive(nid) && !design.isClockNet(nid) &&
+                  !timing.isClockNet(nid) && seen_w.count(nid) == 0 &&
+                  design.netPins(nid).size() <= 64u && seen_r.insert(nid).second) {
+                fp.read_nets.push_back(nid);
+              }
+            };
+
             pushI(p.primary_inst);
             for (ieco::InstId ti : p.touched_insts) pushI(ti);
-            if (p.primary_net != ieco::kInvalidId && design.isNetAlive(p.primary_net)) {
-              out_nets.push_back(p.primary_net);
-            }
-            for (ieco::NetId tn : p.touched_nets) {
-              if (tn != ieco::kInvalidId && design.isNetAlive(tn)) out_nets.push_back(tn);
-            }
-            for (ieco::InstId iid : out_insts) {
-              for (ieco::PinId pin : design.instPins(iid)) {
-                if (!design.isPinAlive(pin)) continue;
-                const ieco::NetId nid = design.pinNet(pin);
-                if (nid == ieco::kInvalidId || !design.isNetAlive(nid) ||
-                    design.isClockNet(nid) || timing.isClockNet(nid)) {
-                  continue;
+
+            const bool is_buf_op = (p.kind == StructuralProposalKind::kVgRebuffer ||
+                                    p.kind == StructuralProposalKind::kLoadIsolation ||
+                                    p.kind == StructuralProposalKind::kInverterPair);
+            if (is_buf_op) {
+              pushW(p.primary_net);
+              const bool drv_resized = (p.vg_driver_master != ieco::kInvalidId);
+              if (drv_resized && p.primary_inst != ieco::kInvalidId &&
+                  design.isInstAlive(p.primary_inst)) {
+                for (ieco::PinId pin : design.instPins(p.primary_inst)) {
+                  if (!design.isPinAlive(pin)) continue;
+                  const ieco::NetId nid = design.pinNet(pin);
+                  if (design.pinDir(pin) == ieco::PinDir::kOutput) pushW(nid);
+                  else pushR(nid);
                 }
-                if (design.pinDir(pin) == ieco::PinDir::kOutput ||
-                    design.netPins(nid).size() <= 64u) {
-                  out_nets.push_back(nid);
+                fp.cap_deltas = p.upstream_cap_deltas;
+              } else if (p.primary_inst != ieco::kInvalidId && design.isInstAlive(p.primary_inst)) {
+                // Pure net buffering does not resize/move the driver; only guard the input net
+                // if the driver is itself a buffer/inverter so two consecutive waves don't stack
+                // repeaters across it simultaneously.
+                const ieco::MasterId dmid = design.instMaster(p.primary_inst);
+                if (timing.isMasterBuffer(dmid) || timing.isMasterInverter(dmid)) {
+                  for (ieco::PinId pin : design.instPins(p.primary_inst)) {
+                    if (design.isPinAlive(pin) && design.pinDir(pin) == ieco::PinDir::kInput) {
+                      pushR(design.pinNet(pin));
+                    }
+                  }
                 }
               }
+            } else if (p.kind == StructuralProposalKind::kGateMove) {
+              pushW(p.primary_net);
+              for (ieco::InstId iid : fp.write_insts) {
+                for (ieco::PinId pin : design.instPins(iid)) {
+                  if (!design.isPinAlive(pin)) continue;
+                  const ieco::NetId nid = design.pinNet(pin);
+                  if (design.pinDir(pin) == ieco::PinDir::kOutput ||
+                      (nid != ieco::kInvalidId && design.isNetAlive(nid) &&
+                       design.netPins(nid).size() <= 64u)) {
+                    pushW(nid);
+                  }
+                }
+              }
+            } else if (p.kind == StructuralProposalKind::kCloneGate) {
+              pushW(p.primary_net);
+              for (ieco::InstId iid : fp.write_insts) {
+                for (ieco::PinId pin : design.instPins(iid)) {
+                  if (!design.isPinAlive(pin)) continue;
+                  const ieco::NetId nid = design.pinNet(pin);
+                  if (design.pinDir(pin) == ieco::PinDir::kOutput) {
+                    pushW(nid);
+                  } else {
+                    pushR(nid);
+                    if (nid != ieco::kInvalidId && design.isNetAlive(nid) &&
+                        !design.isClockNet(nid) && !timing.isClockNet(nid) &&
+                        !timing.isClockPin(pin)) {
+                      const float cin = std::max(
+                          timing.pinInputCap(pin, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
+                          timing.pinInputCap(pin, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
+                      if (std::isfinite(cin) && cin > 0.0f) fp.cap_deltas.emplace_back(nid, cin);
+                    }
+                  }
+                }
+              }
+            } else {
+              // PairResize / ChainResize: outputs (+ pin-swap nets) are write nets; inputs are
+              // read nets checked against the wave cap ledger so parallel bit-slices pack cleanly.
+              pushW(p.primary_net);
+              if (p.pair_pin_swap_a != ieco::kInvalidId && design.isPinAlive(p.pair_pin_swap_a)) {
+                pushW(design.pinNet(p.pair_pin_swap_a));
+              }
+              if (p.pair_pin_swap_b != ieco::kInvalidId && design.isPinAlive(p.pair_pin_swap_b)) {
+                pushW(design.pinNet(p.pair_pin_swap_b));
+              }
+              for (ieco::InstId iid : fp.write_insts) {
+                for (ieco::PinId pin : design.instPins(iid)) {
+                  if (!design.isPinAlive(pin)) continue;
+                  if (design.pinDir(pin) == ieco::PinDir::kOutput) {
+                    pushW(design.pinNet(pin));
+                  }
+                }
+              }
+              for (ieco::InstId iid : fp.write_insts) {
+                for (ieco::PinId pin : design.instPins(iid)) {
+                  if (!design.isPinAlive(pin)) continue;
+                  if (design.pinDir(pin) == ieco::PinDir::kInput) {
+                    pushR(design.pinNet(pin));
+                  }
+                }
+              }
+              fp.cap_deltas = p.upstream_cap_deltas;
             }
           };
 
           auto flushPhaseBBatch = [&]() {
             if (b_batch_items.empty()) return;
+            const uint64_t s0 = syncCountNow();
             const auto b_ag = area_tracker.beginEdit(design, b_batch_area_insts);
             const auto bres = applyStructuralProposalsBatched(
                 b_batch_items, eval, scale, opts.check_hold, opts.hold_margin_s,
                 op_opts.wns_tolerance_s, opts.max_utilization);
             area_tracker.commitEdit(design, b_ag);
+            const uint64_t ds = syncCountNow() - s0;
+            if (probe_buffers && !probe_others) sync_pb_buf_pass += ds;
+            else sync_pb_oth_pass += ds;
             res.wave_rollbacks += bres.batch_rollbacks;
             res.wave_bisections += bres.batch_splits;
             for (size_t bi = 0; bi < b_batch_items.size(); ++bi) {
@@ -2275,24 +2597,26 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
             b_batch_items.clear();
             b_batch_area_insts.clear();
             b_batch_insts.clear();
-            b_batch_nets.clear();
+            b_batch_write_nets.clear();
+            b_batch_read_nets.clear();
+            b_batch_cap_wave.clear();
             b_batch_area_um2 = 0.0;
             b_batch_moves = 0u;
           };
 
           // Defer-on-clash wave packing: scan ROI-ordered proposals, packing up to
-          // kPhaseBBatchMax strictly footprint-disjoint proposals per wave while deferring
-          // clashing proposals to the next wave (preserving ROI priority and avoiding tiny
-          // premature flushes).
-          std::vector<ieco::InstId> fp_insts;
-          std::vector<ieco::NetId> fp_nets;
+          // kPhaseBBatchMax hazard-free proposals per wave while deferring clashing proposals
+          // across at most kMaxPhaseBWaves waves per pass.
+          ProposalFootprint fp;
           std::vector<size_t> remaining;
           remaining.reserve(b_proposals.size());
           for (size_t pi = 0; pi < b_proposals.size(); ++pi) remaining.push_back(pi);
           std::vector<size_t> next_remaining;
           next_remaining.reserve(b_proposals.size());
 
-          while (!remaining.empty() && total_commits < opts.max_commits) {
+          for (uint32_t b_wave = 0;
+               b_wave < kMaxPhaseBWaves && !remaining.empty() && total_commits < opts.max_commits;
+               ++b_wave) {
             next_remaining.clear();
             for (size_t ri = 0; ri < remaining.size(); ++ri) {
               if (total_commits + static_cast<uint32_t>(b_batch_items.size()) >= opts.max_commits ||
@@ -2319,6 +2643,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
               const bool independently_enabled =
                   (prop.kind == StructuralProposalKind::kLoadIsolation && opts.allow_load_isolation == true) ||
                   (prop.kind == StructuralProposalKind::kInverterPair && opts.allow_inverter_pair == true);
+              (void)independently_enabled;
               if (prop.area_delta_um2 > 0.0 &&
                   area_tracker.area_um2 + b_batch_area_um2 + prop.area_delta_um2 > max_movable_area_um2) {
                 ++count.budget;
@@ -2364,22 +2689,34 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
                 continue;
               }
 
-              // Check strict electrical footprint disjointness against the current uncommitted batch.
-              collectProposalFootprint(prop, fp_insts, fp_nets);
+              // Check read/write electrical hazard disjointness & cap ledger against current batch.
+              collectProposalFootprint(prop, fp);
               bool batch_clash = false;
-              for (ieco::InstId fi : fp_insts) {
+              for (ieco::InstId fi : fp.write_insts) {
                 if (b_batch_insts.count(fi) > 0) {
                   batch_clash = true;
                   break;
                 }
               }
               if (!batch_clash) {
-                for (ieco::NetId fn : fp_nets) {
-                  if (b_batch_nets.count(fn) > 0) {
+                for (ieco::NetId wn : fp.write_nets) {
+                  if (b_batch_write_nets.count(wn) > 0 || b_batch_read_nets.count(wn) > 0) {
                     batch_clash = true;
                     break;
                   }
                 }
+              }
+              if (!batch_clash) {
+                for (ieco::NetId rn : fp.read_nets) {
+                  if (b_batch_write_nets.count(rn) > 0) {
+                    batch_clash = true;
+                    break;
+                  }
+                }
+              }
+              if (!batch_clash && !fp.cap_deltas.empty() &&
+                  !passesWaveCapLedger(design, timing, fp.cap_deltas, b_batch_cap_wave)) {
+                batch_clash = true;
               }
               if (batch_clash) {
                 next_remaining.push_back(pi);
@@ -2388,17 +2725,28 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
 
               ++count.tried;
               auto apply_opts = op_opts;
-              apply_opts.full_incremental_buffer_trial = independently_enabled && !opts.use_gr_routes;
+              apply_opts.full_incremental_buffer_trial = false;
               b_batch_items.push_back({&prop, apply_opts});
-              for (ieco::InstId fi : fp_insts) {
+              for (ieco::InstId fi : fp.write_insts) {
                 b_batch_insts.insert(fi);
                 b_batch_area_insts.push_back(fi);
               }
-              for (ieco::NetId fn : fp_nets) b_batch_nets.insert(fn);
+              for (ieco::NetId wn : fp.write_nets) b_batch_write_nets.insert(wn);
+              for (ieco::NetId rn : fp.read_nets) b_batch_read_nets.insert(rn);
+              if (!fp.cap_deltas.empty()) recordWaveCapLedger(fp.cap_deltas, b_batch_cap_wave);
               if (prop.area_delta_um2 > 0.0) b_batch_area_um2 += prop.area_delta_um2;
               if (prop.kind == StructuralProposalKind::kGateMove) ++b_batch_moves;
             }
             if (b_batch_items.empty()) break;
+            if (b_wave >= 2u && b_batch_items.size() < 2u) {
+              // Avoid spending a full STA sync on a single stale 3rd-wave deferred proposal;
+              // the next pass will re-probe on fresh timing.
+              for (const auto& it : b_batch_items) {
+                if (it.prop) --counts[static_cast<size_t>(it.prop->kind)].tried;
+              }
+              b_batch_items.clear();
+              break;
+            }
             flushPhaseBBatch();
             remaining.swap(next_remaining);
           }
@@ -2406,21 +2754,35 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
         }
       };
       if (need_phase_b) {
+        const bool need_pb_rebuild = !phase_a_committed.empty();
         if (independent_buffers) {
           const uint32_t before_buffer = total_commits;
-          runStructuralWave(true, false, true);
+          runStructuralWave(true, false, need_pb_rebuild);
           const bool changed = total_commits != before_buffer;
           if (changed) {
+            const uint64_t s_c = syncCountNow();
             timing.updateIncremental();
+            sync_cone_pass += syncCountNow() - s_c;
             ++buffer_rebuilds;
           }
           runStructuralWave(false, true, changed);
         } else {
-          runStructuralWave(true, true, true);
+          runStructuralWave(true, true, need_pb_rebuild);
         }
       }
 
-      timing.updateIncremental();
+      {
+        const uint64_t s_c = syncCountNow();
+        timing.updateIncremental();
+        sync_cone_pass += syncCountNow() - s_c;
+      }
+      res.sync_p0a += sync_p0a_pass;
+      res.sync_p0b_ld += sync_p0b_ld_pass;
+      res.sync_p0b_lr += sync_p0b_lr_pass;
+      res.sync_pa += sync_pa_pass;
+      res.sync_pb_buf += sync_pb_buf_pass;
+      res.sync_pb_oth += sync_pb_oth_pass;
+      res.sync_cone += sync_cone_pass;
       const auto pass_after = timing.globalMetrics();
 
       // Adaptive batch width when rollback rate exceeds 50%.
@@ -2439,9 +2801,32 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       if (opts.search.adaptive)
         progress.observe(rho_tns, vg_probes - previous_probes, vg_commits - previous_vg_commits);
       if (opts.search.enabled()) {
+        const auto ts_end = eval.trialStats();
+        const auto bs_end = timing.trialEvalStats();
         std::clog << "[SETUP-PASS] pass=" << progress.passes << " commits=" << pass_commits
-                  << " sta_trials=" << eval.trialEvaluations() - trial_start
-                  << " vg_limit=" << limit << " vg_probes=" << vg_probes - previous_probes
+                  << " sta_trials=" << (ts_end.total_trials - trial_stats_start.total_trials)
+                  << " local=" << (ts_end.local_trials - trial_stats_start.local_trials)
+                  << " full=" << (ts_end.explicit_full_trials - trial_stats_start.explicit_full_trials)
+                  << " fb_full=" << (ts_end.fallback_full_trials - trial_stats_start.fallback_full_trials)
+                  << " blk_full=" << (ts_end.blocked_explicit_full_trials - trial_stats_start.blocked_explicit_full_trials)
+                  << " syncs=" << (bs_end.full_sync_updates - backend_stats_start.full_sync_updates)
+                  << " sync_ph(0a/ld/lr/A/Bb/Bo/c)=" << sync_p0a_pass << "/" << sync_p0b_ld_pass
+                  << "/" << sync_p0b_lr_pass << "/" << sync_pa_pass << "/" << sync_pb_buf_pass
+                  << "/" << sync_pb_oth_pass << "/" << sync_cone_pass
+                  << " scope_syncs=" << (bs_end.begin_scope_syncs - backend_stats_start.begin_scope_syncs)
+                  << " drv_rb=" << (bs_end.drv_full_rebuilds - backend_stats_start.drv_full_rebuilds)
+                  << " dcalc_lv=" << (bs_end.dcalc_level_resizes - backend_stats_start.dcalc_level_resizes);
+        if (ts_end.fallback_full_trials > trial_stats_start.fallback_full_trials) {
+          std::clog << " fb_why(base=" << (bs_end.fb_baseline - backend_stats_start.fb_baseline)
+                    << ",clk=" << (bs_end.fb_clock - backend_stats_start.fb_clock)
+                    << ",chk=" << (bs_end.fb_check_edge - backend_stats_start.fb_check_edge)
+                    << ",seq=" << (bs_end.fb_seq_macro - backend_stats_start.fb_seq_macro)
+                    << ",cyc=" << (bs_end.fb_cycle_exc - backend_stats_start.fb_cycle_exc)
+                    << ",bias=" << (bs_end.fb_bias - backend_stats_start.fb_bias)
+                    << ",exit=" << (bs_end.fb_new_exit - backend_stats_start.fb_new_exit)
+                    << ",shold=" << (bs_end.fb_seq_hold - backend_stats_start.fb_seq_hold) << ")";
+        }
+        std::clog << " vg_limit=" << limit << " vg_probes=" << vg_probes - previous_probes
                   << " vg_commits=" << vg_commits - previous_vg_commits
                   << " setup_tns_ps=" << pass_after.setup_tns * 1e12
                   << " setup_wns_ps=" << pass_after.setup_wns * 1e12
@@ -2606,6 +2991,24 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
     res.wns_after_s = after.setup_wns;
     res.tns_after_s = after.setup_tns;
     res.hold_wns_after_s = after.hold_wns;
+    const auto eval_stats_final = eval.trialStats();
+    const auto backend_stats_final = timing.trialEvalStats();
+    res.sta_trials = eval_stats_final.total_trials - eval_stats_init.total_trials;
+    res.local_trials = eval_stats_final.local_trials - eval_stats_init.local_trials;
+    res.explicit_full_trials =
+        eval_stats_final.explicit_full_trials - eval_stats_init.explicit_full_trials;
+    res.fallback_full_trials =
+        eval_stats_final.fallback_full_trials - eval_stats_init.fallback_full_trials;
+    res.blocked_explicit_full_trials = eval_stats_final.blocked_explicit_full_trials -
+                                       eval_stats_init.blocked_explicit_full_trials;
+    res.full_sync_updates =
+        backend_stats_final.full_sync_updates - backend_stats_init.full_sync_updates;
+    res.begin_scope_syncs =
+        backend_stats_final.begin_scope_syncs - backend_stats_init.begin_scope_syncs;
+    res.drv_full_rebuilds =
+        backend_stats_final.drv_full_rebuilds - backend_stats_init.drv_full_rebuilds;
+    res.dcalc_level_resizes =
+        backend_stats_final.dcalc_level_resizes - backend_stats_init.dcalc_level_resizes;
     if (use_area_budget) {
       res.area_delta_um2 = area_tracker.growthUm2();
     }

@@ -13,7 +13,7 @@ on:
       ecc_tools_ref:
         description: Git ref of openecos-projects/ecc-tools
         required: false
-        default: 8943f3ce322df7d9dae92a1d0fd24baef5d59b24
+        default: 0a425f0945aa6f035bf720646615bfed2d33d202
 
 permissions:
   contents: read
@@ -91,7 +91,7 @@ jobs:
         uses: ./.github/actions/package-cpu-release
         with:
           expected_commit: ${{ needs.check-version.outputs.release_commit }}
-          ecc_tools_ref: ${{ inputs.ecc_tools_ref || '8943f3ce322df7d9dae92a1d0fd24baef5d59b24' }}
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || '0a425f0945aa6f035bf720646615bfed2d33d202' }}
           run_tests: "true"
           build_tarball: "true"
           dist_dir: dist

@@ -22,6 +22,7 @@
 #include "ecc_placeopt/db/abc_bridge/cone_splicer.hpp"
 #include "ecc_placeopt/opt/buffering/spatial_hfn.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/remove_buffers.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
@@ -173,16 +174,8 @@ void stripRemovableInternalBuffers(ieco::DesignView& design, const ieco::TimingV
   std::unordered_set<ieco::NetId> iface(pi_nets.begin(), pi_nets.end());
   iface.insert(po_nets.begin(), po_nets.end());
   for (ieco::InstId iid : created_insts) {
-    if (!design.isInstAlive(iid)) continue;
-    const ieco::MasterId mid = design.instMaster(iid);
-    if (!timing.isMasterBuffer(mid)) continue;
-    ieco::NetId in_n = ieco::kInvalidId, out_n = ieco::kInvalidId;
-    for (ieco::PinId p : design.instPins(iid)) {
-      if (!design.isPinAlive(p)) continue;
-      if (design.pinDir(p) == ieco::PinDir::kInput) in_n = design.pinNet(p);
-      else if (design.pinDir(p) == ieco::PinDir::kOutput) out_n = design.pinNet(p);
-    }
-    if (in_n == ieco::kInvalidId || out_n == ieco::kInvalidId) continue;
+    ieco::NetId in_n, out_n;
+    if (!detail::canSafelyRemoveRepeater(design, timing, iid, in_n, out_n)) continue;
     const auto pins = design.netPins(out_n).size();
     if (!pins || !abc_bridge::stripInternalBuffer(iface.contains(in_n), iface.contains(out_n),
                                                   pins - 1)) continue;

@@ -50,6 +50,12 @@ struct RepairHoldOptions {
   bool shared_fanin_buffering = true;
   bool zero_area_first = true;       // exhaust 0-area/shrinking VT+downsize (comb+launch FF) first
   uint32_t max_zero_area_swaps = 1024;
+  // Deterministic count-based guards for runZeroAreaHoldClosure() (0 = unlimited).
+  uint32_t max_zero_area_full_evals = 3072;
+  uint32_t max_zero_area_rejected_full_evals = 256;
+  uint32_t max_zero_area_consecutive_rejected_full_evals = 32;
+  uint32_t max_zero_area_chunk_rollbacks = 6;
+  uint32_t max_zero_area_gr_chunk_rollbacks = 2;
   bool respect_dont_use = true;
   bool respect_dont_touch = true;
   // More delay per insertion can avoid long chains on short scan paths.
@@ -64,7 +70,12 @@ struct ZeroAreaHoldResult {
   uint32_t ff_swaps = 0;
   uint32_t tradeoff_swaps = 0;
   uint32_t culprits_skipped = 0;
+  uint32_t full_evals = 0;
+  uint32_t rejected_full_evals = 0;
+  uint32_t chunk_rollbacks = 0;
+  uint32_t gr_chunk_rollbacks = 0;
   bool converged = false;
+  bool aborted = false;
   float hold_wns_before_s = 0.0f;
   float hold_wns_after_s = 0.0f;
 };
@@ -110,6 +121,55 @@ std::vector<ieco::MasterId> buildMultiTierHoldBuffers(const ieco::DesignView& de
                                                       bool include_wider = false);
 
 namespace detail {
+
+inline float initialHoldCushionGuard(float initial_raw_setup_wns, float setup_margin_s) {
+  return std::isfinite(initial_raw_setup_wns) && initial_raw_setup_wns > setup_margin_s
+             ? std::min(15.0e-12f, initial_raw_setup_wns - setup_margin_s)
+             : 0.0f;
+}
+
+inline bool isHoldSiblingSetupSafe(float ss, float d_sib, float cur_setup_wns,
+                                   float setup_margin_s, float post_gr_setup_guard_s) {
+  if (post_gr_setup_guard_s > 0.0f && ss > setup_margin_s + post_gr_setup_guard_s) {
+    return ss - d_sib > 2.0e-12f + post_gr_setup_guard_s;
+  }
+  if (ss > 0.0f) return ss - d_sib > 2.0e-12f;
+  return d_sib <= 1.5e-12f && ss - d_sib > cur_setup_wns + 10.0e-12f;
+}
+
+// A rollback retries the same logical pass. Only the learned setup guard persists
+// after a commit, so the next pass starts with its full buffer and retry budgets.
+struct HoldPassState {
+  static constexpr uint32_t kMaxPostGrSetupRetries = 3u;
+
+  uint32_t retry_buf_cap;
+  uint32_t committed_passes = 0u;
+  uint32_t post_gr_setup_retries = 0u;
+  float post_gr_setup_guard_s = 0.0f;
+
+  bool canAttempt(uint32_t attempt, uint32_t max_passes) const {
+    const uint32_t max_total_attempts = max_passes + 6u;
+    return committed_passes < max_passes && attempt < max_total_attempts;
+  }
+
+  bool canRetrySetup(uint32_t attempt, uint32_t max_passes) const {
+    return post_gr_setup_retries < kMaxPostGrSetupRetries && canAttempt(attempt + 1u, max_passes);
+  }
+
+  HoldPassState afterSetupRollback(float setup_overshoot_s, uint32_t rolled_bufs,
+                                   uint32_t max_buffers_per_pass) const {
+    const float step_s =
+        std::clamp(setup_overshoot_s * 1.5f + 10.0e-12f, 20.0e-12f, 80.0e-12f);
+    const uint32_t floor_cap =
+        max_buffers_per_pass > 0u ? std::min(64u, max_buffers_per_pass) : 64u;
+    return {std::max(floor_cap, rolled_bufs / 2u), committed_passes, post_gr_setup_retries + 1u,
+            post_gr_setup_guard_s + step_s};
+  }
+
+  HoldPassState afterCommit(uint32_t max_buffers_per_pass) const {
+    return {max_buffers_per_pass, committed_passes + 1u, 0u, post_gr_setup_guard_s};
+  }
+};
 
 struct EffectiveHoldBudget {
   bool emergency_dense = false;
@@ -262,7 +322,7 @@ inline float computeRawReg2RegSetupWns(const ieco::DesignView& design,
     if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
     if (!design.isInstSequential(inst)) continue;
     if (timing.isMasterClockGating(design.instMaster(inst))) continue;
-    const float slk = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+    const float slk = timing.endpointWorstSlack(ep, ieco::CornerMode::kLate);
     if (std::isfinite(slk)) worst_r2r = std::min(worst_r2r, slk);
   }
   return worst_r2r;
@@ -408,6 +468,13 @@ inline bool isHoldViolating(float hold_slack_s) {
   return classifyHoldSlack(hold_slack_s) == HoldState::kViolating;
 }
 
+/// Retry inline swaps only when the standalone wave committed and left
+/// active violations with unexplored candidates.
+inline bool zeroAreaHoldExhausted(bool committed, const ZeroAreaHoldResult& wave,
+                                  float post_hold_wns) {
+  return !committed || wave.converged || wave.aborted || !isHoldViolating(post_hold_wns);
+}
+
 enum class SwapTier { kViolation, kMandatory, kOptional };
 
 inline SwapTier holdSwapTier(float endpoint_hold, float global_hold, float safety_floor) {
@@ -453,6 +520,49 @@ uint32_t replayHoldEdits(const std::vector<Edit>& edits, SwapTier original_tier,
   return committed;
 }
 
+struct HoldBisectReplayBudget {
+  uint32_t max_failed_attempts = 8u;
+  uint32_t max_failed_gr_attempts = 4u;
+  uint32_t failed_attempts = 0u;
+  uint32_t failed_gr_attempts = 0u;
+  uint32_t attempts = 0u;
+
+  bool exhausted() const {
+    return (max_failed_attempts > 0u && failed_attempts >= max_failed_attempts) ||
+           (max_failed_gr_attempts > 0u && failed_gr_attempts >= max_failed_gr_attempts);
+  }
+};
+
+enum class HoldBisectAttemptResult : uint8_t {
+  kCommitted = 0,
+  kFailedSta,
+  kFailedGr,
+};
+
+/// Deterministic binary-bisect chunk replay over `[lo, hi)`.
+/// When `skip_full_range` is true and `hi - lo > 1`, immediately splits `[lo, hi)` instead of
+/// retrying the exact range that just rolled back at chunk flush.
+template <typename TryRange>
+uint32_t bisectReplayHoldRange(size_t lo, size_t hi, bool skip_full_range,
+                               HoldBisectReplayBudget& budget, TryRange& try_range) {
+  if (lo >= hi || budget.exhausted()) return 0u;
+  if (!skip_full_range || (hi - lo) == 1u) {
+    ++budget.attempts;
+    uint32_t committed = 0u;
+    const HoldBisectAttemptResult r = try_range(lo, hi, committed);
+    if (r == HoldBisectAttemptResult::kCommitted) return committed;
+    ++budget.failed_attempts;
+    if (r == HoldBisectAttemptResult::kFailedGr) ++budget.failed_gr_attempts;
+    if ((hi - lo) == 1u || budget.exhausted()) return 0u;
+  }
+  const size_t mid = lo + (hi - lo) / 2u;
+  uint32_t total = bisectReplayHoldRange(lo, mid, /*skip_full_range=*/false, budget, try_range);
+  if (!budget.exhausted()) {
+    total += bisectReplayHoldRange(mid, hi, /*skip_full_range=*/false, budget, try_range);
+  }
+  return total;
+}
+
 /// Strict upstream-edge violation filter shared between upstream cut discovery and execution.
 /// Never admit pins with `pin_hold_s >= eff_hold_target_s` (e.g. a +1.9 ps already-met control
 /// input), because execution skips plans with `load_hold_before >= eff_hold_target_s` and a
@@ -464,18 +574,20 @@ inline bool isHoldUpstreamEdgeViolating(float pin_hold_s, float eff_hold_target_
 /// Physical sign boundary (0.0s): any finite slack < 0.0s is HoldState::kViolating.
 inline constexpr float kActiveNegHoldEpsS = 0.0f;
 
-/// Local physical site-availability & congestion gate for optional positive-margin hold cushion
-/// buffering: genuine negative hold (`is_neg_hold_plan == true`) is always allowed to
-/// search legal sites; optional cushion buffering (`!is_neg_hold_plan`) is gated strictly by local
-/// free placement headroom, zero local GR overflow, and tight buffer/neighbor displacement so new
-/// cells are never injected into saturated pockets regardless of global chip utilization.
+/// Positive hold repairs require a free site with no local overflow. Below
+/// the mandatory safety floor, allow a wider search and more neighbor movement.
 inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_site,
                                         double local_density, float local_gr_ovf,
                                         int64_t buf_disp_dbu, int64_t max_neighbor_disp_dbu,
-                                        int64_t row_h_dbu, double max_free_local_dens = 0.92) {
+                                        int64_t row_h_dbu, double max_free_local_dens = 0.92,
+                                        bool is_mandatory_safety_plan = false) {
   if (is_neg_hold_plan) return true;
   if (!has_abacus_site) return false;
   const int64_t rh = std::max<int64_t>(1, row_h_dbu);
+  if (is_mandatory_safety_plan) {
+    return local_density <= max_free_local_dens && local_gr_ovf <= 0.0f &&
+           buf_disp_dbu <= 16 * rh && max_neighbor_disp_dbu <= 4 * rh;
+  }
   if (local_density > max_free_local_dens) return false;
   if (std::isfinite(local_gr_ovf) && local_gr_ovf > 0.0f) return false;
   if (buf_disp_dbu > 4 * rh) return false;
@@ -488,11 +600,12 @@ inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_s
 /// the nearest legal standard-cell row by a wide macro halo (> 4..16 rows) in BOTH negative-hold
 /// and positive-margin cushion regimes; honor fixed-load halo clearance BEFORE applying the
 /// 4-row standard-cell cushion clamp (for cushion on fixed loads, allow `halo_anchor_dist + 4*rh`
-/// capped at `96*rh`, while non-fixed cushion buffers stay tightly bounded at `<= 4 * row_h`).
+/// capped at `96*rh`).
 inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fixed_load,
                                               double cur_util, int64_t max_buf_disp_dbu,
                                               int64_t row_h_dbu,
-                                              int64_t halo_anchor_dist_dbu = 0) {
+                                              int64_t halo_anchor_dist_dbu = 0,
+                                              bool is_mandatory_safety_plan = false) {
   const int64_t rh = std::max<int64_t>(1, row_h_dbu);
   if (has_fixed_load) {
     const int64_t fixed_cap = std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(96) * rh);
@@ -506,6 +619,8 @@ inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fi
                              std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(48) * rh));
   }
   if (!is_neg_hold_plan) {
+    // Match the outer mandatory search tier regardless of the optional cushion budget.
+    if (is_mandatory_safety_plan) return 16 * rh;
     return std::min<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(4) * rh);
   }
   if (cur_util >= 0.90) {

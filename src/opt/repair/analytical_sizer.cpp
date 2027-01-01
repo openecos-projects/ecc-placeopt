@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "ecc_placeopt/analysis/utilization_util.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
 #include "ieco/eco_transaction.hpp"
@@ -18,24 +19,6 @@
 namespace ecc_placeopt::opt {
 
 namespace {
-
-bool isProtectedClockCombLocal(const ieco::DesignView& design, const ieco::TimingView& timing,
-                               ieco::InstId inst) {
-  if (design.isInstSequential(inst)) return false;
-  const std::string_view iname = design.instName(inst);
-  if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
-  if (timing.isMasterClockGating(design.instMaster(inst))) return false;
-  for (ieco::PinId p : design.instPins(inst)) {
-    if (!design.isPinAlive(p)) continue;
-    if (timing.isClockPin(p)) return true;
-    const ieco::NetId n = design.pinNet(p);
-    if (n != ieco::kInvalidId && design.isNetAlive(n) &&
-        (design.isClockNet(n) || timing.isClockNet(n))) {
-      return true;
-    }
-  }
-  return false;
-}
 
 detail::MasterPinCapCache& sharedMasterPinCapCache(const ieco::DesignView& design,
                                                    const ieco::TimingView& timing) {
@@ -153,7 +136,7 @@ AnalyticalPreProbeResult runAnalyticalPreProbe(const ieco::DesignView& design,
     const auto& info = cone.insts()[ci];
     const ieco::InstId inst = info.inst;
     if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstProtected(inst) ||
-        isProtectedClockCombLocal(design, timing, inst)) {
+        detail::isProtectedClockComb(design, timing, inst)) {
       continue;
     }
     if (opts.skip_insts && opts.skip_insts->count(inst) > 0) continue;
@@ -1474,7 +1457,7 @@ LagrangianSizingResult runLagrangianGateSizing(analysis::LocalConeEvaluator& eva
     for (const auto& ci : cone.insts()) {
       if (!design.isInstAlive(ci.inst) || design.isInstProtected(ci.inst) ||
           design.isInstFixed(ci.inst) || design.isInstDontTouch(ci.inst) ||
-          isProtectedClockCombLocal(design, timing, ci.inst)) {
+          detail::isProtectedClockComb(design, timing, ci.inst)) {
         continue;
       }
       const ieco::MasterId mid = design.instMaster(ci.inst);
@@ -2748,7 +2731,7 @@ WholeConeVtPromotionResult runWholeConeVtPromotion(analysis::LocalConeEvaluator&
   const uint32_t ni = design.numInstSlots();
   for (uint32_t id = 0; id < ni; ++id) {
     if (!design.isInstAlive(id) || design.isInstProtected(id) || design.isInstFixed(id) ||
-        design.isInstDontTouch(id) || isProtectedClockCombLocal(design, timing, id)) {
+        design.isInstDontTouch(id) || detail::isProtectedClockComb(design, timing, id)) {
       continue;
     }
     const ieco::MasterId cur_m = design.instMaster(id);
@@ -2874,7 +2857,7 @@ RawSlackPolishResult runRawSlackPositivePolish(analysis::LocalConeEvaluator& eva
       if (!design.isPinAlive(ep) || design.pinIsIoPort(ep)) continue;
       const ieco::InstId inst = design.pinInst(ep);
       if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
-      const float slk = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+      const float slk = timing.endpointWorstSlack(ep, ieco::CornerMode::kLate);
       if (!std::isfinite(slk)) continue;
       if (timing.isMasterClockGating(design.instMaster(inst))) {
         worst_icg = std::min(worst_icg, slk);
@@ -2919,7 +2902,7 @@ RawSlackPolishResult runRawSlackPositivePolish(analysis::LocalConeEvaluator& eva
     const uint32_t ni = design.numInstSlots();
     for (uint32_t id = 0; id < ni; ++id) {
       if (!design.isInstAlive(id) || design.isInstProtected(id) || design.isInstFixed(id) ||
-          design.isInstDontTouch(id) || isProtectedClockCombLocal(design, timing, id)) {
+          design.isInstDontTouch(id) || detail::isProtectedClockComb(design, timing, id)) {
         continue;
       }
       const ieco::MasterId cur_m = design.instMaster(id);
@@ -3034,7 +3017,7 @@ RawSlackPolishResult runRawSlackPositivePolish(analysis::LocalConeEvaluator& eva
           const ieco::InstId iid = design.pinInst(p);
           if (iid == ieco::kInvalidId || iid == ep_inst || !design.isInstAlive(iid) ||
               design.isInstProtected(iid) || design.isInstFixed(iid) ||
-              design.isInstDontTouch(iid) || isProtectedClockCombLocal(design, timing, iid) ||
+              design.isInstDontTouch(iid) || detail::isProtectedClockComb(design, timing, iid) ||
               timing.isMasterClockGating(design.instMaster(iid)) || seen.count(iid) > 0) {
             continue;
           }

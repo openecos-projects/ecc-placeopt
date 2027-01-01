@@ -371,6 +371,7 @@ class ParasiticEstimator {
   bool hasBackendOnlyRc(ieco::NetId net) const;
 
   /// Snapshot & restore exact net RC trees (used by LocalConeEvaluator rollbacks).
+  bool hasCachedNetRc(ieco::NetId net) const { return cached_net_rc_.count(net) > 0; }
   SavedNetRc snapshotNetRc(ieco::NetId net) const;
   void restoreNetRc(const SavedNetRc& saved);
 

@@ -9,6 +9,7 @@
 
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
 #include "ecc_placeopt/analysis/utilization_util.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/wave_drv_guard.hpp"
@@ -527,16 +528,10 @@ uint32_t commitDeleteBufferWaveImpl(analysis::LocalConeEvaluator& eval,
   applied.reserve(batch.size());
   applied_live_nets.reserve(batch.size());
   for (const auto& item : batch) {
-    if (!design.isInstAlive(item.inst) || design.isInstFixed(item.inst) ||
-        design.isInstDontTouch(item.inst) || design.isInstProtected(item.inst)) {
+    ieco::NetId live_in, live_out;
+    if (!detail::canSafelyRemoveRepeater(design, timing, item.inst, live_in, live_out, nullptr,
+                                         /*skip_io_connected=*/true)) {
       continue;
-    }
-    ieco::NetId live_in = item.in_net;
-    ieco::NetId live_out = item.out_net;
-    for (ieco::PinId p : design.instPins(item.inst)) {
-      if (!design.isPinAlive(p)) continue;
-      if (design.pinDir(p) == ieco::PinDir::kInput) live_in = design.pinNet(p);
-      else if (design.pinDir(p) == ieco::PinDir::kOutput) live_out = design.pinNet(p);
     }
     if (!design.removeBuffer(item.inst)) continue;
     if (abacus) abacus->removeCell(item.inst);
@@ -1509,36 +1504,20 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
         if (hold_tight) continue;
       }
 
-      ieco::NetId in_net = ieco::kInvalidId;
-      ieco::NetId out_net = ieco::kInvalidId;
-      for (ieco::PinId p : design.instPins(ir.inst)) {
-        if (design.pinDir(p) == ieco::PinDir::kInput) in_net = design.pinNet(p);
-        else if (design.pinDir(p) == ieco::PinDir::kOutput) out_net = design.pinNet(p);
-      }
-      if (in_net == ieco::kInvalidId || out_net == ieco::kInvalidId || in_net == out_net ||
-          design.isClockNet(in_net) || timing.isClockNet(in_net) ||
-          design.isClockNet(out_net) || timing.isClockNet(out_net) ||
-          design.isDontTouchNet(in_net) || design.isDontTouchNet(out_net)) {
-        continue;
+      ieco::NetId in_net, out_net;
+      auto eligible = [&] {
+        return detail::canSafelyRemoveRepeater(design, timing, ir.inst, in_net, out_net, nullptr,
+                                               /*skip_io_connected=*/true);
+      };
+      if (!eligible()) continue;
+      if (wave_insts.count(ir.inst) || wave_nets.count(in_net) || wave_nets.count(out_net)) {
+        flushPass3();
+        if (total_edits >= opts.max_edits) break;
+        // A preceding merge can change either endpoint.
+        if (!eligible()) continue;
       }
       const auto in_pins = design.netPins(in_net);
       const auto out_pins = design.netPins(out_net);
-      bool has_io_pin = false;
-      for (ieco::PinId p : in_pins) {
-        if (design.isPinAlive(p) && design.pinIsIoPort(p)) {
-          has_io_pin = true;
-          break;
-        }
-      }
-      if (!has_io_pin) {
-        for (ieco::PinId p : out_pins) {
-          if (design.isPinAlive(p) && design.pinIsIoPort(p)) {
-            has_io_pin = true;
-            break;
-          }
-        }
-      }
-      if (has_io_pin) continue;
       const size_t in_fo = in_pins.size() > 1 ? (in_pins.size() - 1) : 0;
       const size_t out_fo = out_pins.size() > 1 ? (out_pins.size() - 1) : 0;
       const size_t merged_fo = (in_fo > 0 ? (in_fo - 1) : 0) + out_fo;
@@ -1549,11 +1528,6 @@ AreaRecoveryResult runAreaRecovery(analysis::LocalConeEvaluator& eval,
       }
       if (netHpwlUm(design, in_net) + netHpwlUm(design, out_net) > opts.max_unbuffer_hpwl_um) {
         continue;
-      }
-      if (wave_insts.count(ir.inst) > 0 || wave_nets.count(in_net) > 0 ||
-          wave_nets.count(out_net) > 0) {
-        flushPass3();
-        if (total_edits >= opts.max_edits) break;
       }
       ++tried;
 

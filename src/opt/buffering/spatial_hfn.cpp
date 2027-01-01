@@ -54,12 +54,8 @@ bool collectDriverAndLoads(const ieco::DesignView& design, ieco::NetId net,
   for (ieco::PinId p : pins) {
     if (!design.isPinAlive(p)) continue;
     const bool is_io = design.pinIsIoPort(p);
-    if (!is_io && timing != nullptr) {
-      const ieco::InstId inst = design.pinInst(p);
-      if (inst != ieco::kInvalidId && design.isInstAlive(inst) &&
-          timing->isMasterThreeState(design.instMaster(inst))) {
-        return false;  // tri-state driven/loaded net must not be buffered
-      }
+    if (timing != nullptr && timing->isPinThreeState(p)) {
+      return false;  // Never buffer a net with a tri-state or inout pin.
     }
     const auto dir = design.pinDir(p);
     // For top-level IO ports: input port drives the net, output port is a load.

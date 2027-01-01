@@ -2,6 +2,7 @@
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -17,6 +18,7 @@
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ieco/eco_transaction.hpp"
 
 namespace ecc_placeopt::opt {
@@ -37,6 +39,37 @@ float holdCushionRawSetupFloor(float base_floor_s, float raw_setup_wns_s,
 }  // namespace detail
 
 namespace {
+
+// A representative net driver is insufficient for deciding whether a split is safe.
+bool isSafeHoldBufferNet(const ieco::DesignView& dv, const ieco::TimingView& tv,
+                         ieco::NetId nid, ieco::PinId* out_drv = nullptr) {
+  if (nid == ieco::kInvalidId || !dv.isNetAlive(nid) || dv.isClockNet(nid) ||
+      tv.isClockNet(nid)) {
+    return false;
+  }
+  ieco::PinId drv = ieco::kInvalidId;
+  for (ieco::PinId p : dv.netPins(nid)) {
+    if (!dv.isPinAlive(p)) continue;
+    const auto dir = dv.pinDir(p);
+    if (dir == ieco::PinDir::kInout || tv.isPinThreeState(p)) return false;
+    const bool is_drv = dv.pinIsIoPort(p) ? dir == ieco::PinDir::kInput
+                                         : dir == ieco::PinDir::kOutput;
+    if (!is_drv) continue;
+    if (drv != ieco::kInvalidId) return false;
+    drv = p;
+  }
+  if (drv == ieco::kInvalidId) return false;
+  if (out_drv) *out_drv = drv;
+  return true;
+}
+
+bool isSafeHoldBufferSink(const ieco::DesignView& dv, const ieco::TimingView& tv,
+                          ieco::NetId nid, ieco::PinId pin) {
+  if (pin == ieco::kInvalidId || !dv.isPinAlive(pin) || dv.pinNet(pin) != nid) return false;
+  const auto dir = dv.pinDir(pin);
+  if (dir == ieco::PinDir::kInout || tv.isPinThreeState(pin) || tv.isClockPin(pin)) return false;
+  return dv.pinIsIoPort(pin) ? dir == ieco::PinDir::kOutput : dir == ieco::PinDir::kInput;
+}
 
 struct BufferChar {
   ieco::MasterId mid = ieco::kInvalidId;
@@ -203,17 +236,7 @@ bool isClockCombHoldSkip(const ieco::DesignView& dv, const ieco::TimingView& tv,
                          ieco::InstId inst) {
   const std::string_view iname = dv.instName(inst);
   if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
-  if (tv.isMasterClockGating(dv.instMaster(inst))) return true;
-  if (dv.isInstSequential(inst)) return false;  // Launch FFs are explicitly eligible!
-  for (ieco::PinId p : dv.instPins(inst)) {
-    if (!dv.isPinAlive(p)) continue;
-    if (tv.isClockPin(p)) return true;
-    const ieco::NetId n = dv.pinNet(p);
-    if (n != ieco::kInvalidId && dv.isNetAlive(n) && (dv.isClockNet(n) || tv.isClockNet(n))) {
-      return true;
-    }
-  }
-  return false;
+  return detail::isProtectedClockComb(dv, tv, inst);
 }
 
 float computeEndpointClockSkewBoost(
@@ -330,7 +353,118 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
   const float target_h = std::max(0.0f, opts.hold_margin_s);
   const float raw_h0 =
       std::isfinite(m0_det.raw_hold_wns) ? m0_det.raw_hold_wns : m0.hold_wns;
-  if (raw_h0 >= target_h) return res;
+
+  auto& routing = session.routing();
+  struct RouteCheckpoint {
+    ieco::RoutingView& routing;
+    ieco::RouteSnapshot routes;
+    std::vector<ieco::NetId> dirty;
+    std::vector<analysis::SavedNetRc> original_rcs;
+    std::vector<ieco::NetId> uncached_nets;
+    std::unordered_set<ieco::NetId> saved;
+
+    explicit RouteCheckpoint(ieco::RoutingView& rv, uint32_t slots) : routing(rv), dirty(rv.dirtyNets()) {
+      // ExactEgr journals changes lazily. Other routers can reroute any overflow net.
+      std::vector<ieco::NetId> nets;
+      if (!rv.isUsingExactEgr()) {
+        // Restoring an empty route clears timing parasitics, including placement/SPEF RC.
+        for (ieco::NetId net = 0; net < slots; ++net) {
+          if (rv.netRouteTree(net).valid() || std::binary_search(dirty.begin(), dirty.end(), net)) {
+            nets.push_back(net);
+          }
+        }
+      }
+      routes = rv.snapshotRoutes(nets);
+    }
+    ~RouteCheckpoint() { routing.releaseSnapshot(routes); }
+  };
+  using Trial = analysis::LocalConeEvaluator::TrialScope;
+  auto saveRc = [&](RouteCheckpoint& snap, ieco::NetId net, const Trial* trial = nullptr) {
+    // First observation wins across the chunk, including cache misses. Reconstructing
+    // RC now could use speculative pin coordinates or a collateral reroute.
+    if (!snap.saved.insert(net).second) return;
+    if (trial && trial->hasOriginalNetRc(net)) {
+      snap.original_rcs.push_back(trial->originalNetRc(net));
+    } else if (parasitics.hasCachedNetRc(net)) {
+      snap.original_rcs.push_back(parasitics.snapshotNetRc(net));
+    } else {
+      snap.uncached_nets.push_back(net);
+    }
+  };
+  auto checkpointRoutes = [&](const Trial* trial = nullptr) {
+    parasitics.setRoutingView(&routing);
+    auto snap = std::make_unique<RouteCheckpoint>(routing, dv.numNetSlots());
+    for (auto net : snap->dirty) saveRc(*snap, net, trial);
+    return snap;
+  };
+  auto commitTrial = [&](Trial& trial, std::unique_ptr<RouteCheckpoint>& snap) -> bool {
+    bool dirtied = false;
+    if (routing.isAttached()) {
+      const auto dirty = trial.collectRoutingDirtyNets();
+      if (!dirty.empty()) {
+        dirtied = true;
+        if (!snap) snap = checkpointRoutes(&trial);
+        for (auto net : dirty) saveRc(*snap, net, &trial);
+      }
+    }
+    trial.commit();
+    return dirtied;
+  };
+  auto verifyAndSyncDirtyRoutes = [&](RouteCheckpoint& snap, bool guard_passed, auto rollback_edits) {
+    const float pre_setup_wns = tv.globalMetricsDetailed().metrics.setup_wns;
+    const float pre_raw_r2r = detail::computeRawReg2RegSetupWns(dv, tv);
+    const bool guard_r2r = detail::hasReg2RegSetupGuard(pre_raw_r2r, pre_setup_wns);
+    const auto dirty_now = routing.dirtyNets();
+    for (auto net : dirty_now) saveRc(snap, net);
+
+    std::vector<ieco::NetId> gr_touched;
+    routing.updateDirtyNets(2, &gr_touched);
+    std::vector<ieco::NetId> refresh_nets = dirty_now;
+    for (auto net : gr_touched) {
+      if (std::binary_search(dirty_now.begin(), dirty_now.end(), net)) continue;
+      refresh_nets.push_back(net);
+      saveRc(snap, net);
+    }
+    parasitics.refreshGlobalRouteNetsRc(refresh_nets);
+    tv.updateIncremental();
+    const float post_setup_wns = tv.globalMetricsDetailed().metrics.setup_wns;
+    const float wns_tol = std::max(scale.noiseFloor(), 2e-12f);
+    const bool setup_regressed = std::isfinite(pre_setup_wns) && std::isfinite(post_setup_wns) &&
+                                 post_setup_wns < std::min(pre_setup_wns, 0.0f) - wns_tol;
+    const bool r2r_regressed =
+        guard_r2r && detail::computeRawReg2RegSetupWns(dv, tv) < std::min(pre_raw_r2r, 0.0f) - wns_tol;
+    if (guard_passed && !setup_regressed && !r2r_regressed) return true;
+
+    rollback_edits();
+    if (!routing.restoreRoutes(snap.routes)) {
+      throw std::runtime_error("Post-ZA GR checkpoint unavailable");
+    }
+    for (auto net : snap.dirty) routing.markDirtyNet(net);
+    for (const auto& saved : snap.original_rcs) parasitics.restoreNetRc(saved);
+    for (auto net : snap.uncached_nets) {
+      if (routing.netRouteTree(net).valid()) {
+        parasitics.refreshGlobalRouteNetsRc(std::array{net});
+      } else {
+        parasitics.eraseNetRc(net);
+      }
+    }
+    tv.updateIncremental();
+    std::clog << "[iECO-ZA-HOLD] Rolled back post-ZA GR reroute setup_wns_ps="
+              << pre_setup_wns * 1e12f << "->" << post_setup_wns * 1e12f
+              << " r2r_regressed=" << r2r_regressed << '\n';
+    return false;
+  };
+
+  auto syncPendingRoutes = [&] {
+    if (!routing.isAttached() || routing.dirtyNetCount() == 0) return;
+    const auto snap = checkpointRoutes();
+    verifyAndSyncDirtyRoutes(*snap, true, [] {});
+  };
+  if (raw_h0 >= target_h) {
+    syncPendingRoutes();
+    res.hold_wns_after_s = tv.globalMetrics().hold_wns;
+    return res;
+  }
 
   CellCandidates candidates;
   candidates.build(dv, tv, opts.respect_dont_use);
@@ -396,18 +530,29 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     ieco::MasterId target_master = ieco::kInvalidId;
     bool is_seq = false;
     bool is_tradeoff = false;
+    bool dirties_gr = false;
     std::vector<ieco::InstId> seeds;
     std::vector<ieco::PinId> watched;
     std::vector<ieco::NetId> local_nets;
   };
   auto checkGlobalGuard = [&](SwapTier tier, const detail::HoldCushionSetupFloor& floor,
-                              float global_noise) {
+                              float global_noise, bool has_tradeoff, float ref_tns) {
     tv.updateIncremental();
     const auto md = tv.globalMetricsDetailed();
     const uint32_t chk_drv = md.metrics.slew_violations + md.metrics.cap_violations;
     const bool chk_wns_bad =
         !opts.allow_setup_violations &&
         (md.metrics.setup_wns < std::min(init_setup_wns, opts.setup_margin_s) - global_wns_tol);
+    const float tns_tol = std::max(global_wns_tol, 2e-12f);
+    const bool chk_tns_bad =
+        !opts.allow_setup_violations &&
+        (has_tradeoff
+             ? (std::isfinite(init_setup_tns) &&
+                (!std::isfinite(md.metrics.setup_tns) ||
+                 md.metrics.setup_tns < init_setup_tns - za_tradeoff_tns_budget))
+             : (std::isfinite(ref_tns) &&
+                (!std::isfinite(md.metrics.setup_tns) ||
+                 md.metrics.setup_tns < ref_tns - tns_tol)));
     const bool chk_drv_bad = (chk_drv > init_drv_cnt);
     const float cur_r2r = detail::computeRawReg2RegSetupWns(dv, tv);
     const bool chk_r2r_wns_bad =
@@ -417,12 +562,63 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         tier != SwapTier::kViolation &&
         (!md.valid || !md.complete_requireds || !md.complete_drv ||
          !floor.preserved(md.raw_setup_wns, cur_r2r, global_noise));
-    return !(chk_wns_bad || chk_drv_bad || chk_r2r_wns_bad || chk_cushion_raw_bad);
+    return !(chk_wns_bad || chk_tns_bad || chk_drv_bad || chk_r2r_wns_bad || chk_cushion_raw_bad);
+  };
+
+  // Both the chunk and a single replay need an outer transaction. TrialScope::commit()
+  // publishes dirty nets and closes its own ECO and Abacus frames before GR can run.
+  auto finishEdits = [&](ieco::EcoTransaction& tx, std::unique_ptr<RouteCheckpoint>& snap,
+                         bool guard_passed) {
+    auto rollback = [&] {
+      if (abacus && abacus->active()) abacus->rollbackTx();
+      if (!routing.isAttached()) {
+        tx.rollback();
+        return;
+      }
+      const auto insts = tx.replacedInsts();
+      const auto nets = tx.affectedNets();
+      // Undo events would re-dirty even zero-displacement swaps on ExactEgr.
+      ieco::ScopedCallbackPause pause(session.eventBus());
+      tx.rollback();
+      for (auto inst : insts) tv.markDirtyInst(inst);
+      for (auto net : nets) tv.markDirtyNet(net);
+    };
+    if (snap) {
+      guard_passed = verifyAndSyncDirtyRoutes(*snap, guard_passed, rollback);
+      snap.reset();
+    } else if (!guard_passed) {
+      rollback();
+    }
+    if (guard_passed) {
+      if (abacus && abacus->active()) abacus->commitTx();
+      tx.commit();
+    }
+    return guard_passed;
   };
 
   bool chunk_aborted_any = false;
   bool exhausted_clean_pass = false;
-  for (int pass = 0; pass < 3 && res.swaps < max_swaps && probes < kMaxProbes; ++pass) {
+  bool allow_gr_dirty_swaps = true;
+  bool full_eval_budget_hit = false;
+  uint32_t consecutive_rejected_full_evals = 0u;
+  uint32_t chunk_limit = 32u;
+  uint32_t clean_chunk_commits = 0u;
+  auto fullEvalBudgetExhausted = [&]() -> bool {
+    if (full_eval_budget_hit) return true;
+    if ((opts.max_zero_area_full_evals > 0u && res.full_evals >= opts.max_zero_area_full_evals) ||
+        (opts.max_zero_area_rejected_full_evals > 0u &&
+         res.rejected_full_evals >= opts.max_zero_area_rejected_full_evals) ||
+        (opts.max_zero_area_consecutive_rejected_full_evals > 0u &&
+         consecutive_rejected_full_evals >=
+             opts.max_zero_area_consecutive_rejected_full_evals)) {
+      full_eval_budget_hit = true;
+      return true;
+    }
+    return false;
+  };
+  for (int pass = 0; pass < 3 && res.swaps < max_swaps && probes < kMaxProbes &&
+                     !full_eval_budget_hit;
+       ++pass) {
     uint32_t pass_swaps = 0;
     uint32_t chunk_swaps = 0;
     uint32_t chunk_ff = 0;
@@ -431,86 +627,292 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     bool chunk_aborted = false;
     SwapTier chunk_tier = SwapTier::kViolation;
     auto chunk_floor = mandatory_floor;
+    float chunk_pre_tns = init_setup_tns;
     std::vector<ZaChunkEdit> chunk_edits;
     chunk_edits.reserve(32u);
     std::unordered_set<ieco::NetId> chunk_moved_nets;
+    std::unique_ptr<RouteCheckpoint> chunk_route_snap;
     std::unique_ptr<ieco::EcoTransaction> chunk_tx = std::make_unique<ieco::EcoTransaction>(dv);
     if (abacus && abacus->active()) abacus->beginTx();
     auto flushChunkGuard = [&]() -> bool {
       if (chunk_swaps == 0) return true;
-      if (checkGlobalGuard(chunk_tier, chunk_floor, 1.5e-12f)) {
-        if (abacus && abacus->active()) abacus->commitTx();
-        chunk_tx->commit();
+      const bool guard_passed = checkGlobalGuard(chunk_tier, chunk_floor, 1.5e-12f,
+                                                 chunk_trade > 0u, chunk_pre_tns);
+      const bool had_route_snap = (chunk_route_snap != nullptr);
+      if (finishEdits(*chunk_tx, chunk_route_snap, guard_passed)) {
         chunk_swaps = chunk_ff = chunk_trade = 0u;
         chunk_edits.clear();
         chunk_moved_nets.clear();
         consecutive_empty_chunks = 0u;
+        ++clean_chunk_commits;
+        if (clean_chunk_commits >= 2u && chunk_limit < 32u) {
+          chunk_limit = std::min<uint32_t>(32u, chunk_limit * 2u);
+          clean_chunk_commits = 0u;
+        }
         chunk_tx = std::make_unique<ieco::EcoTransaction>(dv);
         if (abacus && abacus->active()) abacus->beginTx();
         return true;
       }
-      // Restore the pre-chunk baseline before replaying individual edits.
-      if (abacus && abacus->active()) abacus->rollbackTx();
-      chunk_tx->rollback();
+      // The pre-chunk baseline is restored before replaying sub-ranges via deterministic bisect.
       chunk_tx.reset();
+      clean_chunk_commits = 0u;
+      const bool gr_caused_rollback = guard_passed && had_route_snap;
+      ++res.chunk_rollbacks;
+      if (gr_caused_rollback) {
+        ++res.gr_chunk_rollbacks;
+        if (opts.max_zero_area_gr_chunk_rollbacks > 0u &&
+            res.gr_chunk_rollbacks >= opts.max_zero_area_gr_chunk_rollbacks) {
+          allow_gr_dirty_swaps = false;
+        }
+      }
+      chunk_limit = std::max<uint32_t>(8u, chunk_limit / 2u);
+
       res.swaps -= chunk_swaps;
       res.ff_swaps -= chunk_ff;
       res.tradeoff_swaps -= chunk_trade;
       pass_swaps -= chunk_swaps;
       chunk_swaps = chunk_ff = chunk_trade = 0u;
       if (!chunk_moved_nets.empty()) {
-        const bool gr_att = session.routing().isAttached();
         for (ieco::NetId nid : chunk_moved_nets) {
           if (nid == ieco::kInvalidId || !dv.isNetAlive(nid) || dv.isClockNet(nid)) continue;
-          if (!gr_att || !session.routing().netRouteTree(nid).valid() ||
-              !parasitics.estimateNetGlobalRouteRc(nid)) {
-            parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/true);
-          }
+          parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/true);
           tv.markDirtyNet(nid);
         }
         chunk_moved_nets.clear();
       }
       tv.updateIncremental();
 
-      auto measureReplay = [&](const ZaChunkEdit& e) {
-        const float hold = tv.pinWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
-        const auto md = tv.globalMetricsDetailed();
-        return detail::HoldReplayBaseline{
-            hold, std::isfinite(md.raw_hold_wns) ? md.raw_hold_wns : md.metrics.hold_wns,
-            rawSetup(md), detail::computeRawReg2RegSetupWns(dv, tv)};
-      };
-      auto replayOne = [&](const ZaChunkEdit& e, const detail::HoldReplayBaseline& live,
-                           SwapTier cur_tier, const detail::HoldCushionSetupFloor& cur_floor) {
-        if (!dv.isInstAlive(e.inst)) return false;
-        analysis::LocalConeEvaluator::TrialScope sub_trial(za_eval, e.seeds, e.local_nets);
-        auto reject = [&]() {
+      auto tryRangeOn = [&](const std::vector<ZaChunkEdit>& list, size_t lo, size_t hi,
+                            uint32_t& committed_out) -> detail::HoldBisectAttemptResult {
+        committed_out = 0u;
+        const auto md_before = tv.globalMetricsDetailed();
+        const float raw_h_before = std::isfinite(md_before.raw_hold_wns)
+                                       ? md_before.raw_hold_wns
+                                       : md_before.metrics.hold_wns;
+        const float setup_before = rawSetup(md_before);
+        const float r2r_before = detail::computeRawReg2RegSetupWns(dv, tv);
+
+        std::vector<size_t> active_idx;
+        std::vector<float> active_ep_before;
+        active_idx.reserve(hi - lo);
+        active_ep_before.reserve(hi - lo);
+        std::unordered_set<ieco::InstId> seen_insts;
+        bool any_optional = false;
+        bool any_mandatory = false;
+        bool any_violation = false;
+        bool batch_has_tradeoff = false;
+        for (size_t idx = lo; idx < hi; ++idx) {
+          const auto& e = list[idx];
+          if (!dv.isInstAlive(e.inst) || dv.instMaster(e.inst) == e.target_master) continue;
+          if (!seen_insts.insert(e.inst).second) continue;
+          const float ep_h = tv.endpointWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
+          if (!std::isfinite(ep_h) || ep_h >= target_h) continue;
+          const auto ep_tier = detail::holdSwapTier(ep_h, raw_h_before, za_safety_floor);
+          if (chunk_tier == SwapTier::kOptional && ep_tier != SwapTier::kOptional) continue;
+          if (ep_tier == SwapTier::kOptional) {
+            any_optional = true;
+          } else if (ep_tier == SwapTier::kMandatory) {
+            any_mandatory = true;
+          } else {
+            any_violation = true;
+          }
+          if (e.is_tradeoff) batch_has_tradeoff = true;
+          active_idx.push_back(idx);
+          active_ep_before.push_back(ep_h);
+        }
+        if (active_idx.empty()) return detail::HoldBisectAttemptResult::kCommitted;
+
+        // Enforce the strictest live endpoint tier across the batch; if a mixed batch spends
+        // setup slack beyond live_opt_floor, bisect cleanly splits mandatory from optional edits.
+        SwapTier batch_tier = chunk_tier;
+        if (any_optional) {
+          batch_tier = SwapTier::kOptional;
+        } else if (any_mandatory) {
+          batch_tier = SwapTier::kMandatory;
+        } else if (any_violation) {
+          batch_tier = SwapTier::kViolation;
+        }
+        const auto live_opt_floor = optional_floor.withLiveBaseline(setup_before, r2r_before);
+        const auto batch_floor =
+            (batch_tier == SwapTier::kOptional) ? live_opt_floor : mandatory_floor;
+
+        std::vector<ieco::InstId> batch_seeds;
+        std::vector<ieco::PinId> batch_watched;
+        std::vector<ieco::NetId> batch_local_nets;
+        std::unordered_set<ieco::InstId> seed_set;
+        std::unordered_set<ieco::PinId> watch_set;
+        std::unordered_set<ieco::NetId> net_set;
+        for (size_t idx : active_idx) {
+          const auto& e = list[idx];
+          for (ieco::InstId s : e.seeds) {
+            if (dv.isInstAlive(s) && seed_set.insert(s).second) batch_seeds.push_back(s);
+          }
+          for (ieco::PinId w : e.watched) {
+            if (dv.isPinAlive(w) && watch_set.insert(w).second) batch_watched.push_back(w);
+          }
+          for (ieco::NetId n : e.local_nets) {
+            if (dv.isNetAlive(n) && net_set.insert(n).second) batch_local_nets.push_back(n);
+          }
+        }
+
+        ieco::EcoTransaction sub_tx(dv);
+        if (abacus && abacus->active()) abacus->beginTx();
+        Trial sub_trial(za_eval, batch_seeds, batch_local_nets);
+        auto rejectSta = [&]() -> detail::HoldBisectAttemptResult {
           sub_trial.rollback();
+          if (abacus && abacus->active()) abacus->rollbackTx();
+          sub_tx.rollback();
           tv.updateIncremental();
-          return false;
+          return detail::HoldBisectAttemptResult::kFailedSta;
         };
-        const auto old_sz = dv.masterSize(dv.instMaster(e.inst));
-        if (!dv.replaceMaster(e.inst, e.target_master)) return reject();
-        const auto new_sz = dv.masterSize(e.target_master);
-        if (abacus && abacus->active() && new_sz.w != old_sz.w) {
-          abacus->resizeCell(e.inst, new_sz.w);
-          if (!sub_trial.flushAbacusMoves()) return reject();
+
+        for (size_t idx : active_idx) {
+          const auto& e = list[idx];
+          const auto old_sz = dv.masterSize(dv.instMaster(e.inst));
+          if (!dv.replaceMaster(e.inst, e.target_master)) return rejectSta();
+          const auto new_sz = dv.masterSize(e.target_master);
+          if (abacus && abacus->active() && new_sz.w != old_sz.w) {
+            abacus->resizeCell(e.inst, new_sz.w);
+            if (!sub_trial.flushAbacusMoves()) return rejectSta();
+          }
         }
-        const auto sub_eval = sub_trial.evaluateFullIncremental(e.watched, e.local_nets);
-        if (!sub_eval.validFullHoldTrial() || !checkGlobalGuard(cur_tier, cur_floor, 1.0e-12f)) {
-          return reject();
+
+        const auto sub_eval = sub_trial.evaluateFullIncremental(batch_watched, batch_local_nets);
+        if (!sub_eval.validFullHoldTrial()) return rejectSta();
+
+        const uint32_t chk_drv = sub_eval.global_slew_vios + sub_eval.global_cap_vios;
+        const bool chk_wns_bad =
+            !opts.allow_setup_violations &&
+            (sub_eval.global_wns < std::min(init_setup_wns, opts.setup_margin_s) - global_wns_tol);
+        const float tns_tol = std::max(global_wns_tol, 2e-12f);
+        const bool chk_tns_bad =
+            !opts.allow_setup_violations &&
+            (batch_has_tradeoff
+                 ? (std::isfinite(init_setup_tns) &&
+                    (!std::isfinite(sub_eval.global_tns) ||
+                     sub_eval.global_tns < init_setup_tns - za_tradeoff_tns_budget))
+                 : (std::isfinite(md_before.metrics.setup_tns) &&
+                    (!std::isfinite(sub_eval.global_tns) ||
+                     sub_eval.global_tns < md_before.metrics.setup_tns - tns_tol)));
+        const bool chk_drv_bad = (chk_drv > init_drv_cnt);
+        const float cur_r2r = detail::computeRawReg2RegSetupWns(dv, tv);
+        const bool chk_r2r_wns_bad =
+            !opts.allow_setup_violations && has_r2r_setup_guard &&
+            (!std::isfinite(cur_r2r) || cur_r2r < za_r2r_guard - r2r_guard_tol);
+        const bool chk_cushion_raw_bad =
+            batch_tier != SwapTier::kViolation &&
+            !batch_floor.preserved(sub_eval.raw_setup_wns, cur_r2r, 1.0e-12f);
+        if (chk_wns_bad || chk_tns_bad || chk_drv_bad || chk_r2r_wns_bad || chk_cushion_raw_bad) {
+          return rejectSta();
         }
-        const float after_hold = tv.pinWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
-        if (!detail::holdReplayEditAccepted(live, after_hold, sub_eval.raw_hold_wns)) return reject();
-        if (sub_eval.global_hold_wns < std::min(live.global_hold, 0.0f) - 1e-12f) return reject();
-        sub_trial.commit();
-        ++res.swaps;
-        if (e.is_seq) ++res.ff_swaps;
-        if (e.is_tradeoff) ++res.tradeoff_swaps;
-        ++pass_swaps;
-        return true;
+
+        // Split multi-edit mandatory batches if global hold or any endpoint crosses
+        // za_safety_floor with extra setup spend beyond live_opt_floor.
+        if (active_idx.size() > 1u && batch_tier == SwapTier::kMandatory &&
+            !live_opt_floor.preserved(sub_eval.raw_setup_wns, cur_r2r, 1.0e-12f)) {
+          bool crossed_floor =
+              (raw_h_before < za_safety_floor && std::isfinite(sub_eval.raw_hold_wns) &&
+               sub_eval.raw_hold_wns >= za_safety_floor);
+          if (!crossed_floor) {
+            for (size_t k = 0; k < active_idx.size(); ++k) {
+              const float after_ep =
+                  tv.endpointWorstSlack(list[active_idx[k]].endpoint, ieco::CornerMode::kEarly);
+              if (std::isfinite(after_ep) && after_ep >= za_safety_floor) {
+                crossed_floor = true;
+                break;
+              }
+            }
+          }
+          if (crossed_floor) return rejectSta();
+        }
+
+        if (!std::isfinite(sub_eval.raw_hold_wns) ||
+            sub_eval.raw_hold_wns < raw_h_before - 1e-12f ||
+            sub_eval.global_hold_wns < std::min(raw_h_before, 0.0f) - 1e-12f) {
+          return rejectSta();
+        }
+        if (active_idx.size() == 1u) {
+          const float after_ep =
+              tv.endpointWorstSlack(list[active_idx[0]].endpoint, ieco::CornerMode::kEarly);
+          const detail::HoldReplayBaseline live{active_ep_before[0], raw_h_before, setup_before,
+                                                r2r_before};
+          if (!detail::holdReplayEditAccepted(live, after_ep, sub_eval.raw_hold_wns)) {
+            return rejectSta();
+          }
+        } else {
+          bool any_ep_gain = (sub_eval.raw_hold_wns > raw_h_before + 1e-12f);
+          if (!any_ep_gain) {
+            for (size_t k = 0; k < active_idx.size(); ++k) {
+              const float after_ep =
+                  tv.endpointWorstSlack(list[active_idx[k]].endpoint, ieco::CornerMode::kEarly);
+              if (std::isfinite(after_ep) && after_ep > active_ep_before[k] + 1e-12f) {
+                any_ep_gain = true;
+                break;
+              }
+            }
+          }
+          if (!any_ep_gain) return rejectSta();
+        }
+
+        std::unique_ptr<RouteCheckpoint> sub_snap;
+        commitTrial(sub_trial, sub_snap);
+        const bool had_sub_snap = (sub_snap != nullptr);
+        if (!finishEdits(sub_tx, sub_snap, true)) {
+          return had_sub_snap ? detail::HoldBisectAttemptResult::kFailedGr
+                              : detail::HoldBisectAttemptResult::kFailedSta;
+        }
+        for (size_t idx : active_idx) {
+          const auto& e = list[idx];
+          ++res.swaps;
+          if (e.is_seq) ++res.ff_swaps;
+          if (e.is_tradeoff) ++res.tradeoff_swaps;
+          ++pass_swaps;
+        }
+        committed_out = static_cast<uint32_t>(active_idx.size());
+        return detail::HoldBisectAttemptResult::kCommitted;
       };
-      const auto replayed = detail::replayHoldEdits(chunk_edits, chunk_tier, target_h, za_safety_floor,
-                                                    mandatory_floor, optional_floor, measureReplay, replayOne);
+
+      uint32_t replayed = 0u;
+      if (chunk_edits.size() > 1u) {
+        detail::HoldBisectReplayBudget replay_budget{/*max_failed_attempts=*/8u,
+                                                     /*max_failed_gr_attempts=*/4u};
+        std::vector<ZaChunkEdit> clean_edits;
+        std::vector<ZaChunkEdit> dirty_edits;
+        if (gr_caused_rollback) {
+          clean_edits.reserve(chunk_edits.size());
+          dirty_edits.reserve(chunk_edits.size());
+          for (const auto& e : chunk_edits) {
+            if (e.dirties_gr) {
+              dirty_edits.push_back(e);
+            } else {
+              clean_edits.push_back(e);
+            }
+          }
+        }
+        if (gr_caused_rollback && !clean_edits.empty() && !dirty_edits.empty()) {
+          auto tryClean = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+            return tryRangeOn(clean_edits, lo, hi, committed_out);
+          };
+          auto tryDirty = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+            return tryRangeOn(dirty_edits, lo, hi, committed_out);
+          };
+          replayed += detail::bisectReplayHoldRange(0u, clean_edits.size(),
+                                                    /*skip_full_range=*/false, replay_budget,
+                                                    tryClean);
+          if (!replay_budget.exhausted()) {
+            replayed += detail::bisectReplayHoldRange(0u, dirty_edits.size(),
+                                                      /*skip_full_range=*/false, replay_budget,
+                                                      tryDirty);
+          }
+        } else {
+          auto tryAll = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+            return tryRangeOn(chunk_edits, lo, hi, committed_out);
+          };
+          replayed = detail::bisectReplayHoldRange(0u, chunk_edits.size(),
+                                                   /*skip_full_range=*/true, replay_budget,
+                                                   tryAll);
+        }
+      }
       res.culprits_skipped += static_cast<uint32_t>(chunk_edits.size()) - replayed;
       chunk_edits.clear();
       if (replayed == 0u) {
@@ -518,7 +920,9 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
       } else {
         consecutive_empty_chunks = 0u;
       }
-      if (consecutive_empty_chunks >= 2u) {
+      if (consecutive_empty_chunks >= 2u ||
+          (opts.max_zero_area_chunk_rollbacks > 0u &&
+           res.chunk_rollbacks >= opts.max_zero_area_chunk_rollbacks)) {
         chunk_aborted = true;
         chunk_aborted_any = true;
         return false;
@@ -530,14 +934,20 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     std::unordered_set<ieco::InstId> tried;
     const auto early_ends = tv.findPathEnds(ieco::CornerMode::kEarly, 1024);
     for (const auto& pe : early_ends) {
-      if (chunk_aborted || pe.slack_s >= target_h || res.swaps >= max_swaps || probes >= kMaxProbes) break;
+      if (chunk_aborted || full_eval_budget_hit || pe.slack_s >= target_h ||
+          res.swaps >= max_swaps || probes >= kMaxProbes) {
+        break;
+      }
       const ieco::InstId cap_inst =
           (!dv.pinIsIoPort(pe.endpoint_pin) && dv.isPinAlive(pe.endpoint_pin))
               ? dv.pinInst(pe.endpoint_pin)
               : ieco::kInvalidId;
 
       for (ieco::PinId p : pe.path_pins) {
-        if (chunk_aborted || res.swaps >= max_swaps || probes >= kMaxProbes) break;
+        if (chunk_aborted || full_eval_budget_hit || res.swaps >= max_swaps ||
+            probes >= kMaxProbes) {
+          break;
+        }
         if (p == pe.endpoint_pin || !dv.isPinAlive(p) || dv.pinIsIoPort(p)) continue;
         const ieco::InstId inst = dv.pinInst(p);
         if (inst == ieco::kInvalidId || !dv.isInstAlive(inst) || dv.isInstProtected(inst) ||
@@ -551,14 +961,14 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
             dv.pinDir(p) != ieco::PinDir::kOutput) {
           continue;
         }
-        float ep_hold_now = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+        float ep_hold_now = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
         if (!std::isfinite(ep_hold_now) || ep_hold_now >= target_h) break;
         if (!tried.insert(inst).second) continue;
         auto tier = swapTier(ep_hold_now);
         // Keep the optional chunk baseline independent of any mandatory spend.
         if (chunk_swaps && tier != chunk_tier) {
           if (!flushChunkGuard()) break;
-          ep_hold_now = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+          ep_hold_now = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           if (!std::isfinite(ep_hold_now) || ep_hold_now >= target_h) break;
           tier = swapTier(ep_hold_now);
         }
@@ -629,7 +1039,13 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         const float ep_setup_allow = ep_below_safety_floor ? za_setup_allow : 0.0f;
         const float ep_r2r_allow = ep_below_safety_floor ? za_r2r_allow : 0.0f;
         const auto base = za_eval.measureAuthoritativeBaseline(watched, local_nets);
-        const bool require_full = cushion_only_ep || has_r2r_setup_guard || base.raw_setup_wns > 0.0f;
+        // Only require per-candidate full OpenSTA when global or reg2reg setup WNS is
+        // positive/near-zero (clamped by fast local projection). When both global and
+        // reg2reg setup WNS are strictly negative, local projection + zaReg2RegLocalSetupFloor
+        // + chunk-level checkGlobalGuard() guard setup without per-candidate full-STA storms.
+        const bool require_full =
+            !std::isfinite(base.raw_setup_wns) || (base.raw_setup_wns >= -global_wns_tol) ||
+            (std::isfinite(init_raw_r2r_wns) && (init_raw_r2r_wns >= -global_wns_tol));
         if (!std::isfinite(base.cone_worst_slack)) continue;
         const float eff_pre_setup_floor = detail::holdCushionPinSetupFloor(
             pre_setup_floor, base.cone_worst_slack, init_raw_setup_wns, init_raw_r2r_wns,
@@ -676,7 +1092,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
             (abacus && abacus->active()) ? abacus->averageSubrowUtilization()
                                          : computeCoreUtilization(dv);
         const bool allow_width_shrink =
-            safe_setup_headroom &&
+            allow_gr_dirty_swaps && safe_setup_headroom &&
             (!gr_attached_za ||
              (za_util < 0.94 &&
               base.cone_worst_slack >= std::max(opts.setup_margin_s + 15e-12f, 20e-12f)));
@@ -788,7 +1204,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
           }
           if (after.global_hold_wns < base.global_hold_wns - 1e-12f) return false;
 
-          after_ep_hold = tv.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+          after_ep_hold = tv.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           after_inst_hold = std::numeric_limits<float>::infinity();
           for (ieco::PinId op : inst_out_pins) {
             const float ih = tv.pinWorstSlack(op, ieco::CornerMode::kEarly);
@@ -803,17 +1219,31 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         };
         auto evaluateSwap = [&](analysis::LocalConeEvaluator::TrialScope& trial, bool width_changed,
                                 analysis::LocalConeMetrics& after) {
+          if (!allow_gr_dirty_swaps && routing.isAttached() && trial.wouldDirtyRouting()) {
+            return false;
+          }
           after = trial.evaluateTrial(watched, local_nets);
           if (!passesScreen(after, width_changed)) return false;
           if (!require_full) return true;
+          if (fullEvalBudgetExhausted()) return false;
 
           // Local projection has no unclamped global or path-group setup WNS.
+          ++res.full_evals;
           after = trial.evaluateFullIncremental(watched, local_nets);
-          if (!after.validFullHoldTrial() || !passesScreen(after, width_changed)) return false;
           const float after_r2r = detail::computeRawReg2RegSetupWns(dv, tv);
-          if (!opts.allow_setup_violations && has_r2r_setup_guard &&
-              (!std::isfinite(after_r2r) || after_r2r < za_r2r_guard - r2r_guard_tol)) return false;
-          return !cushion_only_ep || trial_floor.preserved(after.raw_setup_wns, after_r2r);
+          const bool full_ok =
+              after.validFullHoldTrial() && passesScreen(after, width_changed) &&
+              !(!opts.allow_setup_violations && has_r2r_setup_guard &&
+                (!std::isfinite(after_r2r) || after_r2r < za_r2r_guard - r2r_guard_tol)) &&
+              (!cushion_only_ep || trial_floor.preserved(after.raw_setup_wns, after_r2r));
+          if (!full_ok) {
+            ++res.rejected_full_evals;
+            ++consecutive_rejected_full_evals;
+            (void)fullEvalBudgetExhausted();
+            return false;
+          }
+          consecutive_rejected_full_evals = 0u;
+          return true;
         };
 
         ieco::MasterId best_m = ieco::kInvalidId;
@@ -823,7 +1253,12 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         float best_setup = -std::numeric_limits<float>::infinity();
 
         for (ieco::MasterId cand_m : cands) {
-          if (probes >= kMaxProbes) break;
+          if (probes >= kMaxProbes || (require_full && full_eval_budget_hit)) break;
+          const auto ns_preview = dv.masterSize(cand_m);
+          if (best_closes && best_m != ieco::kInvalidId &&
+              dv.masterSize(best_m).w == cs.w && ns_preview.w != cs.w) {
+            break;  // A same-width zero-disp VT swap already closed this endpoint.
+          }
           const auto* ci = candidates.info(cand_m);
           if (ci && std::isfinite(ci->max_cap_f) && ci->max_cap_f > 0.0f &&
               max_out_cap > 0.78f * ci->max_cap_f) {
@@ -877,12 +1312,33 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
               ok = commit_trial.flushAbacusMoves();
             }
             if (ok) {
-              analysis::LocalConeMetrics committed;
-              if (!evaluateSwap(commit_trial, ns.w != cs.w, committed)) continue;
-              commit_trial.commit();
+              if (!allow_gr_dirty_swaps && routing.isAttached() &&
+                  commit_trial.wouldDirtyRouting()) {
+                continue;
+              }
+              // `best_m` was just verified by `evaluateSwap` against this exact pre-edit state.
+              // Without routing attached, preserve authoritative placement-RC refresh for
+              // geometry/pin-changing commits (`<= 2` site moves that local `evaluateTrial` skips).
+              // Otherwise run fast local evaluation without duplicating full OpenSTA per commit.
+              const bool needs_commit_rc_sync =
+                  require_full && !routing.isAttached() &&
+                  (ns.w != cs.w || commit_trial.wouldDirtyRouting());
+              if (needs_commit_rc_sync) {
+                const auto full_committed =
+                    commit_trial.evaluateFullIncremental(watched, local_nets);
+                if (!full_committed.validFullHoldTrial() ||
+                    !passesScreen(full_committed, ns.w != cs.w)) {
+                  continue;
+                }
+              } else {
+                const auto committed = commit_trial.evaluateTrial(watched, local_nets);
+                if (!passesScreen(committed, ns.w != cs.w)) continue;
+              }
+              const bool dirtied_gr = commitTrial(commit_trial, chunk_route_snap);
               if (chunk_swaps == 0) {
                 chunk_tier = tier;
                 chunk_floor = trial_floor;
+                chunk_pre_tns = base.global_tns;
               }
               ++res.swaps;
               ++chunk_swaps;
@@ -895,13 +1351,13 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
                 ++chunk_trade;
               }
               ++pass_swaps;
-              if (ns.w != cs.w) {
+              if (!routing.isAttached() && ns.w != cs.w) {
                 for (ieco::NetId ln : local_nets) chunk_moved_nets.insert(ln);
               }
               chunk_edits.push_back({pe.endpoint_pin, inst, best_m, is_seq, allow_za_tradeoff,
-                                     seeds, watched, local_nets});
-              // A failed full-chip checkpoint replays each edit against the live baseline.
-              if (chunk_swaps >= 32u) {
+                                     dirtied_gr, seeds, watched, local_nets});
+              // A failed full-chip checkpoint bisects edits against the live baseline.
+              if (chunk_swaps >= chunk_limit) {
                 if (!flushChunkGuard()) break;
               }
               if (best_closes) break;  // This hold path is closed — move to next endpoint!
@@ -920,8 +1376,9 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         chunk_tx.reset();
       }
     }
-    if (pass_swaps == 0 || chunk_aborted) {
-      if (pass_swaps == 0 && !chunk_aborted && res.swaps < max_swaps && probes < kMaxProbes) {
+    if (pass_swaps == 0 || chunk_aborted || full_eval_budget_hit) {
+      if (pass_swaps == 0 && !chunk_aborted && !full_eval_budget_hit &&
+          res.swaps < max_swaps && probes < kMaxProbes) {
         exhausted_clean_pass = true;
       }
       break;
@@ -934,23 +1391,27 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
 
   if (res.swaps > 0) {
     dv.reconnectSupplies();
-    if (session.routing().isAttached() && session.routing().dirtyNetCount() > 0) {
-      parasitics.setRoutingView(&session.routing());
-      std::vector<ieco::NetId> refresh_nets = session.routing().dirtyNets();
-      std::vector<ieco::NetId> gr_touched;
-      session.routing().updateDirtyNets(2, &gr_touched);
-      refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
-      parasitics.refreshGlobalRouteNetsRc(refresh_nets);
-    }
     tv.updateIncremental();
   }
+  // Only work pending on entry can remain after guarded chunk and replay commits.
+  syncPendingRoutes();
   const auto md_end = tv.globalMetricsDetailed();
   const float rh_end =
       std::isfinite(md_end.raw_hold_wns) ? md_end.raw_hold_wns : md_end.metrics.hold_wns;
   res.hold_wns_after_s = md_end.metrics.hold_wns;
+  res.aborted = chunk_aborted_any || full_eval_budget_hit;
   res.converged =
       (rh_end >= target_h) ||
-      (exhausted_clean_pass && res.swaps < max_swaps && probes < kMaxProbes && !chunk_aborted_any);
+      (exhausted_clean_pass && res.swaps < max_swaps && probes < kMaxProbes && !res.aborted);
+  if (res.aborted || !allow_gr_dirty_swaps) {
+    std::clog << "[iECO-ZA-HOLD] guard_summary swaps=" << res.swaps
+              << " full_evals=" << res.full_evals
+              << " rejected_full=" << res.rejected_full_evals
+              << " chunk_rb=" << res.chunk_rollbacks
+              << " gr_rb=" << res.gr_chunk_rollbacks
+              << " gr_dirty_allowed=" << (allow_gr_dirty_swaps ? 1 : 0)
+              << " aborted=" << (res.aborted ? 1 : 0) << '\n';
+  }
   return res;
 }
 
@@ -1156,10 +1617,17 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   if (!dv.isAttached() || !tv.isAttached()) return res;
 
   tv.updateIncremental();
-  auto m0 = tv.globalMetrics();
-  res.hold_wns_before_s = m0.hold_wns;
-  res.hold_tns_before_s = m0.hold_tns;
-  res.setup_wns_before_s = m0.setup_wns;
+  // Every hold phase spends the same setup budget, including zero-area swaps.
+  const auto m0_det_pre = tv.globalMetricsDetailed();
+  const float initial_setup_wns = m0_det_pre.metrics.setup_wns;
+  const float initial_setup_tns = m0_det_pre.metrics.setup_tns;
+  const float initial_raw_setup_wns =
+      std::isfinite(m0_det_pre.raw_setup_wns) ? m0_det_pre.raw_setup_wns : initial_setup_wns;
+  const float initial_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
+  auto post_za_m = m0_det_pre.metrics;
+  res.hold_wns_before_s = post_za_m.hold_wns;
+  res.hold_tns_before_s = post_za_m.hold_tns;
+  res.setup_wns_before_s = initial_setup_wns;
 
   // Phase 0: Exhaust zero-area / area-shrinking slower-VT & drive downsizing
   // across BOTH combinational gates and sequential launch FFs BEFORE inserting any hold buffers!
@@ -1168,15 +1636,15 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     res.zero_area_swaps = za.swaps;
     res.zero_area_ff_swaps = za.ff_swaps;
     if (res.zero_area_swaps > 0) {
-      m0 = tv.globalMetrics();
       const auto m0_det_after_za = tv.globalMetricsDetailed();
+      post_za_m = m0_det_after_za.metrics;
       const float raw_h_za = std::isfinite(m0_det_after_za.raw_hold_wns)
                                  ? m0_det_after_za.raw_hold_wns
-                                 : m0.hold_wns;
+                                 : post_za_m.hold_wns;
       if (raw_h_za >= opts.hold_margin_s) {
-        res.hold_wns_after_s = m0.hold_wns;
-        res.hold_tns_after_s = m0.hold_tns;
-        res.setup_wns_after_s = m0.setup_wns;
+        res.hold_wns_after_s = post_za_m.hold_wns;
+        res.hold_tns_after_s = post_za_m.hold_tns;
+        res.setup_wns_after_s = post_za_m.setup_wns;
         std::clog << "[iECO-HOLD] bufs=0 za=" << res.zero_area_swaps
                   << "(ff=" << res.zero_area_ff_swaps << ")"
                   << " hold_wns=" << (res.hold_wns_before_s * 1e12f) << "->"
@@ -1192,9 +1660,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                              opts.include_wider_hold_buffers);
   res.narrow_strong_buf = selectNarrowStrongHoldBuffer(dv, tv, scale, opts.respect_dont_use);
   if (res.hold_tiers.empty()) {
-    res.hold_wns_after_s = m0.hold_wns;
-    res.hold_tns_after_s = m0.hold_tns;
-    res.setup_wns_after_s = m0.setup_wns;
+    res.hold_wns_after_s = post_za_m.hold_wns;
+    res.hold_tns_after_s = post_za_m.hold_tns;
+    res.setup_wns_after_s = post_za_m.setup_wns;
     return res;
   }
 
@@ -1217,13 +1685,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   const BufferChar* trade_bc = buf_chars.count(trade_buf) ? &buf_chars.at(trade_buf) : nullptr;
   const float min_tier_late_d = trade_bc ? trade_bc->late_delay_s : 25e-12f;
 
-  // Cumulative Setup WNS & TNS Firewall anchored to pre-hold metrics!
-  const auto m0_det_main = tv.globalMetricsDetailed();
-  const float initial_setup_wns = m0.setup_wns;
-  const float initial_setup_tns = m0.setup_tns;
-  const float initial_raw_setup_wns =
-      std::isfinite(m0_det_main.raw_setup_wns) ? m0_det_main.raw_setup_wns : m0.setup_wns;
-  const float initial_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
   const bool has_pos_initial_r2r =
       std::isfinite(initial_raw_r2r_wns) && (initial_raw_r2r_wns > 0.0f);
   const bool has_r2r_setup_guard =
@@ -1262,6 +1723,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     return computeCoreUtilization(dv);
   };
 
+  detail::HoldPassState wave{opts.max_buffers_per_pass};
+
   // Sibling pin setup safety check when inserting a buffer with input cap `buf_cin`
   // in place of `moved_loads` (total cap `moved_cap`) on `net`.
   auto siblingSafeForBuf = [&](ieco::NetId net, const std::unordered_set<ieco::PinId>& skip_loads,
@@ -1280,8 +1743,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       }
     }
     const float d_sib = r_drv * delta_c;
-    if (d_sib <= 0.5e-12f) return true;
-    const float wns_floor = cur_setup_wns + 10.0e-12f;
+    if (d_sib <= 0.5e-12f && wave.post_gr_setup_guard_s <= 0.0f) return true;
     for (ieco::PinId sp : dv.netPins(net)) {
       if (sp == drv || !dv.isPinAlive(sp) || skip_loads.count(sp)) continue;
       const float ss = tv.pinWorstSlack(sp, ieco::CornerMode::kLate);
@@ -1293,10 +1755,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           return false;
         }
       }
-      if (ss > 0.0f) {
-        if (ss - d_sib <= 2.0e-12f) return false;
-      } else {
-        if (d_sib > 1.5e-12f || ss - d_sib <= wns_floor) return false;
+      if (!detail::isHoldSiblingSetupSafe(ss, d_sib, cur_setup_wns, opts.setup_margin_s,
+                                          wave.post_gr_setup_guard_s)) {
+        return false;
       }
     }
     return true;
@@ -1313,6 +1774,12 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     double score = 0.0;
     size_t start_tier_idx = 0;
     float target_hold_s = 0.0f;
+
+    float loadHoldSlack(const ieco::TimingView& tv, ieco::PinId load) const {
+      // Upstream cuts target downstream checks, even when a trunk load is itself a latch.
+      return is_upstream ? tv.pinWorstSlack(load, ieco::CornerMode::kEarly)
+                         : tv.endpointWorstSlack(load, ieco::CornerMode::kEarly);
+    }
   };
 
   // Emergency surgical hold budget on ultra-dense (>= 96.8%) dies with genuine negative hold
@@ -1320,34 +1787,37 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   // real negative hold violations never get silently skipped at Post-CTS or Post-GR!
   const double start_util = currentUtil();
   const auto eff_budget = detail::computeEffectiveHoldBudget(
-      dv.aliveInstCount(), start_util, m0.hold_wns, opts.max_utilization, max_bufs);
+      dv.aliveInstCount(), start_util, post_za_m.hold_wns, opts.max_utilization, max_bufs);
   const bool emergency_dense_hold = eff_budget.emergency_dense;
   const double eff_max_utilization = eff_budget.eff_max_utilization;
   const uint32_t eff_max_bufs = eff_budget.eff_max_bufs;
 
   bool tradeoff_budget_exhausted = false;
   constexpr uint32_t kMaxTradeoffPerPass = 64u;
-  float post_gr_setup_guard_s = 0.0f;
-  uint32_t post_gr_setup_retries = 0u;
-  constexpr uint32_t kMaxPostGrSetupRetries = 2u;
 
-  for (uint32_t pass = 0; pass < opts.max_passes; ++pass) {
+  for (uint32_t attempt = 0u; wave.canAttempt(attempt, opts.max_passes); ++attempt) {
+    const uint32_t pass_idx = wave.committed_passes;
+    const bool gr_attached = session.routing().isAttached();
     double remaining_dbu2 = analysis::remainingMovableAreaDbu2(dv, eff_max_utilization);
     bool pass_inserted = false;
     const auto pass_pre_det = tv.globalMetricsDetailed();
     const auto& pass_pre_m = pass_pre_det.metrics;
     const float pass_pre_raw_hold =
         std::isfinite(pass_pre_det.raw_hold_wns) ? pass_pre_det.raw_hold_wns : pass_pre_m.hold_wns;
+    if (gr_attached && !detail::isHoldViolating(pass_pre_raw_hold)) {
+      const float init_cushion_guard_s =
+          detail::initialHoldCushionGuard(initial_raw_setup_wns, opts.setup_margin_s);
+      wave.post_gr_setup_guard_s = std::max(wave.post_gr_setup_guard_s, init_cushion_guard_s);
+    }
     const uint32_t pass_pre_net_slots = dv.numNetSlots();
     const uint32_t pass_buf_start = res.inserted_buffers;
     const uint32_t pass_shared_start = res.shared_insertions;
     const uint32_t pass_upstream_start = res.upstream_isolated;
     const uint32_t pass_tradeoff_start = res.tradeoff_insertions;
     const auto pass_pre_ep_buf_count = ep_buf_count;
-    const uint32_t pass_buf_limit =
-        (opts.max_buffers_per_pass > 0)
-            ? std::min(eff_max_bufs, pass_buf_start + opts.max_buffers_per_pass)
-            : eff_max_bufs;
+    const uint32_t pass_buf_limit = wave.retry_buf_cap > 0u
+                                        ? std::min(eff_max_bufs, pass_buf_start + wave.retry_buf_cap)
+                                        : eff_max_bufs;
     std::unordered_set<ieco::PinId> quarantined_pins;
     std::unordered_set<ieco::NetId> quarantined_shared_nets;
     std::unordered_set<ieco::NetId> pass_dirty_gr_nets;
@@ -1367,7 +1837,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       pass_pre_ep_hold.reserve(init_eps.size());
       for (ieco::PinId pid : init_eps) {
         if (!dv.isPinAlive(pid)) continue;
-        const float hslk = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float hslk = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (!std::isfinite(hslk)) continue;
         pass_pre_ep_hold.emplace(pid, hslk);
         if (enable_pass_skew_boost &&
@@ -1424,7 +1894,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       for (ieco::PinId pid : all_eps) {
         if (!dv.isPinAlive(pid)) continue;
         if (ep_buf_count[pid] >= kMaxBufsPerEndpoint || quarantined_pins.count(pid)) continue;
-        const float hslk = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float hslk = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (!std::isfinite(hslk)) continue;
         if (check_neg_hold && detail::isHoldViolating(hslk)) {
           has_active_neg_hold = true;
@@ -1465,9 +1935,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
 
       const float base_tight_setup_thresh =
           std::max(opts.setup_margin_s, 0.0f) + 1.15f * min_tier_late_d + 15e-12f +
-          post_gr_setup_guard_s;
+          wave.post_gr_setup_guard_s;
       const float tight_extra_margin =
-          1.15f * min_tier_late_d + 15e-12f + post_gr_setup_guard_s;
+          1.15f * min_tier_late_d + 15e-12f + wave.post_gr_setup_guard_s;
       auto tightSetupThreshForPin = [&](float pin_setup_s) -> float {
         return detail::holdCushionPinSetupFloor(base_tight_setup_thresh, pin_setup_s,
                                                 initial_raw_setup_wns, initial_raw_r2r_wns,
@@ -1485,14 +1955,13 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                        std::vector<ieco::PinId>& out_cut) -> bool {
         if (depth > opts.max_upstream_hops || out_cut.size() >= max_cut) return false;
         const ieco::NetId net = dv.pinNet(cur_load);
-        if (net == ieco::kInvalidId || !dv.isNetAlive(net) || dv.isClockNet(net) ||
-            tv.isClockNet(net) || tv.isClockPin(cur_load)) {
+        ieco::PinId drv = ieco::kInvalidId;
+        if (!isSafeHoldBufferNet(dv, tv, net, &drv) || dv.pinIsIoPort(drv) ||
+            !isSafeHoldBufferSink(dv, tv, net, cur_load)) {
           return false;
         }
         if (opts.respect_dont_touch && dv.isDontTouchNet(net)) return false;
 
-        const ieco::PinId drv = dv.netDriverPin(net);
-        if (drv == ieco::kInvalidId || !dv.isPinAlive(drv) || dv.pinIsIoPort(drv)) return false;
         const auto npins = dv.netPins(net);
         const size_t load_cnt = npins.size() > 0 ? (npins.size() - 1) : 0;
         if (load_cnt == 0 || load_cnt > 4u) return false;
@@ -1523,8 +1992,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
 
         for (ieco::PinId in_p : viol_inputs) {
           const ieco::NetId in_net = dv.pinNet(in_p);
-          if (in_net == ieco::kInvalidId || !dv.isNetAlive(in_net) || dv.isClockNet(in_net) ||
-              tv.isClockNet(in_net) || tv.isClockPin(in_p) ||
+          if (!isSafeHoldBufferNet(dv, tv, in_net) ||
+              !isSafeHoldBufferSink(dv, tv, in_net, in_p) ||
               (opts.respect_dont_touch && dv.isDontTouchNet(in_net))) {
             return false;
           }
@@ -1577,8 +2046,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             ep_target_map.count(ep) ? ep_target_map.at(ep) : eff_hold_target;
         const float hslk = deficit_neg + ep_tgt;
         const ieco::NetId ep_net = dv.pinNet(ep);
-        if (ep_net == ieco::kInvalidId || !dv.isNetAlive(ep_net) || dv.isClockNet(ep_net) ||
-            tv.isClockNet(ep_net) || tv.isClockPin(ep)) {
+        if (!isSafeHoldBufferNet(dv, tv, ep_net) || !isSafeHoldBufferSink(dv, tv, ep_net, ep)) {
           continue;
         }
         if (opts.respect_dont_touch && dv.isDontTouchNet(ep_net)) continue;
@@ -1591,14 +2059,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             continue;
           }
         }
-        bool has_inout = false;
-        for (ieco::PinId np : dv.netPins(ep_net)) {
-          if (dv.isPinAlive(np) && dv.pinDir(np) == ieco::PinDir::kInout) {
-            has_inout = true;
-            break;
-          }
-        }
-        if (has_inout) continue;
         if (!seen_targets.insert(ep).second) continue;
 
         const float ep_setup = tv.pinWorstSlack(ep, ieco::CornerMode::kLate);
@@ -1633,9 +2093,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         // Fallback: if setup slack still allows finest tier without violating setup_margin_s
         // (preserving positive reserve in cushion-only mode), keep in Zone-1 with finest tier.
         const float fallback_setup_thresh = detail::holdCushionPinSetupFloor(
-            opts.setup_margin_s + min_tier_late_d * 0.85f + post_gr_setup_guard_s, ep_setup,
+            opts.setup_margin_s + min_tier_late_d * 0.85f + wave.post_gr_setup_guard_s, ep_setup,
             initial_raw_setup_wns, initial_raw_r2r_wns, !has_active_neg_hold,
-            min_tier_late_d + 5e-12f + post_gr_setup_guard_s, physical_r2r_allow);
+            min_tier_late_d + 5e-12f + wave.post_gr_setup_guard_s, physical_r2r_allow);
         if (ep_setup >= fallback_setup_thresh) {
           auto& vec = zone1_by_net[ep_net];
           if (vec.empty()) zone1_net_order.push_back(ep_net);
@@ -1723,7 +2183,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       //      and covers k >= 2 hold-violating endpoints with ONE shared buffer instead of k leaf buffers!
       std::vector<HoldPlan> plans;
       std::unordered_set<ieco::PinId> covered_by_shared_cut;
-      if (opts.enable_shared_upstream_cut && zone1_net_order.size() >= 2u) {
+      if (opts.enable_shared_upstream_cut &&
+          !(wave.post_gr_setup_retries >= 2u && !has_active_neg_hold) &&
+          zone1_net_order.size() >= 2u) {
         std::unordered_map<ieco::NetId, std::vector<ieco::PinId>> cand_net_eps;
         std::unordered_map<ieco::NetId, std::vector<ieco::PinId>> cand_net_sinks;
         std::unordered_map<ieco::NetId, uint8_t> net_checked_ok;
@@ -1732,11 +2194,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           auto it = net_checked_ok.find(nid);
           if (it != net_checked_ok.end()) return it->second != 0;
           bool ok = false;
-          if (nid != ieco::kInvalidId && !quarantined_shared_nets.count(nid) &&
-              dv.isNetAlive(nid) && !dv.isClockNet(nid) &&
-              !tv.isClockNet(nid) && !(opts.respect_dont_touch && dv.isDontTouchNet(nid))) {
-            const ieco::PinId drv = dv.netDriverPin(nid);
-            if (drv != ieco::kInvalidId && dv.isPinAlive(drv) && !dv.pinIsIoPort(drv)) {
+          ieco::PinId drv = ieco::kInvalidId;
+          if (!quarantined_shared_nets.count(nid) && isSafeHoldBufferNet(dv, tv, nid, &drv) &&
+              !(opts.respect_dont_touch && dv.isDontTouchNet(nid))) {
+            if (!dv.pinIsIoPort(drv)) {
               const ieco::InstId di = dv.pinInst(drv);
               const bool drv_ok = (di != ieco::kInvalidId && dv.isInstAlive(di) &&
                                    !dv.isInstProtected(di) &&
@@ -1755,8 +2216,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 for (ieco::PinId p : npins) {
                   if (!ok) break;
                   if (p == drv || !dv.isPinAlive(p)) continue;
-                  if (dv.pinDir(p) == ieco::PinDir::kInout || dv.pinIsIoPort(p) ||
-                      tv.isClockPin(p) || quarantined_pins.count(p)) {
+                  if (dv.pinIsIoPort(p) || dv.pinDir(p) != ieco::PinDir::kInput ||
+                      tv.isPinThreeState(p) || tv.isClockPin(p) || quarantined_pins.count(p)) {
                     ok = false;
                     break;
                   }
@@ -1998,7 +2459,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         for (auto& tp : tradeoff_plans) {
           if (added_tradeoff >= rem_tradeoff_cap) break;
           if (!tp.fixes_wns_cliff && rem_tns_need <= 0.0) continue;
-          const float hslk = tv.pinWorstSlack(tp.loads.front(), ieco::CornerMode::kEarly);
+          const float hslk = tp.loadHoldSlack(tv, tp.loads.front());
           if (!detail::isHoldViolating(hslk)) continue;
           const double est_fix =
               trade_bc ? std::min(static_cast<double>(-hslk),
@@ -2038,9 +2499,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         const bool is_plan_cushion_only =
             !plan.is_tradeoff && !detail::isHoldViolating(load_hold_before);
         const float plan_setup_floor = detail::holdCushionPinSetupFloor(
-            opts.setup_margin_s + post_gr_setup_guard_s, load_setup_before,
+            opts.setup_margin_s + wave.post_gr_setup_guard_s, load_setup_before,
             initial_raw_setup_wns, initial_raw_r2r_wns, is_plan_cushion_only,
-            4.0e-12f + post_gr_setup_guard_s, physical_r2r_allow);
+            4.0e-12f + wave.post_gr_setup_guard_s, physical_r2r_allow);
         const float avail_s = std::isfinite(load_setup_before)
                                   ? (load_setup_before - plan_setup_floor)
                                   : std::numeric_limits<float>::infinity();
@@ -2065,6 +2526,24 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         }
         if (!std::isfinite(min_slew)) min_slew = load_slew_before;
         if (min_cap <= 0.0f) min_cap = total_load_cap;
+        // A shared buffer may inherit the whole wire tree, but not the pin
+        // capacitance of siblings left on the parent net.
+        float late_load_cap = total_load_cap;
+        if (live_loads.size() > 1u) {
+          const float net_cap = tv.netTotalCap(plan.net, ieco::CornerMode::kLate);
+          if (std::isfinite(net_cap) && net_cap > 0.0f) {
+            const auto drv = dv.netDriverPin(plan.net);
+            float unmoved_pin_cap = 0.0f;
+            for (const auto pin : dv.netPins(plan.net)) {
+              if (pin == drv || !dv.isPinAlive(pin) || load_set.count(pin)) continue;
+              const float rise = tv.pinInputCap(pin, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+              const float fall = tv.pinInputCap(pin, ieco::CornerMode::kLate, ieco::RiseFall::kFall);
+              unmoved_pin_cap += std::max(std::isfinite(rise) ? rise : 0.0f,
+                                          std::isfinite(fall) ? fall : 0.0f);
+            }
+            late_load_cap = std::max(total_load_cap, std::max(0.0f, net_cap - unmoved_pin_cap));
+          }
+        }
         std::vector<TierCand> sufficient;
         std::vector<TierCand> partial;
         for (size_t t = plan.start_tier_idx; t < res.hold_tiers.size(); ++t) {
@@ -2081,7 +2560,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           const float d_early =
               evalBufferDelayForLoad(tv, *bc, min_cap, min_slew, ieco::CornerMode::kEarly);
           const float d_late =
-              evalBufferDelayForLoad(tv, *bc, total_load_cap, load_slew_before, ieco::CornerMode::kLate);
+              evalBufferDelayForLoad(tv, *bc, late_load_cap, load_slew_before, ieco::CornerMode::kLate);
           if (!opts.allow_setup_violations && std::isfinite(avail_s) &&
               (1.12f * d_late + 4.0e-12f > avail_s)) {
             continue;
@@ -2123,10 +2602,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         for (const auto& tc : partial) pushUniq(tc.mid);
         if (trade_bc &&
             siblingSafeForBuf(plan.net, load_set, trade_bc, total_load_cap, cur_g_setup)) {
-          const float td_late = evalBufferDelayForLoad(tv, *trade_bc, total_load_cap,
+          const float td_late = evalBufferDelayForLoad(tv, *trade_bc, late_load_cap,
                                                        load_slew_before, ieco::CornerMode::kLate);
           if (opts.allow_setup_violations || !std::isfinite(avail_s) ||
-              (0.75f * td_late <= avail_s)) {
+              (is_plan_cushion_only ? td_late + 4.0e-12f <= avail_s : 0.75f * td_late <= avail_s)) {
             pushUniq(trade_buf);
           }
         }
@@ -2224,7 +2703,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
               pp.per_load_before.reserve(live.size());
               for (ieco::PinId lp : live) {
                 const float lsi = tv.pinWorstSlack(lp, ieco::CornerMode::kLate);
-                lh_before = std::min(lh_before, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+                lh_before = std::min(lh_before, pp.plan->loadHoldSlack(tv, lp));
                 const float slw =
                     std::max(tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                              tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
@@ -2261,7 +2740,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
             std::vector<ieco::NetId> created_nets;
             const int64_t small_disp_thresh =
                 static_cast<int64_t>(std::max(1, dv.siteWidthDbu())) * 2;
-            const bool gr_attached = session.routing().isAttached();
             const bool prop_clk = tv.isPropagatedClock();
 
             auto snapshotNetOnce = [&](ieco::NetId nid) {
@@ -2334,6 +2812,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 ieco::PointDbu place_loc = pp.desired_loc;
                 bool site_ok = true;
                 const bool is_neg_hold_plan = detail::isHoldViolating(pp.load_hold_before);
+                const bool is_mandatory_safety_plan =
+                    !is_neg_hold_plan && safety_floor > 0.0f && pp.load_hold_before < safety_floor &&
+                    cur_util < opts.positive_margin_max_utilization;
+                const double eff_cushion_dens_cap = is_mandatory_safety_plan ? 0.96 : 0.92;
                 const bool has_fixed_load = std::any_of(
                     pp.live_loads.begin(), pp.live_loads.end(), [&](ieco::PinId lp) {
                       if (!dv.isPinAlive(lp)) return false;
@@ -2343,14 +2825,18 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                              (dv.isInstFixed(li) || dv.isInstProtected(li));
                     });
                 int64_t eff_buf_disp_dbu = detail::computeEffectiveHoldBufDispDbu(
-                    is_neg_hold_plan, has_fixed_load, cur_util, max_buf_disp_dbu, row_h);
+                    is_neg_hold_plan, has_fixed_load, cur_util, max_buf_disp_dbu, row_h,
+                    /*halo_anchor_dist_dbu=*/0, is_mandatory_safety_plan);
                 ieco::PointDbu cushion_anchor_loc = pp.desired_loc;
+                const bool retry_clamp_nb = !is_neg_hold_plan && wave.post_gr_setup_retries >= 2u;
                 const int64_t eff_neighbor_disp_dbu =
                     is_neg_hold_plan
                         ? ((cur_util >= 0.92)
                                ? std::max<int64_t>(max_neighbor_disp_dbu, static_cast<int64_t>(24) * row_h)
                                : max_neighbor_disp_dbu)
-                        : std::min<int64_t>(max_neighbor_disp_dbu, static_cast<int64_t>(2) * row_h);
+                        : std::min<int64_t>(
+                              max_neighbor_disp_dbu,
+                              (is_mandatory_safety_plan && !retry_clamp_nb ? 4LL : 2LL) * row_h);
                 if (abacus && abacus->active()) {
                   const int32_t bw = dv.masterSize(buf_mid).w;
                   auto site_dist = [&](ieco::PointDbu loc) -> int64_t {
@@ -2358,7 +2844,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                            std::abs(int64_t(loc.y) - pp.desired_loc.y);
                   };
                   if (!is_neg_hold_plan) {
-                    // Optional positive-margin hold cushion buffering is strictly gated
+                    // Positive-margin hold buffering is gated
                     // by local free physical site availability & zero local GR congestion.
                     // For recessed fixed macro / IO-pad loads whose pins sit inside a blockage
                     // halo (> 4 rows from the nearest legal stdcell row), bias the search seed
@@ -2390,6 +2876,14 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     if (!has_fixed_load) {
                       feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
                                                      std::max(row_h * 4, bw * 4), 0.92);
+                      if (is_mandatory_safety_plan && !feas.place_buf_ok) {
+                        feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
+                                                       std::max(row_h * 8, bw * 6), 0.95);
+                      }
+                      if (is_mandatory_safety_plan && !feas.place_buf_ok) {
+                        feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
+                                                       std::max(row_h * 16, bw * 10), 0.96);
+                      }
                     } else {
                       static constexpr double kFixedDensTiers[3] = {0.60, 0.80, 0.92};
                       const int32_t rad_tiers[4] = {
@@ -2417,7 +2911,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                       cushion_anchor_loc = place_loc;
                       eff_buf_disp_dbu = detail::computeEffectiveHoldBufDispDbu(
                           /*is_neg_hold_plan=*/false, /*has_fixed_load=*/true, cur_util,
-                          max_buf_disp_dbu, row_h, raw_dist);
+                          max_buf_disp_dbu, row_h, raw_dist, is_mandatory_safety_plan);
                     }
                     const int64_t anchor_dist =
                         std::abs(int64_t(place_loc.x) - cushion_anchor_loc.x) +
@@ -2428,7 +2922,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     site_ok = (raw_dist <= eff_buf_disp_dbu) &&
                               detail::holdCushionLocalSiteAllowed(
                                   /*is_neg_hold_plan=*/false, feas.place_buf_ok, feas.local_density,
-                                  loc_ovf, anchor_dist, /*max_neighbor_disp_dbu=*/0, row_h, 0.92);
+                                  loc_ovf, anchor_dist, /*max_neighbor_disp_dbu=*/0, row_h,
+                                  eff_cushion_dens_cap, is_mandatory_safety_plan);
                   } else {
                     const double tier3_dens = (cur_util >= 0.90) ? 0.975 : 0.95;
                     auto feas = abacus->queryBufferSite(pp.desired_loc.x, pp.desired_loc.y, bw,
@@ -2560,6 +3055,15 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     pp.plan->is_upstream ? "hold_up_buf"
                                          : (pp.plan->is_tradeoff ? "hold_tr_buf" : "hold_buf");
                 bopts.net_name_prefix = "hold_net";
+                // Earlier edits in this batch may have changed the net or moved a load.
+                if (!isSafeHoldBufferNet(dv, tv, pp.plan->net) ||
+                    !std::all_of(pp.live_loads.begin(), pp.live_loads.end(), [&](ieco::PinId lp) {
+                      return isSafeHoldBufferSink(dv, tv, pp.plan->net, lp);
+                    })) {
+                  if (abacus && abacus->active()) abacus->rollbackTx();
+                  item_tx.rollback();
+                  continue;
+                }
                 const auto ins = dv.insertBuffer(pp.plan->net, pp.live_loads, buf_mid, bopts);
                 if (!ins.ok()) {
                   if (abacus && abacus->active()) abacus->rollbackTx();
@@ -2606,12 +3110,18 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                    static_cast<int64_t>(cushion_anchor_loc.x)) +
                           std::abs(static_cast<int64_t>(buf_loc.y) -
                                    static_cast<int64_t>(cushion_anchor_loc.y));
-                      const bool cushion_anchor_oob =
-                          !is_neg_hold_plan && has_fixed_load &&
-                          (anchor_disp > static_cast<int64_t>(4) * row_h);
-                      if (max_move_dbu > eff_neighbor_disp_dbu || buf_disp > eff_buf_disp_dbu ||
-                          cushion_anchor_oob) {
+                      if (max_move_dbu > eff_neighbor_disp_dbu || buf_disp > eff_buf_disp_dbu) {
                         disp_ok = false;
+                      } else if (!is_neg_hold_plan && buf_loc != place_loc) {
+                        // Abacus may have shifted the buffer away from its approved site.
+                        const int width = std::max(dv.siteWidthDbu(), dv.masterSize(buf_mid).w);
+                        const double density = abacus->localDensityAt(
+                            buf_loc.x, buf_loc.y, std::max(3 * row_h, 4 * width), 2);
+                        const float overflow =
+                            gr_attached ? session.routing().congestionOverflowAt(buf_loc) : 0.0f;
+                        disp_ok = detail::holdCushionLocalSiteAllowed(
+                            false, true, density, overflow, anchor_disp, max_move_dbu, row_h,
+                            eff_cushion_dens_cap, is_mandatory_safety_plan);
                       }
                     }
                   }
@@ -2804,7 +3314,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                             ? detail::computePostGrPassR2rTol(initial_raw_r2r_wns, r2r_guard_tol)
                             : r2r_guard_tol;
                     const float cushion_raw_floor = detail::holdCushionProtectedSetupFloor(
-                        opts.setup_margin_s, initial_raw_setup_wns);
+                        opts.setup_margin_s + wave.post_gr_setup_guard_s, initial_raw_setup_wns);
                     const bool cushion_raw_reg =
                         is_cushion_batch && (initial_raw_setup_wns > 0.0f) &&
                         std::isfinite(m_after_det.raw_setup_wns) &&
@@ -2869,7 +3379,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                       per_load_setup_bad = true;
                     } else if (!opts.allow_setup_violations && !rec.pp.plan->is_tradeoff &&
                                std::isfinite(ls_after_i) && std::isfinite(ls_before_i)) {
-                      if (ls_after_i < opts.setup_margin_s &&
+                      if (ls_after_i < opts.setup_margin_s + wave.post_gr_setup_guard_s &&
                           ls_after_i < ls_before_i - global_wns_tol) {
                         per_load_setup_bad = true;
                       } else if (has_r2r_setup_guard && !has_pos_initial_r2r &&
@@ -2880,7 +3390,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                       }
                     }
                     load_hold_after =
-                        std::min(load_hold_after, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+                        std::min(load_hold_after, rec.pp.plan->loadHoldSlack(tv, lp));
                   }
                   if (item_slew_bad) {
                     any_slew_regressed = true;
@@ -2916,7 +3426,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                   bool saw_worsened_sibling = false;
                   for (ieco::PinId ep : all_eps) {
                     if (!dv.isPinAlive(ep)) continue;
-                    const float h_ep = tv.pinWorstSlack(ep, ieco::CornerMode::kEarly);
+                    const float h_ep = tv.endpointWorstSlack(ep, ieco::CornerMode::kEarly);
                     if (!std::isfinite(h_ep) || h_ep >= global_hold_before - 1.5e-12f) continue;
                     bool on_affected_sibling = false;
                     if (!quarantined_pins.count(ep) && ep_buf_count[ep] < kMaxBufsPerEndpoint) {
@@ -3185,8 +3695,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
           for (ieco::PinId lp : live_loads) {
             load_setup_before =
                 std::min(load_setup_before, tv.pinWorstSlack(lp, ieco::CornerMode::kLate));
-            load_hold_before =
-                std::min(load_hold_before, tv.pinWorstSlack(lp, ieco::CornerMode::kEarly));
+            load_hold_before = std::min(load_hold_before, plan.loadHoldSlack(tv, lp));
             const float slw =
                 std::max(tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
                          tv.pinSlew(lp, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
@@ -3235,10 +3744,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     }
 
     dv.reconnectSupplies();
-    const bool has_gr = session.routing().isAttached();
     ieco::RouteSnapshot pass_route_snap;
     std::vector<ieco::NetId> pass_snap_nets;
-    if (has_gr) {
+    if (gr_attached) {
       // The router can see additional incident nets from moves or resizing.
       // Snapshot and refresh the entire pending set, including clock branches.
       parasitics.setRoutingView(&session.routing());
@@ -3382,7 +3890,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         }
         if (!upgraded_nets.empty()) {
           dv.reconnectSupplies();
-          if (has_gr) {
+          if (gr_attached) {
             for (ieco::NetId nid : upgraded_nets) {
               if (dv.isNetAlive(nid)) session.routing().markDirtyNet(nid);
             }
@@ -3433,7 +3941,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         pass_inserted && std::isfinite(pass_pre_m.hold_wns) && std::isfinite(m_cur.hold_wns) &&
         (m_cur.hold_wns < pass_pre_m.hold_wns - 2.0e-12f);
     if (pass_setup_oob || pass_hold_reg) {
-      std::clog << "[iECO-HOLD] ROLLBACK pass " << (pass + 1)
+      std::clog << "[iECO-HOLD] ROLLBACK pass " << (pass_idx + 1u)
                 << " after GR refresh: setup_wns=" << (pass_pre_m.setup_wns * 1e12f) << "->"
                 << (m_cur.setup_wns * 1e12f) << "ps hold_wns=" << (pass_pre_m.hold_wns * 1e12f)
                 << "->" << (m_cur.hold_wns * 1e12f) << "ps\n";
@@ -3447,7 +3955,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       }
       if (abacus && abacus->active()) abacus->rollbackTx();
       pass_tx.rollback();
-      if (has_gr) {
+      if (gr_attached) {
         std::vector<ieco::NetId> gr_restored;
         if (!pass_snap_nets.empty()) {
           if (!session.routing().restoreRoutes(pass_route_snap, &gr_restored)) {
@@ -3477,19 +3985,21 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
       // setup detour overshoot, raise the internal setup headroom guard and retry instead of
       // discarding 100% of safe hold buffers!
       if (pass_setup_oob && !pass_hold_reg && rolled_bufs > 8u &&
-          post_gr_setup_retries < kMaxPostGrSetupRetries) {
-        ++post_gr_setup_retries;
-        const float step_s = std::clamp(setup_overshoot_s * 1.25f + 5.0e-12f, 15.0e-12f, 60.0e-12f);
-        post_gr_setup_guard_s += step_s;
+          wave.canRetrySetup(attempt, opts.max_passes)) {
+        wave = wave.afterSetupRollback(setup_overshoot_s, rolled_bufs, opts.max_buffers_per_pass);
+        std::clog << "[iECO-HOLD] retry pass " << (pass_idx + 1u)
+                  << " setup_guard=" << (wave.post_gr_setup_guard_s * 1e12f)
+                  << "ps retry_buf_cap=" << wave.retry_buf_cap << "\n";
         continue;
       }
       break;
     }
-    if (has_gr && pass_inserted && !pass_snap_nets.empty()) {
+    if (gr_attached && pass_inserted && !pass_snap_nets.empty()) {
       session.routing().releaseSnapshot(pass_route_snap);
     }
     if (abacus && abacus->active()) abacus->commitTx();
     pass_tx.commit();
+    wave = wave.afterCommit(opts.max_buffers_per_pass);
 
     // After 3D GR refresh, re-check cumulative setup floor: if the real 3D wire detour has
     // already consumed the tradeoff WNS or TNS allowance, freeze tradeoff buffering on remaining passes!
@@ -3523,7 +4033,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         }
         const float ep_tgt =
             pass_stop_target + epSkewBoost(pid, /*neg_hold_mode=*/false, post_pass_util);
-        const float post_h = tv.pinWorstSlack(pid, ieco::CornerMode::kEarly);
+        const float post_h = tv.endpointWorstSlack(pid, ieco::CornerMode::kEarly);
         if (std::isfinite(post_h) && post_h < ep_tgt) {
           post_cushion_prog.cushion_tns_s += static_cast<double>(ep_tgt - post_h);
           ++post_cushion_prog.deficient_eps;
@@ -3544,10 +4054,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
         tns_stalled &&
         (cur_raw_hold >= -1e-12f || quarantined_pins.empty() || pass_bufs >= 350u);
     const bool cushion_hold_plateau = detail::isHoldCushionPlateau(
-        pass, pass_pre_m.hold_wns, pass_bufs, pre_cushion_prog, post_cushion_prog);
+        pass_idx, pass_pre_m.hold_wns, pass_bufs, pre_cushion_prog, post_cushion_prog);
     const bool pass_plateau = neg_hold_plateau || cushion_hold_plateau;
     if (pass_plateau) {
-      std::clog << "[iECO-HOLD] plateau stop after pass " << (pass + 1)
+      std::clog << "[iECO-HOLD] plateau stop after pass " << (pass_idx + 1u)
                 << " (bufs=" << pass_bufs
                 << " hold_wns=" << (pass_pre_m.hold_wns * 1e12f) << "->"
                 << (m_cur.hold_wns * 1e12f) << "ps"

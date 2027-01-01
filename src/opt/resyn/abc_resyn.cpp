@@ -16,6 +16,7 @@
 #include "ecc_placeopt/analysis/utilization_util.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/candidates/vt_groups.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
 #include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
@@ -31,7 +32,7 @@ bool isDiagnosticComplexMaster(const ieco::DesignView& design,
                                const ieco::TimingView& timing,
                                ieco::MasterId mid) {
   if (!design.isMasterCore(mid) || timing.isMasterSequential(mid) ||
-      timing.isMasterClockGating(mid)) {
+      timing.isMasterClockGating(mid) || timing.isMasterMacro(mid)) {
     return false;
   }
   const auto terms = design.masterTermNames(mid);
@@ -282,7 +283,8 @@ AbcResynResult runAbcResyn(analysis::LocalConeEvaluator& eval,
       if (!design.isPinAlive(*it)) continue;
       const ieco::InstId inst = design.pinInst(*it);
       if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstProtected(inst) ||
-          design.isInstSequential(inst) || consumed_insts.count(inst) ||
+          design.isInstSequential(inst) || timing.isMasterMacro(design.instMaster(inst)) ||
+          consumed_insts.count(inst) ||
           abc_bridge::isProtectedHfnRepeater(design, timing, inst)) {
         continue;
       }
@@ -543,6 +545,7 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
           // Also step past single-fanout endpoint DRV repeaters (`rd_buf*`/`vg_buf*`) so
           // the cone seed is always a real logic gate feeding the endpoint.
           const ieco::MasterId mid = design.instMaster(inst);
+          if (timing.isMasterMacro(mid)) continue;
           const std::string_view iname = design.instName(inst);
           if ((timing.isMasterBuffer(mid) || timing.isMasterInverter(mid)) &&
               (iname.rfind("rd_buf", 0) == 0 || iname.rfind("vg_buf", 0) == 0)) {
@@ -908,13 +911,6 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
                                                      active_cone.pi_nets.end());
     const std::unordered_set<ieco::NetId> po_net_set(active_cone.po_nets.begin(),
                                                      active_cone.po_nets.end());
-    auto netHasIoPort = [&](ieco::NetId nid) {
-      for (ieco::PinId np : design.netPins(nid)) {
-        if (design.isPinAlive(np) && design.pinIsIoPort(np)) return true;
-      }
-      return false;
-    };
-
     uint32_t bufs_attempted = 0;
     uint32_t bufs_removed = 0;
     uint32_t bufs_failed = 0;
@@ -929,50 +925,22 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
         ++po_bufs_retained;
         continue;
       }
-      ieco::PinId in_pin = ieco::kInvalidId;
-      ieco::PinId out_pin = ieco::kInvalidId;
-      uint32_t in_cnt = 0u;
-      uint32_t out_cnt = 0u;
-      bool bad_pin = false;
-      for (ieco::PinId p : design.instPins(ci)) {
-        if (!design.isPinAlive(p)) continue;
-        const auto dir = design.pinDir(p);
-        if (dir == ieco::PinDir::kInput) {
-          in_pin = p;
-          ++in_cnt;
-        } else if (dir == ieco::PinDir::kOutput) {
-          out_pin = p;
-          ++out_cnt;
-        } else {
-          bad_pin = true;
-          break;
-        }
-      }
-      if (bad_pin || in_cnt != 1u || out_cnt != 1u || in_pin == ieco::kInvalidId ||
-          out_pin == ieco::kInvalidId) {
-        continue;
-      }
-      const ieco::NetId in_net = design.pinNet(in_pin);
-      const ieco::NetId out_net = design.pinNet(out_pin);
-      if (in_net == ieco::kInvalidId || out_net == ieco::kInvalidId || in_net == out_net) {
+      ieco::PinId in_drv;
+      ieco::NetId in_net, out_net;
+      if (!detail::canSafelyRemoveRepeater(design, timing, ci, in_net, out_net, &in_drv,
+                                           /*skip_io_connected=*/true)) {
+        ++po_bufs_retained;
         continue;
       }
       const bool is_iface_in = (pi_net_set.count(in_net) > 0u || po_net_set.count(in_net) > 0u);
       const bool is_iface_out = (po_net_set.count(out_net) > 0u || pi_net_set.count(out_net) > 0u);
-      if (is_iface_in || is_iface_out) {
+      if (is_iface_in || is_iface_out ||
+          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, in_net) ||
+          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net)) {
         ++po_bufs_retained;
         continue;
       }
-      if (abc_bridge::isProtectedOrClockOrTristateNet(design, timing, in_net) ||
-          abc_bridge::isProtectedOrClockOrTristateNet(design, timing, out_net) ||
-          netHasIoPort(in_net) || netHasIoPort(out_net)) {
-        ++po_bufs_retained;
-        continue;
-      }
-      if (abc_bridge::countNetDrivers(design, in_net) != 1u ||
-          abc_bridge::countNetDrivers(design, out_net) != 1u) {
-        continue;
-      }
+      const auto out_pin = design.netDriverPin(out_net);
       size_t out_sinks = 0u;
       for (ieco::PinId np : design.netPins(out_net)) {
         if (np != out_pin && design.isPinAlive(np)) ++out_sinks;
@@ -981,24 +949,21 @@ AbcResynResult runWholeConeParetoResyn(ieco::EcoSession& session,
         continue;
       }
       // Electrical fanout/cap guard on upstream driver before folding the buffer.
-      const ieco::PinId in_drv = design.netDriverPin(in_net);
-      if (in_drv != ieco::kInvalidId && design.isPinAlive(in_drv)) {
-        size_t in_sinks = 0u;
-        for (ieco::PinId np : design.netPins(in_net)) {
-          if (np != in_drv && np != in_pin && design.isPinAlive(np)) ++in_sinks;
-        }
-        const float max_fo = timing.pinMaxFanoutLimit(in_drv);
-        if (std::isfinite(max_fo) && max_fo > 0.0f &&
-            static_cast<float>(in_sinks + out_sinks) > max_fo) {
+      size_t in_sinks = 0u;
+      for (ieco::PinId np : design.netPins(in_net)) {
+        if (design.isPinAlive(np) && np != in_drv && design.pinInst(np) != ci) ++in_sinks;
+      }
+      const float max_fo = timing.pinMaxFanoutLimit(in_drv);
+      if (std::isfinite(max_fo) && max_fo > 0.0f &&
+          static_cast<float>(in_sinks + out_sinks) > max_fo) {
+        continue;
+      }
+      const float max_cap = timing.pinMaxCapLimit(in_drv);
+      if (std::isfinite(max_cap) && max_cap > 0.0f) {
+        const float c_in = timing.netTotalCap(in_net, ieco::CornerMode::kLate);
+        const float c_out = timing.netTotalCap(out_net, ieco::CornerMode::kLate);
+        if (std::isfinite(c_in) && std::isfinite(c_out) && (c_in + c_out) > max_cap) {
           continue;
-        }
-        const float max_cap = timing.pinMaxCapLimit(in_drv);
-        if (std::isfinite(max_cap) && max_cap > 0.0f) {
-          const float c_in = timing.netTotalCap(in_net, ieco::CornerMode::kLate);
-          const float c_out = timing.netTotalCap(out_net, ieco::CornerMode::kLate);
-          if (std::isfinite(c_in) && std::isfinite(c_out) && (c_in + c_out) > max_cap) {
-            continue;
-          }
         }
       }
       ++bufs_attempted;

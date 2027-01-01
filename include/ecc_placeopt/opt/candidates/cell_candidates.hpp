@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -46,6 +48,7 @@ struct MasterCandidateInfo {
   DriveKey drive_key{};
   bool is_buffer = false;
   bool is_inverter = false;
+  bool is_three_state = false;
   bool is_delay_cell = false;
   AssociativeOpKind assoc_op = AssociativeOpKind::kNone;
   uint8_t num_inputs = 0;
@@ -106,13 +109,13 @@ class CellCandidates {
   /// All non-delay equivalent masters in the cell family.
   std::vector<ieco::MasterId> equivMasters(ieco::MasterId current) const;
 
-  /// Endpoint sequential (capture FF) candidates sorted by faster VT & lower D-pin cap.
+  /// Up to five capture FF variants covering faster VT, lower D-pin cap and stronger drive.
   std::vector<ieco::MasterId> endpointFfCandidates(ieco::MasterId current,
                                                    const ieco::DesignView& design,
                                                    const ieco::TimingView& timing,
                                                    std::string_view data_term,
                                                    bool zero_displacement_only = false,
-                                                   uint32_t max_results = 8) const;
+                                                   uint32_t max_results = 5) const;
 
   /// Boolean-complement equivalent masters with identical input/output pin names
   /// for Gate+Inverter Fusion (e.g. NAND2+INV -> AND2, AOI21+INV -> AO21).

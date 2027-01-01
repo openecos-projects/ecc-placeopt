@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Regression tests for Post-GR overflow-cliff guards, wire-fraction risk wave
 // guards, bisect budget scaling, and hold-safe wire-risk driver filtering.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "PlaceoptSession.h"
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
@@ -252,6 +255,34 @@ void testPostGrRisk77cGuardAndBudget() {
   }
 }
 
+void testWireSlewRiskAndBreadthFirstRetries() {
+  using ecc_placeopt::opt::detail::isWireDominatedSlewRisk;
+  const float inf = std::numeric_limits<float>::infinity();
+  check(isWireDominatedSlewRisk(0.50f, 0.50f, 0.80f, 0.72f) &&
+            !isWireDominatedSlewRisk(0.49f, 0.50f, 0.80f, 0.72f) &&
+            !isWireDominatedSlewRisk(0.90f, 0.50f, 0.72f, 0.72f) &&
+            !isWireDominatedSlewRisk(inf, 0.50f, 0.80f, 0.72f) &&
+            !isWireDominatedSlewRisk(0.90f, 0.50f, inf, 0.72f) &&
+            !isWireDominatedSlewRisk(0.90f, 0.50f, 0.80f, 0.0f) &&
+            !isWireDominatedSlewRisk(0.90f, 0.50f, 1.10f, 1.0f),
+        "wire risk requires a finite wire-dominated load above an enabled threshold");
+
+  std::vector<ieco::NetId> nets(64);
+  std::iota(nets.begin(), nets.end(), 0u);
+  uint32_t trials = 0;
+  const auto [committed, skipped] = ecc_placeopt::flows::bisectTransactionalNetWave(
+      nets, [&](const auto& subset) {
+        if (trials < 4) {
+          check(subset.size() == 16 && subset.front() == trials * 16,
+                "all initial chunks must run before any retries");
+        }
+        ++trials;
+        return std::none_of(subset.begin(), subset.end(), [](auto n) { return n == 1 || n == 9; });
+      }, 12, 16, 2);
+  check(trials == 12 && committed >= 56 && committed + skipped == nets.size(),
+        "two early culprits must leave at least 56 clean repairs within budget");
+}
+
 void testWireFractionRiskRespectsHoldPrefilter() {
   const fs::path tmp =
       fs::temp_directory_path() / "ecc_test_route_opt_guards_wire_risk_hold";
@@ -484,7 +515,8 @@ set_output_delay 0.1 -clock clk [get_ports out0]
   writeText(cfg_path, std::string("{\"INPUT\":{\"tech_lef_path\":\"") + tech_lef.string() +
                           "\",\"lef_paths\":[\"" + cell_lef.string() + "\"]}}");
 
-  auto runScenario = [&](bool check_hold) {
+  float reference_slew = 0.0f;
+  auto runScenario = [&](bool check_hold, bool slew_only = false) {
     ecc_placeopt_native::resetData();
     check(ecc_placeopt_native::initConfig({cfg_path, "", ""}), "initConfig");
     check(ecc_placeopt_native::initTechLef(tech_lef), "initTechLef");
@@ -529,14 +561,37 @@ set_output_delay 0.1 -clock clk [get_ports out0]
     opts.max_nets_to_edit = 16;
     opts.allow_buffering = true;
     opts.enable_wire_fraction_risk = true;
-    opts.wire_risk_k = 2.5f;
+    opts.wire_risk_k = slew_only ? 1.0f : 2.5f;
     opts.min_wire_fraction = 0.50f;
     opts.check_hold = check_hold;
     // Set hold floor strictly above the driver's early slack to emulate a tight-hold path.
     opts.hold_floor_s = early_slack + 50e-12f;
     opts.max_utilization = 0.95;
 
+    const auto load = dv.findInstPin(dv.findInst("ff_out"), "D");
+    const float slew = std::max(tv.pinSlew(load, ieco::CornerMode::kLate, ieco::RiseFall::kRise),
+                                tv.pinSlew(load, ieco::CornerMode::kLate, ieco::RiseFall::kFall));
+    if (slew_only) {
+      check(std::abs(slew / tv.pinMaxSlewLimit(load) - 0.80f) < 0.001f &&
+                tv.pinInputCap(load, ieco::CornerMode::kLate) < raw_cap * 0.5f,
+            "fixture must have 80% load slew and majority wire capacitance");
+      opts.enable_driver_after_buffer = false;
+      opts.wire_slew_risk_ratio = 0.0f;
+      const auto control = ecc_placeopt::opt::runRepairDesign(session, est, scale, nullptr, opts);
+      check(!control.inserted_buffers && !control.resized_drivers,
+            "cap and raw slew must pass without the wire slew trigger");
+      opts.wire_slew_risk_ratio = 0.72f;
+    } else {
+      reference_slew = slew;
+    }
     const auto res = ecc_placeopt::opt::runRepairDesign(session, est, scale, nullptr, opts);
+    if (slew_only) {
+      const auto output = dv.netDriverPin(dv.pinNet(load));
+      check(dv.pinNet(load) != n_long && dv.isPinAlive(output) &&
+                dv.pinLocation(output).x > dv.pinLocation(drv_pin).x &&
+                dv.pinLocation(output).x < dv.pinLocation(load).x,
+            "the repeater must split the long wire between the driver and load");
+    }
     const bool master_unchanged = (dv.instMaster(u_drv) == orig_mid);
     session.flushAllAndDetach();
     return std::pair<ecc_placeopt::opt::RepairDesignResult, bool>{res, master_unchanged};
@@ -560,6 +615,17 @@ set_output_delay 0.1 -clock clk [get_ports out0]
         "wire-risk pass with check_hold=true must still insert hold-safe repeater buffer (resz=" +
             std::to_string(res_with_hold.resized_drivers) +
             " bufs=" + std::to_string(res_with_hold.inserted_buffers) + ")");
+
+  // Set only the sink limit from the measured slew so driver sizing and
+  // ordinary cap repair cannot account for the new repeater.
+  check(reference_slew > 0 && std::isfinite(reference_slew), "missing reference slew");
+  auto lib = makeLib("wire_risk_slow", 1.0);
+  lib.insert(lib.find("direction : input", lib.find("pin(D)")),
+             "max_transition : " + std::to_string(reference_slew * 1e9 / 0.80) + "; ");
+  writeText(slow_lib, lib);
+  const auto [slew_risk, unchanged] = runScenario(true, true);
+  check(unchanged && slew_risk.resized_drivers == 0 && slew_risk.inserted_buffers > 0,
+        "slew-only risk must split the wire without upsizing the hold-tight driver");
 
   fs::remove_all(tmp);
 }
@@ -629,6 +695,7 @@ END PREROUTE_CAP_TABLE
 int main() {
   testPostGrDrvOverflowCliff();
   testPostGrRisk77cGuardAndBudget();
+  testWireSlewRiskAndBreadthFirstRetries();
   testWireFractionRiskRespectsHoldPrefilter();
   testIctsCaptabCompatibilityGate();
   std::cout << "test_route_opt_guards: PASS\n";

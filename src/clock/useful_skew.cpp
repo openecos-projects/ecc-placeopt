@@ -22,6 +22,19 @@
 namespace ecc_placeopt::clock {
 namespace {
 
+// A Liberty hard macro can have LEF CLASS CORE. Keep its clock anchored in
+// both planners, including when it shares an upstream clock driver.
+bool isSkewCoreMaster(const ieco::DesignView& design, const ieco::TimingView& timing,
+                      ieco::MasterId mid) {
+  return design.isMasterCore(mid) && !timing.isMasterMacro(mid);
+}
+
+bool isMovableCore(const ieco::DesignView& design, const ieco::TimingView& timing,
+                   ieco::InstId inst, ieco::MasterId mid) {
+  return isSkewCoreMaster(design, timing, mid) &&
+         !design.isInstProtected(inst) && !design.isInstFixed(inst);
+}
+
 struct ClockDelayCell {
   std::vector<ieco::MasterId> chain;  // chain[0] (source-side) -> ... -> chain.back() (leaf-side)
   double delay_late_s = 0.0;
@@ -58,7 +71,7 @@ std::vector<ClockDelayCell> buildClockDelayPalette(const ieco::DesignView& desig
   const uint32_t nm = design.numMasters();
   double max_alpha = 0.0;
   for (ieco::MasterId mid = 0; mid < nm; ++mid) {
-    if (!design.isMasterCore(mid)) continue;
+    if (!isSkewCoreMaster(design, timing, mid)) continue;
     const bool is_buf = timing.isMasterBuffer(mid);
     const bool is_inv = !is_buf && timing.isMasterInverter(mid);
     if (!is_buf && !is_inv) continue;
@@ -627,7 +640,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
     // Lower bound only. RepairHold must still validate the exact master, site and slack.
     if (opts.allow_repairable_hold_deficit_s > 0.0f) {
       for (ieco::MasterId mid = 0; mid < design.numMasters(); ++mid) {
-        if (!design.isMasterCore(mid) || !timing.isMasterBuffer(mid) ||
+        if (!isSkewCoreMaster(design, timing, mid) || !timing.isMasterBuffer(mid) ||
             (opts.respect_dont_use && design.isDontUseMaster(mid))) continue;
         const auto area = design.masterSize(mid).area();
         if (area > 0) min_buffer_area = std::min(min_buffer_area, double(area));
@@ -659,7 +672,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
       if (inst == ieco::kInvalidId || !d.isInstAlive(inst)) continue;
       if (t.isMasterClockGating(d.instMaster(inst))) continue;
       if (!d.isInstSequential(inst)) continue;
-      const float slk = t.pinWorstSlack(ep, ieco::CornerMode::kLate);
+      const float slk = t.endpointWorstSlack(ep, ieco::CornerMode::kLate);
       if (std::isfinite(slk)) worst = std::min(worst, static_cast<double>(slk));
     }
     return worst;
@@ -667,6 +680,14 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
   // Initialize reg2reg high-water floor BEFORE launch upsize and clock bypass so neither
   // pre-pass can spend positive reg2reg slack before protection begins.
   double r2r_high_water_s = queryRawReg2RegSetupWns(design, timing);
+
+  auto isLeafSequential = [&](ieco::InstId inst) {
+    if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || !design.isInstSequential(inst)) {
+      return false;
+    }
+    const ieco::MasterId mid = design.instMaster(inst);
+    return !timing.isMasterClockGating(mid) && isMovableCore(design, timing, inst, mid);
+  };
 
   // Launch-side clock acceleration: upsize slow clock drivers feeding
   // setup-critical launch FFs (pulling launch clock earlier with zero added clock stages)
@@ -690,7 +711,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
       };
       std::map<std::pair<bool, std::vector<std::string>>, std::vector<ClkDrvMaster>> families;
       for (ieco::MasterId mid = 0; mid < design.numMasters(); ++mid) {
-        if (!design.isMasterCore(mid)) continue;
+        if (!isSkewCoreMaster(design, timing, mid)) continue;
         if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
         const bool is_buf = timing.isMasterBuffer(mid);
         const bool is_inv = !is_buf && timing.isMasterInverter(mid);
@@ -720,7 +741,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         if (ci != ieco::kInvalidId && pe.slack_s <= crit_band) crit_cap_insts.insert(ci);
         if (pe.slack_s > crit_band) continue;
         const ieco::InstId li = design.pinInst(pe.path_pins.front());
-        if (li == ieco::kInvalidId || !design.isInstAlive(li) || !design.isInstSequential(li)) continue;
+        if (!isLeafSequential(li)) continue;
         if (seen_launch_ffs.insert(li).second) crit_launch_ffs.push_back(li);
         ieco::PinId cur_p = findClockPinOfInst(design, timing, li);
         // Walk up to 10 levels toward the clock root (not just 2 hops) so deep launch trunks
@@ -731,9 +752,9 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           const ieco::PinId drv = design.netDriverPin(cn);
           if (drv == ieco::kInvalidId || design.pinIsIoPort(drv)) break;
           const ieco::InstId di = design.pinInst(drv);
-          if (di == ieco::kInvalidId || !design.isInstAlive(di) || design.isInstDontTouch(di) ||
-              design.isInstFixed(di)) break;
+          if (di == ieco::kInvalidId || !design.isInstAlive(di)) break;
           const ieco::MasterId dmid = design.instMaster(di);
+          if (!isMovableCore(design, timing, di, dmid)) break;
           if (timing.isMasterBuffer(dmid) || timing.isMasterInverter(dmid)) {
             launch_drv_cands.insert(di);
           } else {
@@ -787,6 +808,10 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               if (li == ieco::kInvalidId || !design.isInstAlive(li)) continue;
               if (crit_cap_insts.count(li)) { safe_drv = false; break; }
               const ieco::MasterId lmid = design.instMaster(li);
+              if (!isMovableCore(design, timing, li, lmid)) {
+                safe_drv = false;
+                break;
+              }
               if (timing.isMasterClockGating(lmid) || timing.isMasterBuffer(lmid) ||
                   timing.isMasterInverter(lmid)) {
                 if (seen_q.insert(li).second) q_insts.push_back(li);
@@ -804,6 +829,10 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                     }
                   }
                 }
+              } else {
+                // Unknown clock logic (e.g. a MUX) may hide protected endpoints.
+                safe_drv = false;
+                break;
               }
               if (!safe_drv) break;
             }
@@ -960,6 +989,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
             const ieco::InstId ni = design.pinInst(ndrv);
             if (ni == ieco::kInvalidId || !design.isInstAlive(ni)) return false;
             const ieco::MasterId nmid = design.instMaster(ni);
+            if (!isMovableCore(design, timing, ni, nmid)) return false;
             if (!timing.isMasterBuffer(nmid) && !timing.isMasterInverter(nmid)) return false;
             const float max_c = timing.masterMaxCap(nmid);
             if (!std::isfinite(max_c) || max_c <= 0.0f) return false;
@@ -1006,7 +1036,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
             const ieco::InstId d1 = design.pinInst(drv1);
             if (d1 == ieco::kInvalidId || !design.isInstAlive(d1)) continue;
             const ieco::MasterId m1 = design.instMaster(d1);
-            if (timing.isMasterClockGating(m1)) continue;
+            if (!isMovableCore(design, timing, d1, m1) || timing.isMasterClockGating(m1)) continue;
             ieco::NetId target_net = ieco::kInvalidId;
             if (timing.isMasterBuffer(m1)) {
               const ieco::PinId in1 = findSingleInPin(d1);
@@ -1019,6 +1049,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               if (drv2 != ieco::kInvalidId && design.isPinAlive(drv2) && !design.pinIsIoPort(drv2)) {
                 const ieco::InstId d2 = design.pinInst(drv2);
                 if (d2 != ieco::kInvalidId && design.isInstAlive(d2) &&
+                    isMovableCore(design, timing, d2, design.instMaster(d2)) &&
                     timing.isMasterInverter(design.instMaster(d2))) {
                   const ieco::PinId in2 = findSingleInPin(d2);
                   if (in2 != ieco::kInvalidId) target_net = design.pinNet(in2);
@@ -1151,7 +1182,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
     const float hload = std::max(scale.c_buf_typ * 4.0f, 8e-15f);
     const float hslew = std::max(scale.slew_typ, 20e-12f);
     for (ieco::MasterId mid = 0; mid < design.numMasters(); ++mid) {
-      if (!design.isMasterCore(mid) || !timing.isMasterBuffer(mid)) continue;
+      if (!isSkewCoreMaster(design, timing, mid) || !timing.isMasterBuffer(mid)) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
       const auto sz = design.masterSize(mid);
       if (sz.w <= 0 || sz.h <= 0) continue;
@@ -1241,14 +1272,15 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
             if (design.pinIsIoPort(lp)) return false;
             const ieco::InstId li = design.pinInst(lp);
             if (li == ieco::kInvalidId || !design.isInstAlive(li)) return false;
-            if (timing.isMasterClockGating(design.instMaster(li))) return false;
+            const ieco::MasterId lmid = design.instMaster(li);
+            if (!isMovableCore(design, timing, li, lmid) || timing.isMasterClockGating(lmid)) {
+              return false;
+            }
             if (design.isInstSequential(li)) {
-              if (design.isInstDontTouch(li)) return false;
               if (visited_ffs.insert(li).second) {
                 out_ffs.push_back(li);
               }
-            } else if (timing.isMasterBuffer(design.instMaster(li)) ||
-                       timing.isMasterInverter(design.instMaster(li))) {
+            } else if (timing.isMasterBuffer(lmid) || timing.isMasterInverter(lmid)) {
               for (ieco::PinId op : design.instPins(li)) {
                 if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
                 const ieco::NetId on = design.pinNet(op);
@@ -1265,7 +1297,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         if (pe.path_pins.size() < 2 || !std::isfinite(pe.slack_s) || pe.slack_s >= 0.0f) continue;
         const ieco::InstId cap_inst = design.pinInst(pe.endpoint_pin);
         if (cap_inst == ieco::kInvalidId || !design.isInstAlive(cap_inst) ||
-            design.isInstDontTouch(cap_inst) ||
+            !isMovableCore(design, timing, cap_inst, design.instMaster(cap_inst)) ||
             !timing.isMasterClockGating(design.instMaster(cap_inst))) {
           continue;
         }
@@ -1324,20 +1356,14 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
     std::unordered_map<ieco::PinId, double> endpoint_min_launch_setup;
     endpoint_min_launch_setup.reserve(early_ends.size());
 
-    auto isLeafSequential = [&](ieco::InstId inst) -> bool {
-      if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || !design.isInstSequential(inst)) {
-        return false;
-      }
-      if (timing.isMasterClockGating(design.instMaster(inst))) return false;
-      return true;
-    };
     auto getClockVarForInst = [&](ieco::InstId inst) -> int {
       if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) {
         return 0;
       }
-      // Check clock-gating BEFORE isInstSequential: DesignView::isInstSequential reflects
-      // flip-flops only and returns false for latch-based ICG cells!
-      if (timing.isMasterClockGating(design.instMaster(inst))) {
+      // ICGs have a separate group variable and are not sequential leaves.
+      const ieco::MasterId mid = design.instMaster(inst);
+      if (!isMovableCore(design, timing, inst, mid)) return 0;
+      if (timing.isMasterClockGating(mid)) {
         if (!eligible_icg_ffs.count(inst)) return 0;
         return getVar(findClockPinOfInst(design, timing, inst));
       }
@@ -1410,12 +1436,12 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         const size_t load_cnt = npins.size() > 0 ? (npins.size() - 1) : 0;
         if (load_cnt == 0 || load_cnt > 4u) return false;
         const ieco::InstId di = design.pinInst(drv);
-        if (di == ieco::kInvalidId || !design.isInstAlive(di) || design.isInstProtected(di) ||
-            design.isInstSequential(di) || !visited_g.insert(di).second) {
+        if (di == ieco::kInvalidId || !design.isInstAlive(di) || design.isInstSequential(di) ||
+            !visited_g.insert(di).second) {
           return false;
         }
         const ieco::MasterId mid = design.instMaster(di);
-        if (!design.isMasterCore(mid) || timing.isMasterClockGating(mid)) return false;
+        if (!isMovableCore(design, timing, di, mid) || timing.isMasterClockGating(mid)) return false;
         uint32_t out_cnt = 0;
         std::vector<ieco::PinId> viol_inputs;
         for (ieco::PinId ip : design.instPins(di)) {
@@ -1971,7 +1997,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
       // endpoints before and after the clock edit, including off-list hold paths.
       if (initial_hold.empty()) {
         for (auto p : timing.allEndpointPins()) {
-          initial_hold.emplace_back(p, timing.pinWorstSlack(p, ieco::CornerMode::kEarly));
+          initial_hold.emplace_back(p, timing.endpointWorstSlack(p, ieco::CornerMode::kEarly));
         }
         if (initial_hold.empty()) break;
       }
@@ -2062,16 +2088,15 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               const ieco::InstId li = design.pinInst(lp);
               if (li == ieco::kInvalidId || !design.isInstAlive(li)) return false;
               const ieco::MasterId lmid = design.instMaster(li);
+              if (!isMovableCore(design, timing, li, lmid)) return false;
               if (timing.isMasterClockGating(lmid)) {
-                if (design.isInstDontTouch(li)) return false;
                 out_icgs.push_back(li);
                 for (ieco::PinId op : design.instPins(li)) {
                   if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
                   const ieco::NetId on = design.pinNet(op);
                   if (on != ieco::kInvalidId && design.isNetAlive(on)) q_nets.push_back(on);
                 }
-              } else if (isLeafSequential(li)) {
-                if (design.isInstDontTouch(li)) return false;
+              } else if (design.isInstSequential(li)) {
                 if (vis_cks.insert(lp).second) out_ff_cks.push_back(lp);
               } else if (timing.isMasterBuffer(lmid) || timing.isMasterInverter(lmid)) {
                 for (ieco::PinId op : design.instPins(li)) {
@@ -2162,8 +2187,9 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               const ieco::PinId cdrv = design.netDriverPin(walk_net);
               if (cdrv == ieco::kInvalidId || !design.isPinAlive(cdrv) || design.pinIsIoPort(cdrv)) break;
               const ieco::InstId anc = design.pinInst(cdrv);
-              if (anc == ieco::kInvalidId || !design.isInstAlive(anc) || design.isInstDontTouch(anc)) break;
+              if (anc == ieco::kInvalidId || !design.isInstAlive(anc)) break;
               const ieco::MasterId amid = design.instMaster(anc);
+              if (!isMovableCore(design, timing, anc, amid)) break;
               const bool is_buf = timing.isMasterBuffer(amid);
               const bool is_inv = !is_buf && timing.isMasterInverter(amid);
               const bool is_icg = timing.isMasterClockGating(amid);
@@ -2508,7 +2534,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           const double hold_buf_step = std::max(30e-12, 0.8 * static_cast<double>(scale.d_fo4));
           const float post_cut_thresh = std::max(0.0f, pin_hold_floor) + 5e-12f;
           for (const auto& [pin, before] : initial_hold) {
-            const float after = timing.pinWorstSlack(pin, ieco::CornerMode::kEarly);
+            const float after = timing.endpointWorstSlack(pin, ieco::CornerMode::kEarly);
             if (std::isfinite(after) &&
                 (after >= -0.5e-12f || after >= pin_hold_floor || after >= before - 2e-12f)) continue;
             const float setup = timing.pinWorstSlack(pin, ieco::CornerMode::kLate);
@@ -2579,7 +2605,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           };
           std::vector<HoldRegressedEp> regressed_eps;
           for (const auto& [pin, before] : initial_hold) {
-            const float after = timing.pinWorstSlack(pin, ieco::CornerMode::kEarly);
+            const float after = timing.endpointWorstSlack(pin, ieco::CornerMode::kEarly);
             if (!std::isfinite(after)) continue;
             if (after >= -0.5e-12f || after >= pin_hold_floor || after >= before - 2e-12f) continue;
             regressed_eps.push_back({pin, before, after});
@@ -2652,12 +2678,8 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
               for (ieco::InstId cand_i : path_insts) {
                 if (swaps_for_ep >= 3u) break;
                 if (za_swapped_insts.count(cand_i)) continue;
-                if (design.isInstProtected(cand_i) || design.isInstFixed(cand_i) ||
-                    design.isInstDontTouch(cand_i)) {
-                  continue;
-                }
                 const ieco::MasterId cur_mid = design.instMaster(cand_i);
-                if (cur_mid == ieco::kInvalidId || !design.isMasterCore(cur_mid) ||
+                if (cur_mid == ieco::kInvalidId || !isMovableCore(design, timing, cand_i, cur_mid) ||
                     timing.isMasterClockGating(cur_mid)) {
                   continue;
                 }
@@ -2731,7 +2753,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                 ieco::MasterId best_slow = ieco::kInvalidId;
                 float best_r = std::numeric_limits<float>::infinity();
                 for (ieco::MasterId mid : eq_list) {
-                  if (mid == cur_mid || !design.isMasterCore(mid)) continue;
+                  if (mid == cur_mid || !isSkewCoreMaster(design, timing, mid)) continue;
                   const auto sz = design.masterSize(mid);
                   if (sz.w <= 0 || sz.w > cur_sz.w || sz.h != cur_sz.h) continue;
                   const float mc = timing.masterMaxCap(mid);
@@ -2789,7 +2811,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
             // show residual negative hold after zero-area rescue.
             if (!hold_buf_masters.empty()) {
               for (const auto& ep : regressed_eps) {
-                const float cur_after = timing.pinWorstSlack(ep.pin, ieco::CornerMode::kEarly);
+                const float cur_after = timing.endpointWorstSlack(ep.pin, ieco::CornerMode::kEarly);
                 const double target_h =
                     std::min(static_cast<double>(ep.before), static_cast<double>(pin_hold_floor));
                 const double cur_h = std::isfinite(cur_after) ? static_cast<double>(cur_after)
@@ -2946,7 +2968,7 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
                 bool h_hold_ok = after_h.hold_wns >= std::min(before_m.hold_wns, pin_hold_floor) - 2e-12f;
                 if (h_hold_ok) {
                   for (const auto& [pin, before] : initial_hold) {
-                    const float after = timing.pinWorstSlack(pin, ieco::CornerMode::kEarly);
+                    const float after = timing.endpointWorstSlack(pin, ieco::CornerMode::kEarly);
                     if (!std::isfinite(after)) { h_hold_ok = false; break; }
                     // Verification Invariants #3 & #4: zero new hold violation on originally passing
                     // endpoints and zero additional deficit on already failing endpoints.
@@ -3264,17 +3286,14 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
         const ieco::InstId l_inst = design.pinInst(pe.path_pins.front());
         const ieco::InstId c_inst = design.pinInst(pe.endpoint_pin);
         if (l_inst == ieco::kInvalidId || c_inst == ieco::kInvalidId || l_inst == c_inst) continue;
-        if (!design.isInstAlive(l_inst) || !design.isInstSequential(l_inst) ||
-            timing.isMasterClockGating(design.instMaster(l_inst))) {
-          continue;
-        }
+        if (!isLeafSequential(l_inst)) continue;
         const ieco::PinId l_ck = findClockPinOfInst(design, timing, l_inst);
         if (l_ck == ieco::kInvalidId || !design.isPinAlive(l_ck)) continue;
         // Prefer pushing a shared ICG launch driver if all its FFs are setup-rich & hold-safe.
         const ieco::InstId icg = findDirectIcgDriver(design, timing, l_ck);
         ieco::PinId push_pin = l_ck;
         bool is_icg_push = false;
-        if (icg != ieco::kInvalidId && !design.isInstDontTouch(icg)) {
+        if (icg != ieco::kInvalidId && isMovableCore(design, timing, icg, design.instMaster(icg))) {
           const ieco::PinId icg_ck = findClockPinOfInst(design, timing, icg);
           if (icg_ck != ieco::kInvalidId && design.isPinAlive(icg_ck)) {
             push_pin = icg_ck;
@@ -3290,22 +3309,30 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
           // Collect all FFs driven by this push_pin to verify strict setup & incoming-hold safety.
           std::vector<ieco::InstId> group_ffs;
           if (is_icg_push) {
-            const ieco::NetId icg_out = design.pinNet(l_ck);
-            const ieco::PinId icg_drv = design.netDriverPin(icg_out);
-            bool ok_grp = (icg_out != ieco::kInvalidId && design.isNetAlive(icg_out));
-            if (ok_grp) {
+            // Delaying the common CK input shifts every connected output of the gate.
+            std::unordered_set<ieco::NetId> visited_nets;
+            std::unordered_set<ieco::InstId> visited_ffs;
+            bool ok_grp = true;
+            for (ieco::PinId op : design.instPins(icg)) {
+              if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
+              const ieco::NetId icg_out = design.pinNet(op);
+              if (icg_out == ieco::kInvalidId || !visited_nets.insert(icg_out).second) continue;
+              if (!design.isNetAlive(icg_out)) {
+                ok_grp = false;
+                break;
+              }
               for (ieco::PinId np : design.netPins(icg_out)) {
-                if (!design.isPinAlive(np) || np == icg_drv) continue;
-                const ieco::InstId li = design.pinInst(np);
-                if (li == ieco::kInvalidId || !design.isInstAlive(li) || !design.isInstSequential(li) ||
-                    timing.isMasterClockGating(design.instMaster(li))) {
+                if (!design.isPinAlive(np) || np == op) continue;
+                const ieco::InstId ff = design.pinInst(np);
+                if (design.pinIsIoPort(np) || !isLeafSequential(ff)) {
                   ok_grp = false;
                   break;
                 }
-                group_ffs.push_back(li);
+                if (visited_ffs.insert(ff).second) group_ffs.push_back(ff);
               }
+              if (!ok_grp) break;
             }
-            if (!ok_grp || group_ffs.empty()) {
+            if (!ok_grp || !visited_nets.contains(design.pinNet(l_ck)) || group_ffs.empty()) {
               cand.safe_setup_headroom_s = 0.0;
               continue;
             }
@@ -3970,11 +3997,9 @@ static PreCtsUsefulSkewResult planPreCtsUsefulSkewImpl(
     if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || !design.isInstSequential(inst)) {
       return false;
     }
-    if (design.isInstDontTouch(inst) || design.isInstFixed(inst)) return false;
     const ieco::MasterId mid = design.instMaster(inst);
-    if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) return false;
-    if (timing.isMasterClockGating(mid)) return false;
-    return true;
+    return mid != ieco::kInvalidId && isMovableCore(design, timing, inst, mid) &&
+           !timing.isMasterClockGating(mid);
   };
 
   const double clk_period = std::max(1e-10, static_cast<double>(timing.primaryClockPeriod()));
@@ -4199,13 +4224,13 @@ static PreCtsUsefulSkewResult planPreCtsUsefulSkewImpl(
   auto getOrCreateIcgVar = [&](ieco::InstId icg) -> int {
     auto iit = icg_to_var.find(icg);
     if (iit != icg_to_var.end()) return iit->second;
-    if (icg == ieco::kInvalidId || !design.isInstAlive(icg) || design.isInstDontTouch(icg) ||
-        design.isInstFixed(icg)) {
+    if (icg == ieco::kInvalidId || !design.isInstAlive(icg)) {
       icg_to_var.emplace(icg, 0);
       return 0;
     }
     const ieco::MasterId mid = design.instMaster(icg);
-    if (mid == ieco::kInvalidId || !design.isMasterCore(mid) || !timing.isMasterClockGating(mid)) {
+    if (mid == ieco::kInvalidId || !isMovableCore(design, timing, icg, mid) ||
+        !timing.isMasterClockGating(mid)) {
       icg_to_var.emplace(icg, 0);
       return 0;
     }
@@ -4251,7 +4276,7 @@ static PreCtsUsefulSkewResult planPreCtsUsefulSkewImpl(
           if (!active_split_ff_clks.count(np) && seen_clks.insert(np).second) {
             group_clks.push_back(np);
           }
-        } else if (!timing.isMasterClockGating(lmid) &&
+        } else if (isMovableCore(design, timing, load_inst, lmid) && !timing.isMasterClockGating(lmid) &&
                    (timing.isMasterBuffer(lmid) || timing.isMasterInverter(lmid))) {
           for (ieco::PinId op : design.instPins(load_inst)) {
             if (!design.isPinAlive(op) || design.pinDir(op) != ieco::PinDir::kOutput) continue;
@@ -4404,14 +4429,11 @@ static PreCtsUsefulSkewResult planPreCtsUsefulSkewImpl(
     }
     for (size_t idx = 0; idx < n_probe; ++idx) {
       const ieco::InstId inst = probe_insts[idx];
-      if (inst == ieco::kInvalidId || !design.isInstAlive(inst) || design.isInstProtected(inst) ||
-          design.isInstFixed(inst) || design.isInstDontTouch(inst)) {
-        continue;
-      }
+      if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
       const bool is_seq = design.isInstSequential(inst);
       if (is_seq && inst == cap_inst && idx > 0) continue;
       const ieco::MasterId cur_m = design.instMaster(inst);
-      if (cur_m == ieco::kInvalidId || !design.isMasterCore(cur_m) ||
+      if (cur_m == ieco::kInvalidId || !isMovableCore(design, timing, inst, cur_m) ||
           timing.isMasterClockGating(cur_m)) {
         continue;
       }
@@ -4445,7 +4467,7 @@ static PreCtsUsefulSkewResult planPreCtsUsefulSkewImpl(
       }
       float max_slow_r = cur_r;
       for (ieco::MasterId mid : pre_cands.downsizeCandidates(cur_m, false, 6)) {
-        if (mid == cur_m || !design.isMasterCore(mid)) continue;
+        if (mid == cur_m || !isSkewCoreMaster(design, timing, mid)) continue;
         const auto sz = design.masterSize(mid);
         if (sz.w <= 0 || sz.w > cur_sz.w || sz.h != cur_sz.h) continue;
         const float mc = timing.masterMaxCap(mid);
@@ -5528,7 +5550,7 @@ ClockGateSlewResult repairClockGateSlews(ieco::EcoSession& session,
       if (inst == ieco::kInvalidId || !d.isInstAlive(inst)) continue;
       if (t.isMasterClockGating(d.instMaster(inst))) continue;
       if (!d.isInstSequential(inst)) continue;
-      const float slk = t.pinWorstSlack(ep, ieco::CornerMode::kLate);
+      const float slk = t.endpointWorstSlack(ep, ieco::CornerMode::kLate);
       if (std::isfinite(slk)) worst = std::min(worst, static_cast<double>(slk));
     }
     return worst;

@@ -65,7 +65,7 @@ ieco::MasterId findSmallestBuffer(const ieco::DesignView& design,
   ieco::MasterId best = ieco::kInvalidId;
   int64_t best_area = std::numeric_limits<int64_t>::max();
   for (const auto& [name, mid] : genlib.gate_name_to_master) {
-    if (!timing.isMasterBuffer(mid)) continue;
+    if (timing.isMasterMacro(mid) || !timing.isMasterBuffer(mid)) continue;
     const int64_t a = design.masterSize(mid).area();
     if (a < best_area) {
       best_area = a;
@@ -918,6 +918,11 @@ bool convertMappedNtkToCone(const ieco::DesignView& design,
     }
 
     const ieco::MasterId mid = mit->second;
+    if (timing.isMasterMacro(mid)) {
+      abc::Vec_PtrFree(topo);
+      out_err = "mapped gate is a Liberty macro: " + gname;
+      return false;
+    }
     const auto out_it = genlib.master_output_term.find(mid);
     if (out_it == genlib.master_output_term.end()) {
       abc::Vec_PtrFree(topo);
@@ -1345,6 +1350,10 @@ abc::Abc_Ntk_t* buildOrigMappedAbcNtkLocked(const ieco::DesignView& design,
 
   for (ieco::InstId iid : cone.cone_insts) {
     const ieco::MasterId mid = design.instMaster(iid);
+    if (timing.isMasterMacro(mid)) {
+      abc::Abc_NtkDelete(ntk);
+      return nullptr;
+    }
     const std::string mname(design.masterName(mid));
     abc::Mio_Gate_t* gate =
         abc::Mio_LibraryReadGateByName(extract_mio, const_cast<char*>(mname.c_str()), nullptr);

@@ -114,6 +114,23 @@ inline bool isAnalyticallyDominatedUpsize(uint32_t base_local_drv, float base_de
   return strictly_slower && no_slew_help;
 }
 
+// Copies of SetupOpOptions share the same counter baselines, even inside compound probes.
+struct SetupTrialBudget {
+  uint64_t trial_start = 0;
+  uint64_t slow_trial_start = 0;
+  uint32_t max_trials = 0;
+  uint32_t max_slow_trials = 0;
+
+  bool slowBreakerTripped(const analysis::LocalConeEvaluator& eval) const {
+    return max_slow_trials && eval.slowTrialEvaluations() - slow_trial_start >= max_slow_trials;
+  }
+
+  bool exhausted(const analysis::LocalConeEvaluator& eval) const {
+    return (max_trials && eval.trialEvaluations() - trial_start >= max_trials) ||
+           slowBreakerTripped(eval);
+  }
+};
+
 /// Cross-pass rejected (inst, master) trial cache with exact incident-net neighborhood
 /// invalidation. Caches ONLY theta-independent electrical/physical hard rejections so
 /// relaxing shadow prices never skips a viable candidate, and bumps per-instance epochs on
@@ -205,8 +222,8 @@ struct PinPermutation {
 /// Atomically apply a 1-pair or 2-pair symmetric pin permutation to `inst` inside a single
 /// `EcoTransaction`, verifying pin liveness, ownership, pairwise distinctness, and rolling back
 /// the entire permutation if any pair swap fails (atomic compound pin-swap replay).
-bool applyPinPermutationAtomic(ieco::DesignView& design, ieco::InstId inst,
-                               const PinPermutation& perm,
+bool applyPinPermutationAtomic(ieco::DesignView& design, const ieco::TimingView& timing,
+                               ieco::InstId inst, const PinPermutation& perm,
                                std::vector<ieco::NetId>* swapped_nets_out = nullptr);
 
 }  // namespace detail
@@ -268,6 +285,7 @@ struct SetupOpOptions {
   bool unlock_aggressive_ops = false;
   // Optional cross-pass cache of theta-independent hard-rejected (inst, master) trials.
   detail::RejectedTrialCache* rejected_trial_cache = nullptr;
+  detail::SetupTrialBudget trial_budget;
 };
 
 struct SetupOpOutcome {
@@ -289,6 +307,7 @@ struct SetupOpOutcome {
   double timing_value_s = 0.0;
   double roi = 0.0;
   bool is_tier0 = false;
+  bool rejected_by_theta_only = false;
 };
 
 enum class StructuralProposalKind : uint8_t {

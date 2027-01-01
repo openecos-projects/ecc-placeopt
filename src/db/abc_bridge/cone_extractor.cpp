@@ -73,8 +73,7 @@ bool isEligibleConeInst(const ieco::DesignView& design, const ieco::TimingView& 
     return false;
   }
   const ieco::MasterId mid = design.instMaster(iid);
-  if (!design.isMasterCore(mid) || timing.isMasterSequential(mid) ||
-      timing.isMasterClockGating(mid) || timing.isMasterThreeState(mid)) {
+  if (!design.isMasterCore(mid) || !isResynthesisMaster(timing, mid)) {
     return false;
   }
   if ((exclude_hfn_inv || exclude_hfn_buf) &&
@@ -116,7 +115,8 @@ int classifyExplicitTieConstantNet(const ieco::DesignView& design,
   const ieco::PinId drv = design.netDriverPin(nid);
   if (drv == ieco::kInvalidId || !design.isPinAlive(drv) || design.pinIsIoPort(drv)) return 0;
   const ieco::InstId di = design.pinInst(drv);
-  if (di == ieco::kInvalidId || !design.isInstAlive(di)) return 0;
+  if (di == ieco::kInvalidId || !design.isInstAlive(di) ||
+      timing.isMasterMacro(design.instMaster(di))) return 0;
   for (ieco::PinId p : design.instPins(di)) {
     if (design.isPinAlive(p) && design.pinDir(p) == ieco::PinDir::kInput) return 0;
   }
@@ -159,19 +159,12 @@ bool isProtectedOrClockOrTristateNet(const ieco::DesignView& design,
     if (!design.isPinAlive(np)) continue;
     if (timing.isClockPin(np)) return true;
     const auto dir = design.pinDir(np);
-    if (dir == ieco::PinDir::kInout) return true;
+    if (dir == ieco::PinDir::kInout || timing.isPinThreeState(np)) return true;
     const bool is_drv = design.pinIsIoPort(np) ? (dir == ieco::PinDir::kInput)
                                                : (dir == ieco::PinDir::kOutput);
     if (is_drv) {
       ++drv_cnt;
       if (drv_cnt > 1u) return true;
-      if (!design.pinIsIoPort(np)) {
-        const ieco::InstId di = design.pinInst(np);
-        if (di != ieco::kInvalidId && design.isInstAlive(di) &&
-            timing.isMasterThreeState(design.instMaster(di))) {
-          return true;
-        }
-      }
     }
   }
   return false;
@@ -200,7 +193,7 @@ uint8_t NetProtectionCache::eval(const ieco::DesignView& design, const ieco::Tim
       if (!design.isPinAlive(np)) continue;
       if (timing.isClockPin(np)) prot = true;
       const auto dir = design.pinDir(np);
-      if (dir == ieco::PinDir::kInout) prot = true;
+      if (dir == ieco::PinDir::kInout || timing.isPinThreeState(np)) prot = true;
       const bool is_drv = design.pinIsIoPort(np) ? (dir == ieco::PinDir::kInput)
                                                  : (dir == ieco::PinDir::kOutput);
       if (is_drv) {
@@ -208,13 +201,6 @@ uint8_t NetProtectionCache::eval(const ieco::DesignView& design, const ieco::Tim
         if (drv_cnt > 1u) {
           prot = true;
           break;  // protected=true and drv_cnt!=1 are both final!
-        }
-        if (!prot && !design.pinIsIoPort(np)) {
-          const ieco::InstId di = design.pinInst(np);
-          if (di != ieco::kInvalidId && design.isInstAlive(di) &&
-              timing.isMasterThreeState(design.instMaster(di))) {
-            prot = true;
-          }
         }
       }
     }
@@ -849,7 +835,7 @@ abc::Abc_Ntk_t* extractConeToAbcAigLocked(const ieco::DesignView& design,
       return nullptr;
     }
     const ieco::MasterId mid = design.instMaster(iid);
-    if (timing.isMasterThreeState(mid)) {
+    if (timing.isMasterThreeState(mid) || timing.isMasterMacro(mid)) {
       abc::Abc_NtkDelete(ntk);
       return nullptr;
     }

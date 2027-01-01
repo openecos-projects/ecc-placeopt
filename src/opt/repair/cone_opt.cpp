@@ -545,7 +545,10 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
 
   // Phase 4: Post-legalize zero-displacement cushion polish (skip redundant sequential sweep
   // if RawSlackPositivePolish already promoted the positive-slack raw cones in O(1) wave!).
-  if (opts.run_post_legalize_polish && !ran_raw_positive_polish) {
+  const auto p4_m = eval.timing().globalMetrics();
+  const bool stalled = p4_m.setup_wns < 0.0f && p4_m.setup_wns <= res.wns_before_s + 1e-13f &&
+                       p4_m.setup_tns <= res.tns_before_s + 1e-13f;
+  if (opts.run_post_legalize_polish && !ran_raw_positive_polish && !stalled) {
     const auto worst_end = eval.timing().findPathEnds(ieco::CornerMode::kLate, 1);
     const float worst_slk =
         (!worst_end.empty() && std::isfinite(worst_end.front().slack_s))

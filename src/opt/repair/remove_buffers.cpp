@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "ecc_placeopt/opt/repair/remove_buffers.hpp"
 
-#include <string_view>
 #include <vector>
 
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ieco/eco_transaction.hpp"
 
 namespace ecc_placeopt::opt {
@@ -34,35 +34,27 @@ RemoveBuffersResult removeRedundantBuffers(ieco::EcoSession& session,
   for (ieco::InstId iid : candidates) {
     if (opts.max_removals > 0 && res.removed_count >= opts.max_removals) break;
     if (!dv.isInstAlive(iid)) continue;
-    if (dv.isInstFixed(iid) ||
-        (opts.respect_dont_touch && (dv.isInstDontTouch(iid) || dv.isInstProtected(iid)))) {
-      ++res.skipped_protected;
-      continue;
-    }
-
-    bool touches_clock = false;
-    bool touches_dont_touch_net = false;
-    bool touches_io = false;
-    for (ieco::PinId p : dv.instPins(iid)) {
-      if (!dv.isPinAlive(p)) continue;
-      const ieco::NetId nid = dv.pinNet(p);
-      if (nid == ieco::kInvalidId || !dv.isNetAlive(nid)) continue;
-      if (dv.isClockNet(nid) || tv.isClockNet(nid) || tv.isClockPin(p)) touches_clock = true;
-      if (opts.respect_dont_touch && dv.isDontTouchNet(nid)) touches_dont_touch_net = true;
-      for (ieco::PinId np : dv.netPins(nid)) {
-        if (dv.isPinAlive(np) && dv.pinIsIoPort(np)) touches_io = true;
+    if (!detail::canSafelyRemoveRepeater(dv, tv, iid, /*require_buffer=*/true,
+                                          /*require_inverter=*/false, opts.skip_clock_nets,
+                                          opts.respect_dont_touch, opts.skip_io_connected)) {
+      // Preserve cleanup statistics without rescanning successful candidates.
+      if (dv.isInstFixed(iid) ||
+          (opts.respect_dont_touch && (dv.isInstDontTouch(iid) || dv.isInstProtected(iid)))) {
+        ++res.skipped_protected;
+      } else if (opts.skip_clock_nets && detail::isProtectedClockComb(dv, tv, iid)) {
+        ++res.skipped_clock;
+      } else {
+        bool touches_dont_touch = false, touches_io = false;
+        for (auto pin : dv.instPins(iid)) {
+          if (!dv.isPinAlive(pin)) continue;
+          const auto net = dv.pinNet(pin);
+          if (!dv.isNetAlive(net)) continue;
+          if (opts.respect_dont_touch && dv.isDontTouchNet(net)) touches_dont_touch = true;
+          if (opts.skip_io_connected && detail::hasIoPort(dv, dv.netPins(net))) touches_io = true;
+        }
+        if (touches_dont_touch) ++res.skipped_protected;
+        else if (touches_io) ++res.skipped_io;
       }
-    }
-    if (opts.skip_clock_nets && touches_clock) {
-      ++res.skipped_clock;
-      continue;
-    }
-    if (touches_dont_touch_net) {
-      ++res.skipped_protected;
-      continue;
-    }
-    if (opts.skip_io_connected && touches_io) {
-      ++res.skipped_io;
       continue;
     }
 
@@ -79,38 +71,11 @@ RemoveBuffersResult removeRedundantBuffers(ieco::EcoSession& session,
   if (opts.remove_abc_inv_pairs) {
     auto instSafeForInvPair = [&](ieco::InstId iid, ieco::NetId& out_in_net,
                                   ieco::NetId& out_out_net) -> bool {
-      out_in_net = ieco::kInvalidId;
-      out_out_net = ieco::kInvalidId;
-      if (!allowed(iid) || !dv.isInstAlive(iid) || dv.isInstFixed(iid)) return false;
-      if (opts.respect_dont_touch && (dv.isInstDontTouch(iid) || dv.isInstProtected(iid))) {
-        return false;
-      }
-      if (!tv.isMasterInverter(dv.instMaster(iid))) return false;
-      const std::string_view nm = dv.instName(iid);
-      if (nm.rfind("abc_", 0) != 0) return false;
-      int in_cnt = 0, out_cnt = 0;
-      for (ieco::PinId p : dv.instPins(iid)) {
-        if (!dv.isPinAlive(p)) continue;
-        const ieco::NetId nid = dv.pinNet(p);
-        if (nid == ieco::kInvalidId || !dv.isNetAlive(nid)) return false;
-        if (opts.skip_clock_nets && (dv.isClockNet(nid) || tv.isClockNet(nid) || tv.isClockPin(p))) {
-          return false;
-        }
-        if (opts.respect_dont_touch && dv.isDontTouchNet(nid)) return false;
-        if (opts.skip_io_connected) {
-          for (ieco::PinId np : dv.netPins(nid)) {
-            if (dv.isPinAlive(np) && dv.pinIsIoPort(np)) return false;
-          }
-        }
-        if (dv.pinDir(p) == ieco::PinDir::kInput) {
-          out_in_net = nid;
-          ++in_cnt;
-        } else if (dv.pinDir(p) == ieco::PinDir::kOutput) {
-          out_out_net = nid;
-          ++out_cnt;
-        }
-      }
-      return in_cnt == 1 && out_cnt == 1 && out_in_net != out_out_net;
+      return allowed(iid) && dv.isInstAlive(iid) && dv.instName(iid).starts_with("abc_") &&
+             detail::canSafelyRemoveRepeater(dv, tv, iid, /*require_buffer=*/false,
+                                             /*require_inverter=*/true, opts.skip_clock_nets,
+                                             opts.respect_dont_touch, opts.skip_io_connected,
+                                             nullptr, &out_in_net, &out_out_net);
     };
 
     const uint32_t cur_ni = dv.numInstSlots();
@@ -136,6 +101,10 @@ RemoveBuffersResult removeRedundantBuffers(ieco::EcoSession& session,
       if (load_cnt != 1u || inv2 == ieco::kInvalidId || inv2 == inv1) continue;
       ieco::NetId in2 = ieco::kInvalidId, out2 = ieco::kInvalidId;
       if (!instSafeForInvPair(inv2, in2, out2) || in2 != mid_net || out2 == in1) continue;
+
+      if (detail::hasIoPort(dv, dv.netPins(in1)) && detail::hasIoPort(dv, dv.netPins(out2))) {
+        continue;
+      }
 
       ieco::EcoTransaction pair_tx(dv);
       if (dv.removeBuffer(inv2) && dv.removeBuffer(inv1)) {

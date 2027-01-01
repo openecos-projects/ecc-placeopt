@@ -28,11 +28,13 @@
 #include "ecc_placeopt/opt/candidates/delay_penalty.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
 #include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
+#include "ecc_placeopt/opt/repair/setup_ops.hpp"
 
 namespace ecc_placeopt::flows {
 
@@ -379,7 +381,8 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                                  analysis::LocalConeEvaluator& eval,
                                  const opt::CellCandidates& candidates,
                                  float hold_margin_s, float d_fo4_s, uint32_t max_swaps,
-                                 float setup_margin_s) {
+                                 float setup_margin_s, uint32_t max_eval_trials,
+                                 uint32_t max_slow_trials) {
   auto& design = session.design();
   auto& timing = session.timing();
   const float eff_hold_target = std::max(0.0f, hold_margin_s);
@@ -414,40 +417,39 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
   const float pre_setup_floor = std::max(setup_margin_s, 0.0f) + 8e-12f;
   const float post_setup_floor = std::max(setup_margin_s, 0.0f) + 2e-12f;
 
-  auto isClockComb = [&](ieco::InstId inst) -> bool {
-    const std::string_view iname = design.instName(inst);
-    if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
-    if (timing.isMasterClockGating(design.instMaster(inst))) return true;
-    if (design.isInstSequential(inst)) return false;  // Launch FFs are explicitly eligible!
-    for (ieco::PinId p : design.instPins(inst)) {
-      if (!design.isPinAlive(p)) continue;
-      if (timing.isClockPin(p)) return true;
-      const ieco::NetId n = design.pinNet(p);
-      if (n != ieco::kInvalidId && design.isNetAlive(n) &&
-          (design.isClockNet(n) || timing.isClockNet(n))) {
-        return true;
-      }
+  const opt::detail::SetupTrialBudget trial_budget{
+      eval.trialEvaluations(), eval.slowTrialEvaluations(), max_eval_trials, max_slow_trials};
+  bool circuit_logged = false;
+  uint32_t swapped = 0;
+  auto budgetExhausted = [&] {
+    if (!trial_budget.exhausted(eval)) return false;
+    if (!circuit_logged && trial_budget.slowBreakerTripped(eval)) {
+      circuit_logged = true;
+      std::clog << "[HOLD-VT-CIRCUIT] slow_trials="
+                << (eval.slowTrialEvaluations() - trial_budget.slow_trial_start)
+                << " trials=" << (eval.trialEvaluations() - trial_budget.trial_start)
+                << " swaps=" << swapped << "\n";
     }
-    return false;
+    return true;
   };
 
-  uint32_t swapped = 0;
-  for (int pass = 0; pass < 2 && swapped < max_swaps; ++pass) {
+  for (int pass = 0; pass < 2 && swapped < max_swaps && !budgetExhausted(); ++pass) {
     uint32_t pass_swaps = 0;
     std::unordered_set<ieco::InstId> tried;
     const auto early_ends = timing.findPathEnds(ieco::CornerMode::kEarly, 512);
     for (const auto& pe : early_ends) {
-      if (pe.slack_s >= eff_hold_target || swapped >= max_swaps) break;
+      if (pe.slack_s >= eff_hold_target || swapped >= max_swaps || budgetExhausted()) break;
       const ieco::InstId cap_inst =
           (!design.pinIsIoPort(pe.endpoint_pin) && design.isPinAlive(pe.endpoint_pin))
               ? design.pinInst(pe.endpoint_pin)
               : ieco::kInvalidId;
       for (ieco::PinId p : pe.path_pins) {
-        if (swapped >= max_swaps) break;
+        if (swapped >= max_swaps || budgetExhausted()) break;
         if (p == pe.endpoint_pin || !design.isPinAlive(p) || design.pinIsIoPort(p)) continue;
         const ieco::InstId inst = design.pinInst(p);
         if (inst == ieco::kInvalidId || !design.isInstAlive(inst) ||
-            design.isInstProtected(inst) || isClockComb(inst)) {
+            design.isInstProtected(inst) ||
+            opt::detail::isProtectedClockComb(design, timing, inst)) {
           continue;
         }
         if (design.isInstSequential(inst) && inst == cap_inst && p != pe.path_pins.front() &&
@@ -455,7 +457,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
           continue;
         }
         // A previous swap on this path may already have met the safety floor.
-        const float ep_hold_now = timing.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+        const float ep_hold_now = timing.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
         if (!std::isfinite(ep_hold_now) || ep_hold_now >= eff_hold_target) break;
         if (!tried.insert(inst).second) continue;
         const ieco::MasterId cur_m = design.instMaster(inst);
@@ -569,7 +571,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
             }
           }
           const float after_ep_hold =
-              timing.pinWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
+              timing.endpointWorstSlack(pe.endpoint_pin, ieco::CornerMode::kEarly);
           float after_inst_hold = std::numeric_limits<float>::infinity();
           for (ieco::PinId op : inst_out_pins) {
             const float ih = timing.pinWorstSlack(op, ieco::CornerMode::kEarly);
@@ -584,11 +586,13 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                   inst_branch_gained);
         };
         for (ieco::MasterId cand_m : slower) {
+          if (budgetExhausted()) break;
           analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
           if (!design.replaceMaster(inst, cand_m)) continue;
           if (!passesScreen(trial.evaluateTrial(watched, local_nets))) continue;
           // Local projection clamps positive WNS. Only a full trial can price the setup spend.
           if (cushion_only_ep || has_r2r_setup_guard) {
+            if (budgetExhausted()) break;
             const auto full_after = trial.evaluateFullIncremental(watched, local_nets);
             if (!full_after.validFullHoldTrial() || !passesScreen(full_after)) continue;
             const float after_r2r = opt::detail::computeRawReg2RegSetupWns(design, timing);
@@ -1078,7 +1082,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                       1e-12)
                 : 1e-12f;
         for (const auto& [pin, floor] : *hold_floors) {
-          const float slack = session.timing().pinWorstSlack(pin, ieco::CornerMode::kEarly);
+          const float slack = session.timing().endpointWorstSlack(pin, ieco::CornerMode::kEarly);
           if (!std::isfinite(slack) || slack < floor - floor_tol_s) {
             hold_repaid = false;
             hold_fail_pin = pin;
@@ -1141,7 +1145,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       telemetry.stages.push_back(std::move(st));
     };
 
-    auto polishAdditionalSetup = [&] {
+    auto polishAdditionalSetup = [&](bool zero_area_hold_exhausted = false) {
       if (!session.routing().isAttached()) {
         throw std::runtime_error("additional setup could not attach a global router");
       }
@@ -1368,6 +1372,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             uint32_t pri_hold_bufs = 0;
             if (!primary_after.preservesHold(primary_before, cfg.hold_margin_s, &saved_primary)) {
               auto pri_hold_opts = testHoldOptions(cfg, opt_limit);
+              pri_hold_opts.zero_area_first = !zero_area_hold_exhausted;
               pri_hold_opts.max_passes = 1;
               pri_hold_opts.max_buffers_per_pass = 64;
               pri_hold_opts.enable_zone23_tradeoff = false;
@@ -2511,7 +2516,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       opt::ZeroAreaHoldResult za_r;
       GrWaveGuardConfig za_gcfg = hold_gcfg;
       za_gcfg.max_wns_drop_ps = 2.0;
-      if (runGuardedGrWave("zero_area_hold", [&] {
+      const bool za_committed = runGuardedGrWave(
+          "zero_area_hold",
+          [&] {
             syncDirtyGr();
             opt::RepairHoldOptions za_opts;
             za_opts.hold_margin_s = cfg.hold_margin_s;
@@ -2520,14 +2527,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             za_opts.respect_dont_use = cfg.respect_dont_use;
             za_opts.respect_dont_touch = cfg.respect_dont_touch;
             za_r = opt::runZeroAreaHoldClosure(session, parasitics, scale, &abacus, za_opts);
-          }, za_gcfg)) {
+          },
+          za_gcfg);
+      zero_area_hold_exhausted = opt::detail::zeroAreaHoldExhausted(
+          za_committed, za_r, session.timing().globalMetrics().hold_wns);
+      if (za_committed) {
         res.zero_disp_swaps += za_r.swaps;
-        const float post_za_hold = session.timing().globalMetrics().hold_wns;
-        // Only suppress inline zero-area hold in downstream RepairHold waves when 7.4z
-        // genuinely converged (no active negative hold left OR zero remaining ZA candidates);
-        // never lock out zero-area FF/VT swaps while active negative hold remains!
-        zero_area_hold_exhausted =
-            !opt::detail::isHoldViolating(post_za_hold) || za_r.converged;
         if (za_r.swaps > 0 || za_r.culprits_skipped > 0) {
           std::clog << "[iECO-ZA-HOLD] swaps=" << za_r.swaps << "(ff=" << za_r.ff_swaps << ")"
                     << " culprits=" << za_r.culprits_skipped
@@ -2576,7 +2581,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         auto& timing = session.timing();
         timing.ensureRequiredsReady();
         for (auto pin : timing.allEndpointPins()) {
-          const float slack = timing.pinWorstSlack(pin, ieco::CornerMode::kEarly);
+          const float slack = timing.endpointWorstSlack(pin, ieco::CornerMode::kEarly);
           if (std::isfinite(slack)) hold_floors.emplace_back(pin, std::min(slack, 0.0f));
         }
         clock::UsefulSkewOptions opts;
@@ -2680,7 +2685,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       // residual negative hold (`hold_wns < -1ps`)!
       if (session.timing().globalMetrics().hold_wns < -1e-12f) {
         opt::RepairHoldResult rh_b;
-        if (runGuardedGrWave("hold_tradeoff", [&] { rh_b = repairHold(true, true, true); },
+        if (runGuardedGrWave("hold_tradeoff",
+                             [&] { rh_b = repairHold(true, true, !zero_area_hold_exhausted); },
                              hold_pareto_gcfg)) {
           phase_b_hold_bufs = rh_b.inserted_buffers;
         }
@@ -3256,6 +3262,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             return evaluatePostGrRisk77cGuard(gm);
           };
 
+          const uint32_t risk_net_cap = util_before_77c < risk_util_cap - 0.02 ? 128u : 64u;
           std::vector<ieco::NetId> risk_edited_nets;
           bool risk_monolithic_failed = false;
           {
@@ -3274,9 +3281,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             risk_opts.enable_wire_fraction_risk = true;
             risk_opts.wire_risk_k = risk_k_wire;
             risk_opts.min_wire_fraction = 0.50f;
+            risk_opts.wire_slew_risk_ratio = 0.72f;
             risk_opts.max_passes = 1;
-            risk_opts.max_nets_to_edit = 64u;
-            risk_opts.max_buffers = 64u;
+            risk_opts.max_nets_to_edit = risk_net_cap;
+            risk_opts.max_buffers = risk_net_cap;
             risk_opts.max_utilization = risk_util_cap;
             risk_opts.respect_dont_use = cfg.respect_dont_use;
             risk_opts.respect_dont_touch = cfg.respect_dont_touch;
@@ -3338,7 +3346,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             const auto [bis_ok, bis_skip] = bisectTransactionalNetWave(
                 risk_edited_nets,
                 [&](const std::vector<ieco::NetId>& subset) -> bool {
-                  if (bis_bufs >= 64u) return true;
+                  if (bis_bufs >= risk_net_cap) return true;
                   std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
                   GrRouteCheckpoint sub_routes(session);
                   ieco::EcoTransaction sub_tx(session.design());
@@ -3354,8 +3362,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   ro.enable_wire_fraction_risk = true;
                   ro.wire_risk_k = risk_k_wire;
                   ro.min_wire_fraction = 0.50f;
+                  ro.wire_slew_risk_ratio = 0.72f;
                   ro.max_passes = 1;
-                  ro.max_buffers = 64u - bis_bufs;
+                  ro.max_nets_to_edit = risk_net_cap;
+                  ro.max_buffers = risk_net_cap - bis_bufs;
                   ro.max_utilization = risk_util_cap;
                   ro.respect_dont_use = cfg.respect_dont_use;
                   ro.respect_dont_touch = cfg.respect_dont_touch;
@@ -3429,6 +3439,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
            need_post_77_margin_topup)) {
         abacus.init(session.design());
         opt::RepairHoldOptions rh2_opts;
+        rh2_opts.zero_area_first = !zero_area_hold_exhausted;
         rh2_opts.hold_margin_s = eff_margin_77;
         rh2_opts.setup_margin_s = cfg.setup_margin_s;
         rh2_opts.max_passes = 2;
@@ -3683,7 +3694,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     }
     if (stage_progress.cancelled()) return res;
     if (extra_setup) {
-      polishAdditionalSetup();
+      polishAdditionalSetup(zero_area_hold_exhausted);
       if (stage_progress.cancelled()) return res;
     }
     // The final VT passes can invalidate routing even without cell displacement.

@@ -8,6 +8,7 @@
 #include <ecc_placeopt/analysis/tech_design_scale.hpp>
 #include <ecc_placeopt/analysis/utilization_util.hpp>
 #include <ecc_placeopt/flows/place_opt_unified.hpp>
+#include <ecc_placeopt/flows/repair_buffering.hpp>
 #include <ecc_placeopt/flows/unified_flow_types.hpp>
 #include <ecc_placeopt/legalizer.h>
 #include <ecc_placeopt/liberty_dont_use.h>
@@ -908,19 +909,6 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
   const double target_area_um2 = eff_target * placeable_um2;
 
   // Pass 2: slack-prioritized stepwise downsizing (highest-slack / least-critical first)
-  auto isClockNetworkInst = [&](ieco::InstId id) -> bool {
-    for (ieco::PinId p : design.instPins(id)) {
-      if (!design.isPinAlive(p)) continue;
-      if (timing.isClockPin(p)) return true;
-      const ieco::NetId n = design.pinNet(p);
-      if (n != ieco::kInvalidId && design.isNetAlive(n) &&
-          (design.isClockNet(n) || timing.isClockNet(n))) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   for (int round = 0; round < 8 && cur_area_um2 > target_area_um2; ++round) {
     const bool allow_seq = (round >= 5);
     struct DownCand {
@@ -933,17 +921,10 @@ PreplaceAreaRecoveryResult recoverPreplaceOverUtilization(
     cands.reserve(design.aliveInstCount() / 2);
 
     for (uint32_t id = 0; id < design.numInstSlots(); ++id) {
-      if (!design.isInstAlive(id) || design.isInstFixed(id) || design.isInstProtected(id)) continue;
-      if (respect_dont_touch && design.isInstDontTouch(id)) continue;
-      const ieco::MasterId cur_m = design.instMaster(id);
-      if (!design.isMasterCore(cur_m) || design.isMasterFiller(cur_m) ||
-          design.isMasterEndcap(cur_m) || design.isMasterWelltap(cur_m)) {
+      if (!detail::isEligibleForPreplaceAreaDownsize(design, timing, id, respect_dont_touch, allow_seq)) {
         continue;
       }
-      const bool is_seq = design.isInstSequential(id);
-      if (!allow_seq && (is_seq || isClockNetworkInst(id))) continue;
-      if (allow_seq && !is_seq && isClockNetworkInst(id)) continue;
-
+      const ieco::MasterId cur_m = design.instMaster(id);
       const auto* cur_info = candidates.info(cur_m);
       const auto cur_sz = design.masterSize(cur_m);
       const double cur_a = static_cast<double>(cur_sz.w) * static_cast<double>(cur_sz.h) * inv_dbu2;

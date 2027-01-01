@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "ecc_placeopt/db/abc_bridge/abc_liberty_builder.hpp"
+#include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -181,10 +182,7 @@ BuiltGenlib buildGenlibFromIeco(const ieco::DesignView& design,
       }
       if (!design.isMasterCore(mid)) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!isResynthesisMaster(timing, mid)) continue;
       const auto terms = design.masterTermNames(mid);
       std::string out_term;
       std::vector<ieco::LogicTermToken> rpn;
@@ -244,10 +242,7 @@ BuiltGenlib buildGenlibFromIeco(const ieco::DesignView& design,
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid)) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!isResynthesisMaster(timing, mid)) continue;
       const std::string libname = timing.masterLibraryName(mid);
       const double leak = timing.cellLeakagePowerW(mid);
       if (!libname.empty() && std::isfinite(leak) && leak > 0.0) {
@@ -267,10 +262,7 @@ BuiltGenlib buildGenlibFromIeco(const ieco::DesignView& design,
       for (ieco::MasterId mid = 0; mid < nm; ++mid) {
         if (!design.isMasterCore(mid)) continue;
         if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-        if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+        if (!isResynthesisMaster(timing, mid)) continue;
         const std::string libname = timing.masterLibraryName(mid);
         auto it = lib_med.find(libname);
         if (it != lib_med.end() && it->second < max_med * 0.85) {
@@ -308,10 +300,7 @@ BuiltGenlib buildGenlibFromIeco(const ieco::DesignView& design,
     if (!design.isMasterCore(mid)) continue;
     if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
     if (slow_vt_mask[mid]) continue;
-    if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-        timing.isMasterThreeState(mid)) {
-      continue;
-    }
+    if (!isResynthesisMaster(timing, mid)) continue;
     const std::string mname(design.masterName(mid));
     if (mname.empty()) continue;
     if (opts.exclude_delay_cells && analysis::isDelayCellName(mname)) continue;
@@ -573,10 +562,7 @@ BuiltSclLib buildSclLibFromIeco(const ieco::DesignView& design,
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid)) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+      if (!isResynthesisMaster(timing, mid)) continue;
       const std::string libname = timing.masterLibraryName(mid);
       const double leak = timing.cellLeakagePowerW(mid);
       if (!libname.empty() && std::isfinite(leak) && leak > 0.0) {
@@ -596,10 +582,7 @@ BuiltSclLib buildSclLibFromIeco(const ieco::DesignView& design,
       for (ieco::MasterId mid = 0; mid < nm; ++mid) {
         if (!design.isMasterCore(mid)) continue;
         if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-        if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-          timing.isMasterThreeState(mid)) {
-        continue;
-      }
+        if (!isResynthesisMaster(timing, mid)) continue;
         const std::string libname = timing.masterLibraryName(mid);
         auto it = lib_med.find(libname);
         if (it != lib_med.end() && it->second < max_med * 0.85) {
@@ -620,7 +603,7 @@ BuiltSclLib buildSclLibFromIeco(const ieco::DesignView& design,
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
       if (!design.isMasterCore(mid) || slow_vt_mask[mid]) continue;
       if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
-      if (!timing.isMasterBuffer(mid)) continue;
+      if (timing.isMasterMacro(mid) || !timing.isMasterBuffer(mid)) continue;
       const auto arcs = timing.masterNldmArcs(mid, ieco::CornerMode::kLate);
       if (arcs.size() != 1) continue;
       const auto& a = arcs.front();
@@ -744,10 +727,7 @@ BuiltSclLib buildSclLibFromIeco(const ieco::DesignView& design,
     if (!design.isMasterCore(mid)) continue;
     if (opts.respect_dont_use && design.isDontUseMaster(mid)) continue;
     if (slow_vt_mask[mid]) continue;
-    if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-        timing.isMasterThreeState(mid)) {
-      continue;
-    }
+    if (!isResynthesisMaster(timing, mid)) continue;
     const std::string mname(design.masterName(mid));
     if (mname.empty()) continue;
     if (opts.exclude_delay_cells && analysis::isDelayCellName(mname)) continue;

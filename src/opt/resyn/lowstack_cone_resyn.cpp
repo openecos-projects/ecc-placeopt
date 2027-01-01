@@ -20,6 +20,7 @@
 #include "ecc_placeopt/db/abc_bridge/abc_liberty_builder.hpp"
 #include "ecc_placeopt/db/abc_bridge/cone_extractor.hpp"
 #include "ecc_placeopt/db/abc_bridge/cone_splicer.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ieco/eco_transaction.hpp"
 
 namespace ecc_placeopt::opt {
@@ -138,10 +139,7 @@ bool isEligibleCombInst(const ieco::DesignView& design, const ieco::TimingView& 
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
   const ieco::MasterId mid = design.instMaster(inst);
   if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) return false;
-  if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-      timing.isMasterThreeState(mid)) {
-    return false;
-  }
+  if (!abc_bridge::isResynthesisMaster(timing, mid)) return false;
   auto isNetProt = [&](ieco::NetId nid) {
     return prot_cache ? prot_cache->isProtected(design, timing, nid)
                       : abc_bridge::isProtectedOrClockOrTristateNet(design, timing, nid);
@@ -211,32 +209,12 @@ void stripInternalBuffers(ieco::DesignView& design, const ieco::TimingView& timi
   kept.reserve(spliced_insts.size());
   for (ieco::InstId inst : spliced_insts) {
     if (inst == ieco::kInvalidId || !design.isInstAlive(inst)) continue;
-    if (!timing.isMasterBuffer(design.instMaster(inst))) {
+    ieco::NetId in_net, out_net;
+    if (!detail::canSafelyRemoveRepeater(design, timing, inst, in_net, out_net)) {
       kept.push_back(inst);
       continue;
     }
-    ieco::PinId in_pin = ieco::kInvalidId;
-    ieco::PinId out_pin = ieco::kInvalidId;
-    uint32_t in_cnt = 0;
-    for (ieco::PinId p : design.instPins(inst)) {
-      if (!design.isPinAlive(p)) continue;
-      if (design.pinDir(p) == ieco::PinDir::kInput) {
-        in_pin = p;
-        ++in_cnt;
-      } else if (design.pinDir(p) == ieco::PinDir::kOutput) {
-        out_pin = p;
-      }
-    }
-    if (in_cnt != 1u || in_pin == ieco::kInvalidId || out_pin == ieco::kInvalidId) {
-      kept.push_back(inst);
-      continue;
-    }
-    const ieco::NetId in_net = design.pinNet(in_pin);
-    const ieco::NetId out_net = design.pinNet(out_pin);
-    if (in_net == ieco::kInvalidId || out_net == ieco::kInvalidId || in_net == out_net) {
-      kept.push_back(inst);
-      continue;
-    }
+    const auto out_pin = design.netDriverPin(out_net);
     std::size_t out_sinks = 0;
     for (ieco::PinId p : design.netPins(out_net)) {
       if (p != out_pin && design.isPinAlive(p)) ++out_sinks;
@@ -269,10 +247,7 @@ CombStats measureCombStats(const ieco::DesignView& design, const ieco::TimingVie
     const ieco::MasterId mid = design.instMaster(inst);
     if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) continue;
     st.area_um2 += static_cast<double>(design.masterSize(mid).area()) * inv_dbu2;
-    if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-        timing.isMasterThreeState(mid)) {
-      continue;
-    }
+    if (!abc_bridge::isResynthesisMaster(timing, mid)) continue;
     ++st.comb_gates;
     uint32_t in_cnt = 0;
     for (ieco::PinId p : design.instPins(inst)) {
@@ -469,7 +444,7 @@ LowStackPhysicalLens captureLowStackPhysicalLens(
   std::vector<std::pair<float, ieco::PinId>> eps;
   for (ieco::PinId ep : timing.allEndpointPins()) {
     if (!design.isPinAlive(ep)) continue;
-    const float sl = timing.pinWorstSlack(ep, late);
+    const float sl = timing.endpointWorstSlack(ep, late);
     eps.emplace_back(std::isfinite(sl) ? sl : 1e9f, ep);
   }
   std::sort(eps.begin(), eps.end(), [](const auto& a, const auto& b) {
@@ -670,7 +645,7 @@ LowStackConeResynResult runLowStackConeResyn(ieco::EcoSession& session,
     std::vector<std::pair<float, ieco::PinId>> eps;
     for (ieco::PinId ep : timing.allEndpointPins()) {
       if (!design.isPinAlive(ep)) continue;
-      const float sl = timing.pinWorstSlack(ep, ieco::CornerMode::kLate);
+      const float sl = timing.endpointWorstSlack(ep, ieco::CornerMode::kLate);
       eps.emplace_back(std::isfinite(sl) ? sl : 1e9f, ep);
     }
     std::sort(eps.begin(), eps.end(), [](const auto& a, const auto& b) {

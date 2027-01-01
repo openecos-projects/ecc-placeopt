@@ -4,14 +4,27 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
 
 namespace ecc_placeopt::opt {
 namespace {
+
+bool isLikelyLatch(std::string_view master_name) {
+  std::string name(master_name);
+  for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  if (name.find("DFF") != std::string::npos) return false;
+  for (const char* token : {"LHQ", "TLAT", "DLH", "DLL", "DLAT", "LATCH"}) {
+    if (name.find(token) != std::string::npos) return true;
+  }
+  return false;
+}
 
 bool evalRpnTruthTable(const std::vector<ieco::LogicTermToken>& rpn,
                        const std::vector<std::string>& vars, uint64_t mask, uint64_t& out) {
@@ -108,12 +121,17 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
   if (!design.isAttached() || !timing.isAttached()) return;
 
   const uint32_t nm = design.numMasters();
+  // Liberty macros can have LEF CLASS CORE and an ordinary Boolean function.
+  // Filter before building info_map_, the source of all replacement tables.
+  auto eligible = [&](ieco::MasterId mid) {
+    return design.isMasterCore(mid) && !timing.isMasterMacro(mid) &&
+           !(respect_dont_use && design.isDontUseMaster(mid));
+  };
   std::vector<std::pair<std::string, double>> vt_obs;
   vt_obs.reserve(nm);
 
   for (ieco::MasterId mid = 0; mid < nm; ++mid) {
-    if (!design.isMasterCore(mid)) continue;
-    if (respect_dont_use && design.isDontUseMaster(mid)) continue;
+    if (!eligible(mid)) continue;
     const double leak = timing.cellLeakagePowerW(mid);
     const std::string libname = timing.masterLibraryName(mid);
     if (!libname.empty() && std::isfinite(leak) && leak > 0.0) {
@@ -125,12 +143,12 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
   if (vt_groups_.rank.size() > kMaxVtGroups) {
     std::vector<std::pair<std::string, std::string>> peers;
     for (ieco::MasterId mid = 0; mid < nm; ++mid) {
-      if (!design.isMasterCore(mid) || (respect_dont_use && design.isDontUseMaster(mid))) continue;
+      if (!eligible(mid)) continue;
       const auto name = timing.masterLibraryName(mid);
       if (!vt_groups_.rank.count(name)) continue;
       const auto size = design.masterSize(mid);
       for (auto equiv : timing.equivMasters(mid)) {
-        if (equiv >= mid || (respect_dont_use && design.isDontUseMaster(equiv))) continue;
+        if (equiv >= mid || !eligible(equiv)) continue;
         const auto peer = timing.masterLibraryName(equiv);
         if (peer == name || !vt_groups_.rank.count(peer)) continue;
         const auto other = design.masterSize(equiv);
@@ -141,8 +159,7 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
   }
 
   for (ieco::MasterId mid = 0; mid < nm; ++mid) {
-    if (!design.isMasterCore(mid)) continue;
-    if (respect_dont_use && design.isDontUseMaster(mid)) continue;
+    if (!eligible(mid)) continue;
 
     MasterCandidateInfo info;
     info.master = mid;
@@ -154,6 +171,7 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
     info.vt_rank = vt_groups_.vtOf(timing.masterLibraryName(mid));
     info.is_buffer = timing.isMasterBuffer(mid);
     info.is_inverter = timing.isMasterInverter(mid);
+    info.is_three_state = timing.isMasterThreeState(mid);
     info.is_delay_cell = analysis::isDelayCellName(design.masterName(mid));
 
     float cap_sum = 0.0f;
@@ -176,7 +194,8 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
     info.input_cap_f = (cap_cnt > 0) ? (cap_sum / static_cast<float>(cap_cnt)) : 0.0f;
 
     if (!timing.isMasterSequential(mid) && !timing.isMasterClockGating(mid) &&
-        !info.is_delay_cell && out_terms.size() == 1 && !in_terms.empty() && in_terms.size() <= 6) {
+        !info.is_delay_cell && !info.is_three_state && out_terms.size() == 1 &&
+        !in_terms.empty() && in_terms.size() <= 6) {
       std::sort(in_terms.begin(), in_terms.end());
       const auto fn = timing.masterOutputFunction(mid, out_terms.front());
       const uint64_t mask = (in_terms.size() == 6)
@@ -215,7 +234,7 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
     }
 
     info_map_[mid] = info;
-    if ((info.is_buffer || info.is_inverter) && !info.is_delay_cell) {
+    if ((info.is_buffer || info.is_inverter) && !info.is_delay_cell && !info.is_three_state) {
       repeaters_.push_back(info);
     }
   }
@@ -279,7 +298,10 @@ void CellCandidates::build(const ieco::DesignView& design, const ieco::TimingVie
   std::map<SigKey, std::vector<ieco::MasterId>> by_sig;
   std::unordered_map<ieco::MasterId, SigKey> master_sig;
   for (const auto& [mid, ci] : info_map_) {
-    if (!ci.has_truth_table || ci.is_buffer || ci.is_inverter || ci.is_delay_cell) continue;
+    if (!ci.has_truth_table || ci.is_buffer || ci.is_inverter || ci.is_delay_cell ||
+        ci.is_three_state) {
+      continue;
+    }
     SigKey sk;
     for (const auto& t : design.masterTermNames(mid)) {
       if (!timing.masterOutputFunction(mid, t).empty()) {
@@ -502,11 +524,18 @@ std::vector<ieco::MasterId> CellCandidates::equivMasters(ieco::MasterId current)
 std::vector<ieco::MasterId> CellCandidates::endpointFfCandidates(
     ieco::MasterId current, const ieco::DesignView& design, const ieco::TimingView& timing,
     std::string_view data_term, bool zero_displacement_only, uint32_t max_results) const {
+  auto eligible = [&](ieco::MasterId m) {
+    return m < design.numMasters() && design.isMasterCore(m) && !timing.isMasterMacro(m) &&
+           !timing.isMasterClockGating(m);
+  };
+  if (!max_results || !eligible(current)) return {};
   std::vector<ieco::MasterId> out;
   const auto* cur = info(current);
   auto eq_it = equiv_map_.find(current);
   if (!cur || eq_it == equiv_map_.end()) return out;
 
+  const bool latch = isLikelyLatch(design.masterName(current));
+  const uint32_t cap = latch ? 1u : std::min(max_results, 5u);
   const auto cur_sz = design.masterSize(current);
   const float cur_d_cap =
       timing.masterPinCap(current, data_term, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
@@ -516,11 +545,12 @@ std::vector<ieco::MasterId> CellCandidates::endpointFfCandidates(
     bool same_w;
     int vt_rank;
     float d_cap;
+    float drive_res_ohm;
     double area;
   };
   std::vector<FfCand> pool;
   for (ieco::MasterId em : eq_it->second) {
-    if (em == current) continue;
+    if (em == current || !eligible(em)) continue;
     const auto* ci = info(em);
     if (!ci || ci->is_delay_cell) continue;
     const auto nsz = design.masterSize(em);
@@ -528,26 +558,36 @@ std::vector<ieco::MasterId> CellCandidates::endpointFfCandidates(
     if (zero_displacement_only && nsz.w > cur_sz.w) continue;
     // Never degrade VT on a setup-critical capture FF (LVT->RVT/HVT worsens real setup time!).
     if (ci->vt_rank < cur->vt_rank) continue;
+    const bool better_vt = ci->vt_rank > cur->vt_rank;
+    if (latch && (nsz.w != cur_sz.w || !better_vt)) continue;
     const float d_cap =
         timing.masterPinCap(em, data_term, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
     // Keep faster-VT variants, lower D-pin cap variants, or stronger-drive same/faster-VT variants
-    const bool better_vt = ci->vt_rank > cur->vt_rank;
     const bool lower_d_cap =
         std::isfinite(d_cap) && std::isfinite(cur_d_cap) && d_cap < cur_d_cap * 0.98f;
     const bool stronger_drive = ci->drive_res_ohm < cur->drive_res_ohm * 0.98f;
     if (!better_vt && !lower_d_cap && !stronger_drive) continue;
-    pool.push_back({em, nsz.w == cur_sz.w, ci->vt_rank, std::isfinite(d_cap) ? d_cap : 1e9f,
-                    ci->area_dbu2});
+    constexpr float unknown = std::numeric_limits<float>::infinity();
+    pool.push_back({em, nsz.w == cur_sz.w, ci->vt_rank, std::isfinite(d_cap) ? d_cap : unknown,
+                    std::isfinite(ci->drive_res_ohm) ? ci->drive_res_ohm : unknown, ci->area_dbu2});
   }
+  if (pool.empty()) return {};
   std::sort(pool.begin(), pool.end(), [](const FfCand& a, const FfCand& b) {
     if (a.same_w != b.same_w) return a.same_w > b.same_w;
     if (a.vt_rank != b.vt_rank) return a.vt_rank > b.vt_rank;
-    if (std::abs(a.d_cap - b.d_cap) > 1e-17f) return a.d_cap < b.d_cap;
-    return a.area < b.area;
+    if (a.d_cap != b.d_cap) return a.d_cap < b.d_cap;
+    if (a.area != b.area) return a.area < b.area;
+    return a.mid < b.mid;
   });
+  auto addUnique = [&](ieco::MasterId m) {
+    if (out.size() < cap && std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+  };
+  if (pool.front().same_w && pool.front().vt_rank > cur->vt_rank) addUnique(pool.front().mid);
+  addUnique(std::ranges::min_element(pool, {}, &FfCand::d_cap)->mid);
+  addUnique(std::ranges::min_element(pool, {}, &FfCand::drive_res_ohm)->mid);
   for (const auto& c : pool) {
-    out.push_back(c.mid);
-    if (out.size() >= max_results) break;
+    if (out.size() >= cap) break;
+    addUnique(c.mid);
   }
   return out;
 }
@@ -733,7 +773,7 @@ std::vector<PermutedComplementMaster> CellCandidates::complementMastersPermuted(
   std::vector<PermutedComplementMaster> out;
   const auto* cur = info(current);
   if (!cur || !cur->has_truth_table || cur->is_buffer || cur->is_inverter || cur->is_delay_cell ||
-      cur->num_inputs == 0 || cur->num_inputs > 4) {
+      cur->is_three_state || cur->num_inputs == 0 || cur->num_inputs > 4) {
     return out;
   }
   const size_t n = cur->num_inputs;
@@ -746,7 +786,7 @@ std::vector<PermutedComplementMaster> CellCandidates::complementMastersPermuted(
   std::vector<size_t> perm(n);
   for (const auto& [mid, ci] : info_map_) {
     if (mid == current || !ci.has_truth_table || ci.is_buffer || ci.is_inverter ||
-        ci.is_delay_cell || ci.num_inputs != n) {
+        ci.is_delay_cell || ci.is_three_state || ci.num_inputs != n) {
       continue;
     }
     for (size_t i = 0; i < n; ++i) perm[i] = i;

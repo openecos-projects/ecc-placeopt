@@ -123,10 +123,7 @@ bool isPartitionEligibleInst(const ieco::DesignView& design, const ieco::TimingV
   if (design.instStatus(inst) == ieco::PlacementStatus::kFixed) return false;
   const ieco::MasterId mid = design.instMaster(inst);
   if (mid == ieco::kInvalidId || !design.isMasterCore(mid)) return false;
-  if (timing.isMasterSequential(mid) || timing.isMasterClockGating(mid) ||
-      timing.isMasterThreeState(mid)) {
-    return false;
-  }
+  if (!abc_bridge::isResynthesisMaster(timing, mid)) return false;
   if (!allow_removable_hfn &&
       abc_bridge::isProtectedHfnRepeater(design, timing, inst, /*protect_inv=*/true,
                                          /*protect_buf=*/true)) {

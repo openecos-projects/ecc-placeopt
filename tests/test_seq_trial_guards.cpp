@@ -17,6 +17,7 @@
 #include "ecc_placeopt/analysis/local_cone_evaluator.hpp"
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
 #include "ecc_placeopt/analysis/tech_design_scale.hpp"
+#include "ecc_placeopt/flows/route_opt_unified.hpp"
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
@@ -339,19 +340,205 @@ void checkBudgets(analysis::LocalConeEvaluator& eval, const opt::CellCandidates&
         "evaluateSteinerBaseline did not update slowTrialEvaluations");
 }
 
+void checkVtHoldPolishGuards(const fs::path& root) {
+  const fs::path sub = root / "vt_hold_polish";
+  check(fs::create_directory(sub), "Cannot create " + sub.string());
+  writeText(sub / "tech.lef", kTech);
+
+  std::ostringstream lef;
+  lef << "VERSION 5.8 ;\n";
+  auto writeDffVariant = [&](const std::string& lib_name, const std::string& cell_name,
+                             const std::string& lib_file, int ckq_ps, double leakage) {
+    lef << "MACRO " << cell_name << R"LEF(
+ CLASS CORE ; ORIGIN 0 0 ; SIZE 1.2 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+ PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.4 0.2 0.6 ; END END CK
+ PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.4 0.4 0.6 ; END END D
+ PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.4 0.7 0.6 ; END END Q
+END )LEF" << cell_name << "\n";
+    std::ostringstream lib;
+    lib << "library(" << lib_name << ") {" << kLibertyTables
+        << "  cell(" << cell_name << ") { area : 1.2; cell_leakage_power : " << leakage << R"LIB(;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.004; }
+    pin(D) { direction : input; capacitance : 0.002;
+      timing() { related_pin : "CK"; timing_type : setup_rising;
+        rise_constraint(check2) { values("30, 30", "30, 30"); }
+        fall_constraint(check2) { values("30, 30", "30, 30"); }
+      }
+      timing() { related_pin : "CK"; timing_type : hold_rising;
+        rise_constraint(check2) { values("60, 60", "60, 60"); }
+        fall_constraint(check2) { values("60, 60", "60, 60"); }
+      }
+    }
+    pin(Q) { direction : output; function : "IQ"; max_capacitance : 0.1;
+      timing() { related_pin : "CK"; timing_type : rising_edge;
+        cell_rise(delay2) { values(")LIB" << ckq_ps << ", " << ckq_ps + 5 << "\", \""
+        << ckq_ps + 2 << ", " << ckq_ps + 7 << R"LIB("); }
+        cell_fall(delay2) { values(")LIB" << ckq_ps << ", " << ckq_ps + 5 << "\", \""
+        << ckq_ps + 2 << ", " << ckq_ps + 7 << R"LIB("); }
+        rise_transition(delay2) { values("15, 25", "20, 30"); }
+        fall_transition(delay2) { values("15, 25", "20, 30"); }
+      }
+    }
+  }
+}
+)LIB";
+    writeText(sub / lib_file, lib.str());
+  };
+  writeDffVariant("vt_lvt", "DFFX1_LVT", "lvt.lib", 25, 100.0);
+  writeDffVariant("vt_rvt", "DFFX1_RVT", "rvt.lib", 70, 10.0);
+  writeDffVariant("vt_hvt", "DFFX1_HVT", "hvt.lib", 110, 1.0);
+  lef << "END LIBRARY\n";
+  writeText(sub / "cells.lef", lef.str());
+
+  constexpr int kDataPaths = 6;
+  std::ostringstream def, ck_conns, in_conns;
+  def << R"DEF(VERSION 5.8 ;
+DESIGN vt_hold_trials ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 80000 4000 ) ;
+ROW row0 core 1000 1000 N DO 390 BY 1 STEP 200 0 ;
+COMPONENTS )DEF" << (2 + 2 * kDataPaths) << " ;\n";
+  def << "- div_ff DFFX1_LVT + PLACED ( 2000 1000 ) N ;\n";
+  def << "- div_cap DFFX1_LVT + PLACED ( 4000 1000 ) N ;\n";
+  ck_conns << " ( div_ff CK ) ( div_cap CK )";
+  for (int i = 0; i < kDataPaths; ++i) {
+    def << "- launch" << i << " DFFX1_LVT + PLACED ( " << 8000 + 4000 * i << " 1000 ) N ;\n";
+    def << "- cap" << i << " DFFX1_LVT + PLACED ( " << 10000 + 4000 * i << " 1000 ) N ;\n";
+    ck_conns << " ( launch" << i << " CK ) ( cap" << i << " CK )";
+    in_conns << " ( launch" << i << " D )";
+  }
+  def << R"DEF(END COMPONENTS
+PINS 3 ;
+- clk + NET clk + DIRECTION INPUT + USE CLOCK + FIXED ( 0 1000 ) N ;
+- din + NET din + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 2000 ) N ;
+- div_in + NET div_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 3000 ) N ;
+END PINS
+NETS )DEF" << (4 + kDataPaths) << " ;\n";
+  def << "- clk ( PIN clk )" << ck_conns.str() << " + USE CLOCK ;\n";
+  def << "- din ( PIN din )" << in_conns.str() << " ;\n";
+  def << "- div_in ( PIN div_in ) ( div_ff D ) ;\n";
+  def << "- div_net ( div_ff Q ) ( div_cap D ) + USE CLOCK ;\n";
+  for (int i = 0; i < kDataPaths; ++i) {
+    def << "- dnet" << i << " ( launch" << i << " Q ) ( cap" << i << " D ) ;\n";
+  }
+  def << "END NETS\nEND DESIGN\n";
+  writeText(sub / "design.def", def.str());
+  writeText(sub / "design.sdc", R"SDC(create_clock -name clk -period 1000 [get_ports clk]
+set_input_delay -clock clk 20 [get_ports din]
+set_input_delay -clock clk 200 [get_ports div_in]
+)SDC");
+
+  ecc_placeopt_native::resetData();
+  ieco::EcoSession session;
+  check(ecc_placeopt_native::initConfig({{}, sub / "out", sub / "feat"}), "vt initConfig failed");
+  check(ecc_placeopt_native::initTechLef(sub / "tech.lef"), "vt initTechLef failed");
+  check(ecc_placeopt_native::initLef({sub / "cells.lef"}), "vt initLef failed");
+  check(ecc_placeopt_native::readDef(sub / "design.def"), "vt readDef failed");
+  auto& design = session.design();
+  check(design.attachFromCurrentIdm(), "vt DesignView attach failed");
+  design.setClockNet(design.findNet("div_net"), true);
+  ieco::OpenStaAttachConfig config;
+  config.max_lib_paths = {(sub / "lvt.lib").string(), (sub / "rvt.lib").string(),
+                          (sub / "hvt.lib").string()};
+  config.min_lib_paths = config.max_lib_paths;
+  config.sdc_path = (sub / "design.sdc").string();
+  config.thread_count = 1;
+  check(session.timing().attachFromOpenSta(config), "vt OpenSTA attach failed");
+  session.timing().updateIncremental();
+
+  analysis::ParasiticEstimator parasitics(design, session.timing());
+  analysis::LocalConeEvaluator eval(session, parasitics);
+  opt::CellCandidates cells;
+  cells.build(design, session.timing());
+  const auto scale = analysis::TechDesignScale::calibrate(design, session.timing());
+
+  const auto lvt = design.findMaster("DFFX1_LVT");
+  const auto* lvt_info = cells.info(lvt);
+  check(lvt_info != nullptr, "Missing LVT FF candidate info");
+  bool has_slower_vt = false;
+  for (ieco::MasterId cm : cells.sameDriveVtCandidates(lvt)) {
+    const auto* ci = cells.info(cm);
+    if (ci && ci->vt_rank < lvt_info->vt_rank) has_slower_vt = true;
+  }
+  check(has_slower_vt, "Expected at least one slower same-drive VT candidate for DFFX1_LVT");
+
+  const auto div_ff = design.findInst("div_ff");
+  check(opt::detail::isProtectedClockComb(design, session.timing(), div_ff),
+        "Clock-driving divider FF must be protected");
+
+  // 1. Deterministic max_eval_trials cap stops inside the available paths.
+  eval.setSlowTrialThresholdMs(std::numeric_limits<double>::infinity());
+  const uint64_t eval_before = eval.trialEvaluations();
+  const uint32_t capped_swaps = flows::runZeroDispVtHoldPolish(
+      session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/2u, /*max_slow_trials=*/0u);
+  check(eval.trialEvaluations() - eval_before == 2u && capped_swaps >= 1u && capped_swaps <= 2u &&
+            design.instMaster(div_ff) == lvt,
+        "runZeroDispVtHoldPolish max_eval_trials cap or divider guard failed");
+
+  // 2. Slow-trial circuit breaker stops early even with generous max_eval_trials.
+  eval.setSlowTrialThresholdMs(0.0);
+  const uint64_t slow_before = eval.slowTrialEvaluations();
+  const uint32_t slow_swaps = flows::runZeroDispVtHoldPolish(
+      session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/2u);
+  check(eval.slowTrialEvaluations() - slow_before == 2u && slow_swaps >= 1u && slow_swaps <= 2u &&
+            design.instMaster(div_ff) == lvt,
+        "runZeroDispVtHoldPolish max_slow_trials circuit breaker failed");
+
+  // 3. With ample budget, remaining normal data launch FFs swap to slower VT while divider stays LVT.
+  eval.setSlowTrialThresholdMs(std::numeric_limits<double>::infinity());
+  const uint32_t rest_swaps = flows::runZeroDispVtHoldPolish(
+      session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/16u);
+  check(capped_swaps + slow_swaps + rest_swaps >= static_cast<uint32_t>(kDataPaths),
+        "Normal data launch FFs should still be swapped when budget allows");
+  check(design.instMaster(div_ff) == lvt,
+        "Clock-driving divider FF was illegally swapped by runZeroDispVtHoldPolish");
+  for (int i = 0; i < kDataPaths; ++i) {
+    const auto li = design.findInst("launch" + std::to_string(i));
+    check(design.instMaster(li) != lvt,
+          "Data launch FF launch" + std::to_string(i) + " was not slowed down");
+  }
+
+  // 4. Positive-hold cushion endpoints (now at RVT/HVT) still respect the slow-trial breaker
+  //    through the full-incremental confirmation path when hold_margin exceeds current cushion.
+  const auto rvt = design.findMaster("DFFX1_RVT");
+  for (int i = 0; i < kDataPaths; ++i) {
+    const auto li = design.findInst("launch" + std::to_string(i));
+    check(design.replaceMaster(li, rvt), "Failed to set launch FF to RVT for cushion test");
+    session.timing().markDirtyInst(li);
+  }
+  session.timing().updateIncremental();
+  eval.setSlowTrialThresholdMs(0.0);
+  const uint64_t cushion_slow_before = eval.slowTrialEvaluations();
+  const uint32_t cushion_swaps = flows::runZeroDispVtHoldPolish(
+      session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/3u);
+  const uint64_t cushion_slow_used = eval.slowTrialEvaluations() - cushion_slow_before;
+  check(cushion_slow_used == 3u && design.instMaster(div_ff) == lvt,
+        "Cushion-only full-incremental VT hold polish did not respect slow-trial breaker (used=" +
+            std::to_string(cushion_slow_used) + ", swaps=" + std::to_string(cushion_swaps) +
+            ", rvt_cands=" + std::to_string(cells.sameDriveVtCandidates(rvt).size()) + ")");
+}
+
 }  // namespace
 
 int main() {
   try {
     const TempDirGuard temp;
-    ieco::EcoSession session;
-    loadDesign(temp.root, session);
-    analysis::ParasiticEstimator parasitics(session.design(), session.timing());
-    analysis::LocalConeEvaluator eval(session, parasitics);
-    opt::CellCandidates cells;
-    cells.build(session.design(), session.timing());
-    checkOperators(eval, cells);
-    checkBudgets(eval, cells);
+    {
+      ieco::EcoSession session;
+      loadDesign(temp.root, session);
+      analysis::ParasiticEstimator parasitics(session.design(), session.timing());
+      analysis::LocalConeEvaluator eval(session, parasitics);
+      opt::CellCandidates cells;
+      cells.build(session.design(), session.timing());
+      checkOperators(eval, cells);
+      checkBudgets(eval, cells);
+    }
+    checkVtHoldPolishGuards(temp.root);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "seq_trial_guards failed: " << e.what() << '\n';

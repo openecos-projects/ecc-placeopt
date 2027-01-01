@@ -29,7 +29,9 @@ namespace ecc_placeopt::flows {
 /// Repair hold with same-footprint VT swaps, respecting the setup margin.
 uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session, analysis::LocalConeEvaluator& eval,
                                  const opt::CellCandidates& candidates, float hold_margin_s,
-                                 float d_fo4_s, uint32_t max_swaps, float setup_margin_s);
+                                 float d_fo4_s, uint32_t max_swaps, float setup_margin_s,
+                                 uint32_t max_eval_trials = 1024u,
+                                 uint32_t max_slow_trials = 16u);
 
 /// A setup-clean corner can still require slew or capacitance repair.
 inline bool needsAdditionalSetupCornerPolish(float setup_tns_s, uint32_t slew_violations,

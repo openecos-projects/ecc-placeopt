@@ -28,11 +28,13 @@
 #include "ecc_placeopt/opt/candidates/delay_penalty.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
+#include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
 #include "ecc_placeopt/opt/repair/repair_design.hpp"
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
 #include "ecc_placeopt/opt/repair/repeater_tree_opt.hpp"
+#include "ecc_placeopt/opt/repair/setup_ops.hpp"
 
 namespace ecc_placeopt::flows {
 
@@ -379,7 +381,8 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                                  analysis::LocalConeEvaluator& eval,
                                  const opt::CellCandidates& candidates,
                                  float hold_margin_s, float d_fo4_s, uint32_t max_swaps,
-                                 float setup_margin_s) {
+                                 float setup_margin_s, uint32_t max_eval_trials,
+                                 uint32_t max_slow_trials) {
   auto& design = session.design();
   auto& timing = session.timing();
   const float eff_hold_target = std::max(0.0f, hold_margin_s);
@@ -414,40 +417,39 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
   const float pre_setup_floor = std::max(setup_margin_s, 0.0f) + 8e-12f;
   const float post_setup_floor = std::max(setup_margin_s, 0.0f) + 2e-12f;
 
-  auto isClockComb = [&](ieco::InstId inst) -> bool {
-    const std::string_view iname = design.instName(inst);
-    if (iname.rfind("cts_flow_", 0) == 0 || iname.rfind("uskew_", 0) == 0) return true;
-    if (timing.isMasterClockGating(design.instMaster(inst))) return true;
-    if (design.isInstSequential(inst)) return false;  // Launch FFs are explicitly eligible!
-    for (ieco::PinId p : design.instPins(inst)) {
-      if (!design.isPinAlive(p)) continue;
-      if (timing.isClockPin(p)) return true;
-      const ieco::NetId n = design.pinNet(p);
-      if (n != ieco::kInvalidId && design.isNetAlive(n) &&
-          (design.isClockNet(n) || timing.isClockNet(n))) {
-        return true;
-      }
+  const opt::detail::SetupTrialBudget trial_budget{
+      eval.trialEvaluations(), eval.slowTrialEvaluations(), max_eval_trials, max_slow_trials};
+  bool circuit_logged = false;
+  uint32_t swapped = 0;
+  auto budgetExhausted = [&] {
+    if (!trial_budget.exhausted(eval)) return false;
+    if (!circuit_logged && trial_budget.slowBreakerTripped(eval)) {
+      circuit_logged = true;
+      std::clog << "[HOLD-VT-CIRCUIT] slow_trials="
+                << (eval.slowTrialEvaluations() - trial_budget.slow_trial_start)
+                << " trials=" << (eval.trialEvaluations() - trial_budget.trial_start)
+                << " swaps=" << swapped << "\n";
     }
-    return false;
+    return true;
   };
 
-  uint32_t swapped = 0;
-  for (int pass = 0; pass < 2 && swapped < max_swaps; ++pass) {
+  for (int pass = 0; pass < 2 && swapped < max_swaps && !budgetExhausted(); ++pass) {
     uint32_t pass_swaps = 0;
     std::unordered_set<ieco::InstId> tried;
     const auto early_ends = timing.findPathEnds(ieco::CornerMode::kEarly, 512);
     for (const auto& pe : early_ends) {
-      if (pe.slack_s >= eff_hold_target || swapped >= max_swaps) break;
+      if (pe.slack_s >= eff_hold_target || swapped >= max_swaps || budgetExhausted()) break;
       const ieco::InstId cap_inst =
           (!design.pinIsIoPort(pe.endpoint_pin) && design.isPinAlive(pe.endpoint_pin))
               ? design.pinInst(pe.endpoint_pin)
               : ieco::kInvalidId;
       for (ieco::PinId p : pe.path_pins) {
-        if (swapped >= max_swaps) break;
+        if (swapped >= max_swaps || budgetExhausted()) break;
         if (p == pe.endpoint_pin || !design.isPinAlive(p) || design.pinIsIoPort(p)) continue;
         const ieco::InstId inst = design.pinInst(p);
         if (inst == ieco::kInvalidId || !design.isInstAlive(inst) ||
-            design.isInstProtected(inst) || isClockComb(inst)) {
+            design.isInstProtected(inst) ||
+            opt::detail::isProtectedClockComb(design, timing, inst)) {
           continue;
         }
         if (design.isInstSequential(inst) && inst == cap_inst && p != pe.path_pins.front() &&
@@ -584,11 +586,13 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                   inst_branch_gained);
         };
         for (ieco::MasterId cand_m : slower) {
+          if (budgetExhausted()) break;
           analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
           if (!design.replaceMaster(inst, cand_m)) continue;
           if (!passesScreen(trial.evaluateTrial(watched, local_nets))) continue;
           // Local projection clamps positive WNS. Only a full trial can price the setup spend.
           if (cushion_only_ep || has_r2r_setup_guard) {
+            if (budgetExhausted()) break;
             const auto full_after = trial.evaluateFullIncremental(watched, local_nets);
             if (!full_after.validFullHoldTrial() || !passesScreen(full_after)) continue;
             const float after_r2r = opt::detail::computeRawReg2RegSetupWns(design, timing);

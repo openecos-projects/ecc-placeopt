@@ -847,8 +847,8 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     }
   }
   const bool use_batched_soc_mode =
-      (num_live_insts >= 100000u && hfn_nets.size() >= 400u) ||
-      (num_live_insts >= 75000u && hfn_nets.size() >= 1000u && res.util_before < 0.80) ||
+      (num_live_insts >= 20000u && hfn_nets.size() >= 64u) ||
+      (hfn_nets.size() >= 256u) ||
       (max_hfn_fanout >= 8192u);
 
   // Build unified dual-polarity repeater palette once for the entire chip!

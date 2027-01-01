@@ -1143,8 +1143,21 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                        });
     }
 
-    for (const auto& vn : viol_nets) {
-      if (opts.max_nets_to_edit > 0 && edited_nets_seen.size() >= opts.max_nets_to_edit) break;
+    // Topological wave-batched pass execution: independent nets repair with zero mid-wave
+    // STA syncs; upstream-mutated downstream nets defer to the next sub-wave and share a
+    // single authoritative tv.updateIncremental() at the wave boundary (never per net!).
+    std::vector<const PassViolNet*> active_wave;
+    active_wave.reserve(viol_nets.size());
+    for (const auto& vn_item : viol_nets) active_wave.push_back(&vn_item);
+    std::vector<const PassViolNet*> deferred_wave;
+    bool sta_dirty_in_wave = false;
+    constexpr int kMaxSubwavesPerPass = 3;
+
+    for (int subwave = 0; subwave < kMaxSubwavesPerPass && !active_wave.empty(); ++subwave) {
+      deferred_wave.clear();
+      for (const PassViolNet* vn_ptr : active_wave) {
+        const auto& vn = *vn_ptr;
+        if (opts.max_nets_to_edit > 0 && edited_nets_seen.size() >= opts.max_nets_to_edit) break;
       const ieco::NetId nid = vn.nid;
       if (!dv.isNetAlive(nid)) continue;
       if (opts.respect_dont_touch && dv.isDontTouchNet(nid)) continue;
@@ -1231,7 +1244,17 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             }
           }
           if (upstream_invalidated) {
-            tv.updateIncremental();
+            if (sta_dirty_in_wave) {
+              if (subwave + 1 < kMaxSubwavesPerPass) {
+                deferred_wave.push_back(vn_ptr);
+                continue;
+              }
+              if (pass + 1u < opts.max_passes) {
+                continue;
+              }
+              tv.updateIncremental();
+              sta_dirty_in_wave = false;
+            }
             active_drv_early_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kEarly);
             active_drv_late_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kLate);
             drv_out_term = std::string(dv.pinTermName(drv));
@@ -1460,6 +1483,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               parasitics.refreshNet(nid, /*force_reestimate_spef=*/true);
               gr_dirty_nets.insert(nid);
               upstream_mutated_nets.insert(nid);
+              sta_dirty_in_wave = true;
               for (const auto& g : in_guards) {
                 float total_old = 0.0f;
                 float total_new = 0.0f;
@@ -2173,6 +2197,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           if (use_abacus) abacus->commitTx();
           btx.commit();
           upstream_mutated_nets.insert(nid);
+          sta_dirty_in_wave = true;
           for (const auto& ins : edits.insertions) {
             if (!ins.ok()) continue;
             ++res.inserted_buffers;
@@ -2192,6 +2217,16 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           btx.rollback();
         }
       }
+      }
+      if (deferred_wave.empty() ||
+          (opts.max_nets_to_edit > 0 && edited_nets_seen.size() >= opts.max_nets_to_edit)) {
+        break;
+      }
+      if (sta_dirty_in_wave) {
+        tv.updateIncremental();
+        sta_dirty_in_wave = false;
+      }
+      active_wave.swap(deferred_wave);
     }
 
     if (!pass_changed) break;

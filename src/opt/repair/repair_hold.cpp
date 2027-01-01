@@ -2,6 +2,7 @@
 #include "ecc_placeopt/opt/repair/repair_hold.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -361,7 +362,115 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
   const float target_h = std::max(0.0f, opts.hold_margin_s);
   const float raw_h0 =
       std::isfinite(m0_det.raw_hold_wns) ? m0_det.raw_hold_wns : m0.hold_wns;
-  if (raw_h0 >= target_h) return res;
+
+  auto& routing = session.routing();
+  struct RouteCheckpoint {
+    ieco::RoutingView& routing;
+    ieco::RouteSnapshot routes;
+    std::vector<ieco::NetId> dirty;
+    std::vector<analysis::SavedNetRc> original_rcs;
+    std::vector<ieco::NetId> uncached_nets;
+    std::unordered_set<ieco::NetId> saved;
+
+    explicit RouteCheckpoint(ieco::RoutingView& rv, uint32_t slots) : routing(rv), dirty(rv.dirtyNets()) {
+      // ExactEgr journals changes lazily. Other routers can reroute any overflow net.
+      std::vector<ieco::NetId> nets;
+      if (!rv.isUsingExactEgr()) {
+        // Restoring an empty route clears timing parasitics, including placement/SPEF RC.
+        for (ieco::NetId net = 0; net < slots; ++net) {
+          if (rv.netRouteTree(net).valid() || std::binary_search(dirty.begin(), dirty.end(), net)) {
+            nets.push_back(net);
+          }
+        }
+      }
+      routes = rv.snapshotRoutes(nets);
+    }
+    ~RouteCheckpoint() { routing.releaseSnapshot(routes); }
+  };
+  using Trial = analysis::LocalConeEvaluator::TrialScope;
+  auto saveRc = [&](RouteCheckpoint& snap, ieco::NetId net, const Trial* trial = nullptr) {
+    // First observation wins across the chunk, including cache misses. Reconstructing
+    // RC now could use speculative pin coordinates or a collateral reroute.
+    if (!snap.saved.insert(net).second) return;
+    if (trial && trial->hasOriginalNetRc(net)) {
+      snap.original_rcs.push_back(trial->originalNetRc(net));
+    } else if (parasitics.hasCachedNetRc(net)) {
+      snap.original_rcs.push_back(parasitics.snapshotNetRc(net));
+    } else {
+      snap.uncached_nets.push_back(net);
+    }
+  };
+  auto checkpointRoutes = [&](const Trial* trial = nullptr) {
+    parasitics.setRoutingView(&routing);
+    auto snap = std::make_unique<RouteCheckpoint>(routing, dv.numNetSlots());
+    for (auto net : snap->dirty) saveRc(*snap, net, trial);
+    return snap;
+  };
+  auto commitTrial = [&](Trial& trial, std::unique_ptr<RouteCheckpoint>& snap) {
+    if (routing.isAttached()) {
+      const auto dirty = trial.collectRoutingDirtyNets();
+      if (!dirty.empty()) {
+        if (!snap) snap = checkpointRoutes(&trial);
+        for (auto net : dirty) saveRc(*snap, net, &trial);
+      }
+    }
+    trial.commit();
+  };
+  auto verifyAndSyncDirtyRoutes = [&](RouteCheckpoint& snap, bool guard_passed, auto rollback_edits) {
+    const float pre_setup_wns = tv.globalMetricsDetailed().metrics.setup_wns;
+    const float pre_raw_r2r = detail::computeRawReg2RegSetupWns(dv, tv);
+    const bool guard_r2r = detail::hasReg2RegSetupGuard(pre_raw_r2r, pre_setup_wns);
+    const auto dirty_now = routing.dirtyNets();
+    for (auto net : dirty_now) saveRc(snap, net);
+
+    std::vector<ieco::NetId> gr_touched;
+    routing.updateDirtyNets(2, &gr_touched);
+    std::vector<ieco::NetId> refresh_nets = dirty_now;
+    for (auto net : gr_touched) {
+      if (std::binary_search(dirty_now.begin(), dirty_now.end(), net)) continue;
+      refresh_nets.push_back(net);
+      saveRc(snap, net);
+    }
+    parasitics.refreshGlobalRouteNetsRc(refresh_nets);
+    tv.updateIncremental();
+    const float post_setup_wns = tv.globalMetricsDetailed().metrics.setup_wns;
+    const float wns_tol = std::max(scale.noiseFloor(), 2e-12f);
+    const bool setup_regressed = std::isfinite(pre_setup_wns) && std::isfinite(post_setup_wns) &&
+                                 post_setup_wns < std::min(pre_setup_wns, 0.0f) - wns_tol;
+    const bool r2r_regressed =
+        guard_r2r && detail::computeRawReg2RegSetupWns(dv, tv) < std::min(pre_raw_r2r, 0.0f) - wns_tol;
+    if (guard_passed && !setup_regressed && !r2r_regressed) return true;
+
+    rollback_edits();
+    if (!routing.restoreRoutes(snap.routes)) {
+      throw std::runtime_error("Post-ZA GR checkpoint unavailable");
+    }
+    for (auto net : snap.dirty) routing.markDirtyNet(net);
+    for (const auto& saved : snap.original_rcs) parasitics.restoreNetRc(saved);
+    for (auto net : snap.uncached_nets) {
+      if (routing.netRouteTree(net).valid()) {
+        parasitics.refreshGlobalRouteNetsRc(std::array{net});
+      } else {
+        parasitics.eraseNetRc(net);
+      }
+    }
+    tv.updateIncremental();
+    std::clog << "[iECO-ZA-HOLD] Rolled back post-ZA GR reroute setup_wns_ps="
+              << pre_setup_wns * 1e12f << "->" << post_setup_wns * 1e12f
+              << " r2r_regressed=" << r2r_regressed << '\n';
+    return false;
+  };
+
+  auto syncPendingRoutes = [&] {
+    if (!routing.isAttached() || routing.dirtyNetCount() == 0) return;
+    const auto snap = checkpointRoutes();
+    verifyAndSyncDirtyRoutes(*snap, true, [] {});
+  };
+  if (raw_h0 >= target_h) {
+    syncPendingRoutes();
+    res.hold_wns_after_s = tv.globalMetrics().hold_wns;
+    return res;
+  }
 
   CellCandidates candidates;
   candidates.build(dv, tv, opts.respect_dont_use);
@@ -451,6 +560,37 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     return !(chk_wns_bad || chk_drv_bad || chk_r2r_wns_bad || chk_cushion_raw_bad);
   };
 
+  // Both the chunk and a single replay need an outer transaction. TrialScope::commit()
+  // publishes dirty nets and closes its own ECO and Abacus frames before GR can run.
+  auto finishEdits = [&](ieco::EcoTransaction& tx, std::unique_ptr<RouteCheckpoint>& snap,
+                         bool guard_passed) {
+    auto rollback = [&] {
+      if (abacus && abacus->active()) abacus->rollbackTx();
+      if (!routing.isAttached()) {
+        tx.rollback();
+        return;
+      }
+      const auto insts = tx.replacedInsts();
+      const auto nets = tx.affectedNets();
+      // Undo events would re-dirty even zero-displacement swaps on ExactEgr.
+      ieco::ScopedCallbackPause pause(session.eventBus());
+      tx.rollback();
+      for (auto inst : insts) tv.markDirtyInst(inst);
+      for (auto net : nets) tv.markDirtyNet(net);
+    };
+    if (snap) {
+      guard_passed = verifyAndSyncDirtyRoutes(*snap, guard_passed, rollback);
+      snap.reset();
+    } else if (!guard_passed) {
+      rollback();
+    }
+    if (guard_passed) {
+      if (abacus && abacus->active()) abacus->commitTx();
+      tx.commit();
+    }
+    return guard_passed;
+  };
+
   bool chunk_aborted_any = false;
   bool exhausted_clean_pass = false;
   for (int pass = 0; pass < 3 && res.swaps < max_swaps && probes < kMaxProbes; ++pass) {
@@ -465,13 +605,13 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
     std::vector<ZaChunkEdit> chunk_edits;
     chunk_edits.reserve(32u);
     std::unordered_set<ieco::NetId> chunk_moved_nets;
+    std::unique_ptr<RouteCheckpoint> chunk_route_snap;
     std::unique_ptr<ieco::EcoTransaction> chunk_tx = std::make_unique<ieco::EcoTransaction>(dv);
     if (abacus && abacus->active()) abacus->beginTx();
     auto flushChunkGuard = [&]() -> bool {
       if (chunk_swaps == 0) return true;
-      if (checkGlobalGuard(chunk_tier, chunk_floor, 1.5e-12f)) {
-        if (abacus && abacus->active()) abacus->commitTx();
-        chunk_tx->commit();
+      const bool guard_passed = checkGlobalGuard(chunk_tier, chunk_floor, 1.5e-12f);
+      if (finishEdits(*chunk_tx, chunk_route_snap, guard_passed)) {
         chunk_swaps = chunk_ff = chunk_trade = 0u;
         chunk_edits.clear();
         chunk_moved_nets.clear();
@@ -480,9 +620,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         if (abacus && abacus->active()) abacus->beginTx();
         return true;
       }
-      // Restore the pre-chunk baseline before replaying individual edits.
-      if (abacus && abacus->active()) abacus->rollbackTx();
-      chunk_tx->rollback();
+      // The pre-chunk baseline is restored before replaying individual edits.
       chunk_tx.reset();
       res.swaps -= chunk_swaps;
       res.ff_swaps -= chunk_ff;
@@ -490,13 +628,9 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
       pass_swaps -= chunk_swaps;
       chunk_swaps = chunk_ff = chunk_trade = 0u;
       if (!chunk_moved_nets.empty()) {
-        const bool gr_att = session.routing().isAttached();
         for (ieco::NetId nid : chunk_moved_nets) {
           if (nid == ieco::kInvalidId || !dv.isNetAlive(nid) || dv.isClockNet(nid)) continue;
-          if (!gr_att || !session.routing().netRouteTree(nid).valid() ||
-              !parasitics.estimateNetGlobalRouteRc(nid)) {
-            parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/true);
-          }
+          parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/true);
           tv.markDirtyNet(nid);
         }
         chunk_moved_nets.clear();
@@ -513,9 +647,13 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
       auto replayOne = [&](const ZaChunkEdit& e, const detail::HoldReplayBaseline& live,
                            SwapTier cur_tier, const detail::HoldCushionSetupFloor& cur_floor) {
         if (!dv.isInstAlive(e.inst)) return false;
-        analysis::LocalConeEvaluator::TrialScope sub_trial(za_eval, e.seeds, e.local_nets);
+        ieco::EcoTransaction edit_tx(dv);
+        if (abacus && abacus->active()) abacus->beginTx();
+        Trial sub_trial(za_eval, e.seeds, e.local_nets);
         auto reject = [&]() {
           sub_trial.rollback();
+          if (abacus && abacus->active()) abacus->rollbackTx();
+          edit_tx.rollback();
           tv.updateIncremental();
           return false;
         };
@@ -533,7 +671,9 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
         const float after_hold = tv.endpointWorstSlack(e.endpoint, ieco::CornerMode::kEarly);
         if (!detail::holdReplayEditAccepted(live, after_hold, sub_eval.raw_hold_wns)) return reject();
         if (sub_eval.global_hold_wns < std::min(live.global_hold, 0.0f) - 1e-12f) return reject();
-        sub_trial.commit();
+        std::unique_ptr<RouteCheckpoint> edit_route_snap;
+        commitTrial(sub_trial, edit_route_snap);
+        if (!finishEdits(edit_tx, edit_route_snap, true)) return false;
         ++res.swaps;
         if (e.is_seq) ++res.ff_swaps;
         if (e.is_tradeoff) ++res.tradeoff_swaps;
@@ -910,7 +1050,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
             if (ok) {
               analysis::LocalConeMetrics committed;
               if (!evaluateSwap(commit_trial, ns.w != cs.w, committed)) continue;
-              commit_trial.commit();
+              commitTrial(commit_trial, chunk_route_snap);
               if (chunk_swaps == 0) {
                 chunk_tier = tier;
                 chunk_floor = trial_floor;
@@ -926,7 +1066,7 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
                 ++chunk_trade;
               }
               ++pass_swaps;
-              if (ns.w != cs.w) {
+              if (!routing.isAttached() && ns.w != cs.w) {
                 for (ieco::NetId ln : local_nets) chunk_moved_nets.insert(ln);
               }
               chunk_edits.push_back({pe.endpoint_pin, inst, best_m, is_seq, allow_za_tradeoff,
@@ -965,16 +1105,10 @@ ZeroAreaHoldResult runZeroAreaHoldClosure(ieco::EcoSession& session,
 
   if (res.swaps > 0) {
     dv.reconnectSupplies();
-    if (session.routing().isAttached() && session.routing().dirtyNetCount() > 0) {
-      parasitics.setRoutingView(&session.routing());
-      std::vector<ieco::NetId> refresh_nets = session.routing().dirtyNets();
-      std::vector<ieco::NetId> gr_touched;
-      session.routing().updateDirtyNets(2, &gr_touched);
-      refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
-      parasitics.refreshGlobalRouteNetsRc(refresh_nets);
-    }
     tv.updateIncremental();
   }
+  // Only work pending on entry can remain after guarded chunk and replay commits.
+  syncPendingRoutes();
   const auto md_end = tv.globalMetricsDetailed();
   const float rh_end =
       std::isfinite(md_end.raw_hold_wns) ? md_end.raw_hold_wns : md_end.metrics.hold_wns;
@@ -1187,10 +1321,17 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   if (!dv.isAttached() || !tv.isAttached()) return res;
 
   tv.updateIncremental();
-  auto m0 = tv.globalMetrics();
-  res.hold_wns_before_s = m0.hold_wns;
-  res.hold_tns_before_s = m0.hold_tns;
-  res.setup_wns_before_s = m0.setup_wns;
+  // Every hold phase spends the same setup budget, including zero-area swaps.
+  const auto m0_det_pre = tv.globalMetricsDetailed();
+  const float initial_setup_wns = m0_det_pre.metrics.setup_wns;
+  const float initial_setup_tns = m0_det_pre.metrics.setup_tns;
+  const float initial_raw_setup_wns =
+      std::isfinite(m0_det_pre.raw_setup_wns) ? m0_det_pre.raw_setup_wns : initial_setup_wns;
+  const float initial_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
+  auto post_za_m = m0_det_pre.metrics;
+  res.hold_wns_before_s = post_za_m.hold_wns;
+  res.hold_tns_before_s = post_za_m.hold_tns;
+  res.setup_wns_before_s = initial_setup_wns;
 
   // Phase 0: Exhaust zero-area / area-shrinking slower-VT & drive downsizing
   // across BOTH combinational gates and sequential launch FFs BEFORE inserting any hold buffers!
@@ -1199,15 +1340,15 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
     res.zero_area_swaps = za.swaps;
     res.zero_area_ff_swaps = za.ff_swaps;
     if (res.zero_area_swaps > 0) {
-      m0 = tv.globalMetrics();
       const auto m0_det_after_za = tv.globalMetricsDetailed();
+      post_za_m = m0_det_after_za.metrics;
       const float raw_h_za = std::isfinite(m0_det_after_za.raw_hold_wns)
                                  ? m0_det_after_za.raw_hold_wns
-                                 : m0.hold_wns;
+                                 : post_za_m.hold_wns;
       if (raw_h_za >= opts.hold_margin_s) {
-        res.hold_wns_after_s = m0.hold_wns;
-        res.hold_tns_after_s = m0.hold_tns;
-        res.setup_wns_after_s = m0.setup_wns;
+        res.hold_wns_after_s = post_za_m.hold_wns;
+        res.hold_tns_after_s = post_za_m.hold_tns;
+        res.setup_wns_after_s = post_za_m.setup_wns;
         std::clog << "[iECO-HOLD] bufs=0 za=" << res.zero_area_swaps
                   << "(ff=" << res.zero_area_ff_swaps << ")"
                   << " hold_wns=" << (res.hold_wns_before_s * 1e12f) << "->"
@@ -1223,9 +1364,9 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                              opts.include_wider_hold_buffers);
   res.narrow_strong_buf = selectNarrowStrongHoldBuffer(dv, tv, scale, opts.respect_dont_use);
   if (res.hold_tiers.empty()) {
-    res.hold_wns_after_s = m0.hold_wns;
-    res.hold_tns_after_s = m0.hold_tns;
-    res.setup_wns_after_s = m0.setup_wns;
+    res.hold_wns_after_s = post_za_m.hold_wns;
+    res.hold_tns_after_s = post_za_m.hold_tns;
+    res.setup_wns_after_s = post_za_m.setup_wns;
     return res;
   }
 
@@ -1248,13 +1389,6 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   const BufferChar* trade_bc = buf_chars.count(trade_buf) ? &buf_chars.at(trade_buf) : nullptr;
   const float min_tier_late_d = trade_bc ? trade_bc->late_delay_s : 25e-12f;
 
-  // Cumulative Setup WNS & TNS Firewall anchored to pre-hold metrics!
-  const auto m0_det_main = tv.globalMetricsDetailed();
-  const float initial_setup_wns = m0.setup_wns;
-  const float initial_setup_tns = m0.setup_tns;
-  const float initial_raw_setup_wns =
-      std::isfinite(m0_det_main.raw_setup_wns) ? m0_det_main.raw_setup_wns : m0.setup_wns;
-  const float initial_raw_r2r_wns = detail::computeRawReg2RegSetupWns(dv, tv);
   const bool has_pos_initial_r2r =
       std::isfinite(initial_raw_r2r_wns) && (initial_raw_r2r_wns > 0.0f);
   const bool has_r2r_setup_guard =
@@ -1357,7 +1491,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
   // real negative hold violations never get silently skipped at Post-CTS or Post-GR!
   const double start_util = currentUtil();
   const auto eff_budget = detail::computeEffectiveHoldBudget(
-      dv.aliveInstCount(), start_util, m0.hold_wns, opts.max_utilization, max_bufs);
+      dv.aliveInstCount(), start_util, post_za_m.hold_wns, opts.max_utilization, max_bufs);
   const bool emergency_dense_hold = eff_budget.emergency_dense;
   const double eff_max_utilization = eff_budget.eff_max_utilization;
   const uint32_t eff_max_bufs = eff_budget.eff_max_bufs;
@@ -2360,6 +2494,10 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                 ieco::PointDbu place_loc = pp.desired_loc;
                 bool site_ok = true;
                 const bool is_neg_hold_plan = detail::isHoldViolating(pp.load_hold_before);
+                const bool is_mandatory_safety_plan =
+                    !is_neg_hold_plan && safety_floor > 0.0f && pp.load_hold_before < safety_floor &&
+                    cur_util < opts.positive_margin_max_utilization;
+                const double eff_cushion_dens_cap = is_mandatory_safety_plan ? 0.96 : 0.92;
                 const bool has_fixed_load = std::any_of(
                     pp.live_loads.begin(), pp.live_loads.end(), [&](ieco::PinId lp) {
                       if (!dv.isPinAlive(lp)) return false;
@@ -2369,14 +2507,16 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                              (dv.isInstFixed(li) || dv.isInstProtected(li));
                     });
                 int64_t eff_buf_disp_dbu = detail::computeEffectiveHoldBufDispDbu(
-                    is_neg_hold_plan, has_fixed_load, cur_util, max_buf_disp_dbu, row_h);
+                    is_neg_hold_plan, has_fixed_load, cur_util, max_buf_disp_dbu, row_h,
+                    /*halo_anchor_dist_dbu=*/0, is_mandatory_safety_plan);
                 ieco::PointDbu cushion_anchor_loc = pp.desired_loc;
                 const int64_t eff_neighbor_disp_dbu =
                     is_neg_hold_plan
                         ? ((cur_util >= 0.92)
                                ? std::max<int64_t>(max_neighbor_disp_dbu, static_cast<int64_t>(24) * row_h)
                                : max_neighbor_disp_dbu)
-                        : std::min<int64_t>(max_neighbor_disp_dbu, static_cast<int64_t>(2) * row_h);
+                        : std::min<int64_t>(max_neighbor_disp_dbu,
+                                            (is_mandatory_safety_plan ? 4LL : 2LL) * row_h);
                 if (abacus && abacus->active()) {
                   const int32_t bw = dv.masterSize(buf_mid).w;
                   auto site_dist = [&](ieco::PointDbu loc) -> int64_t {
@@ -2384,7 +2524,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                            std::abs(int64_t(loc.y) - pp.desired_loc.y);
                   };
                   if (!is_neg_hold_plan) {
-                    // Optional positive-margin hold cushion buffering is strictly gated
+                    // Positive-margin hold buffering is gated
                     // by local free physical site availability & zero local GR congestion.
                     // For recessed fixed macro / IO-pad loads whose pins sit inside a blockage
                     // halo (> 4 rows from the nearest legal stdcell row), bias the search seed
@@ -2416,6 +2556,14 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     if (!has_fixed_load) {
                       feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
                                                      std::max(row_h * 4, bw * 4), 0.92);
+                      if (is_mandatory_safety_plan && !feas.place_buf_ok) {
+                        feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
+                                                       std::max(row_h * 8, bw * 6), 0.95);
+                      }
+                      if (is_mandatory_safety_plan && !feas.place_buf_ok) {
+                        feas = abacus->queryBufferSite(search_pt.x, search_pt.y, bw,
+                                                       std::max(row_h * 16, bw * 10), 0.96);
+                      }
                     } else {
                       static constexpr double kFixedDensTiers[3] = {0.60, 0.80, 0.92};
                       const int32_t rad_tiers[4] = {
@@ -2443,7 +2591,7 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                       cushion_anchor_loc = place_loc;
                       eff_buf_disp_dbu = detail::computeEffectiveHoldBufDispDbu(
                           /*is_neg_hold_plan=*/false, /*has_fixed_load=*/true, cur_util,
-                          max_buf_disp_dbu, row_h, raw_dist);
+                          max_buf_disp_dbu, row_h, raw_dist, is_mandatory_safety_plan);
                     }
                     const int64_t anchor_dist =
                         std::abs(int64_t(place_loc.x) - cushion_anchor_loc.x) +
@@ -2454,7 +2602,8 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                     site_ok = (raw_dist <= eff_buf_disp_dbu) &&
                               detail::holdCushionLocalSiteAllowed(
                                   /*is_neg_hold_plan=*/false, feas.place_buf_ok, feas.local_density,
-                                  loc_ovf, anchor_dist, /*max_neighbor_disp_dbu=*/0, row_h, 0.92);
+                                  loc_ovf, anchor_dist, /*max_neighbor_disp_dbu=*/0, row_h,
+                                  eff_cushion_dens_cap, is_mandatory_safety_plan);
                   } else {
                     const double tier3_dens = (cur_util >= 0.90) ? 0.975 : 0.95;
                     auto feas = abacus->queryBufferSite(pp.desired_loc.x, pp.desired_loc.y, bw,
@@ -2641,12 +2790,18 @@ RepairHoldResult runRepairHold(ieco::EcoSession& session,
                                    static_cast<int64_t>(cushion_anchor_loc.x)) +
                           std::abs(static_cast<int64_t>(buf_loc.y) -
                                    static_cast<int64_t>(cushion_anchor_loc.y));
-                      const bool cushion_anchor_oob =
-                          !is_neg_hold_plan && has_fixed_load &&
-                          (anchor_disp > static_cast<int64_t>(4) * row_h);
-                      if (max_move_dbu > eff_neighbor_disp_dbu || buf_disp > eff_buf_disp_dbu ||
-                          cushion_anchor_oob) {
+                      if (max_move_dbu > eff_neighbor_disp_dbu || buf_disp > eff_buf_disp_dbu) {
                         disp_ok = false;
+                      } else if (!is_neg_hold_plan && buf_loc != place_loc) {
+                        // Abacus may have shifted the buffer away from its approved site.
+                        const int width = std::max(dv.siteWidthDbu(), dv.masterSize(buf_mid).w);
+                        const double density = abacus->localDensityAt(
+                            buf_loc.x, buf_loc.y, std::max(3 * row_h, 4 * width), 2);
+                        const float overflow =
+                            gr_attached ? session.routing().congestionOverflowAt(buf_loc) : 0.0f;
+                        disp_ok = detail::holdCushionLocalSiteAllowed(
+                            false, true, density, overflow, anchor_disp, max_move_dbu, row_h,
+                            eff_cushion_dens_cap, is_mandatory_safety_plan);
                       }
                     }
                   }

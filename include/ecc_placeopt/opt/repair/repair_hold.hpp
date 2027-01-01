@@ -408,6 +408,13 @@ inline bool isHoldViolating(float hold_slack_s) {
   return classifyHoldSlack(hold_slack_s) == HoldState::kViolating;
 }
 
+/// Retry inline swaps only when the standalone wave committed and left
+/// active violations with unexplored candidates.
+inline bool zeroAreaHoldExhausted(bool committed, const ZeroAreaHoldResult& wave,
+                                  float post_hold_wns) {
+  return !committed || wave.converged || !isHoldViolating(post_hold_wns);
+}
+
 enum class SwapTier { kViolation, kMandatory, kOptional };
 
 inline SwapTier holdSwapTier(float endpoint_hold, float global_hold, float safety_floor) {
@@ -464,18 +471,20 @@ inline bool isHoldUpstreamEdgeViolating(float pin_hold_s, float eff_hold_target_
 /// Physical sign boundary (0.0s): any finite slack < 0.0s is HoldState::kViolating.
 inline constexpr float kActiveNegHoldEpsS = 0.0f;
 
-/// Local physical site-availability & congestion gate for optional positive-margin hold cushion
-/// buffering: genuine negative hold (`is_neg_hold_plan == true`) is always allowed to
-/// search legal sites; optional cushion buffering (`!is_neg_hold_plan`) is gated strictly by local
-/// free placement headroom, zero local GR overflow, and tight buffer/neighbor displacement so new
-/// cells are never injected into saturated pockets regardless of global chip utilization.
+/// Positive hold repairs require a free site with no local overflow. Below
+/// the mandatory safety floor, allow a wider search and more neighbor movement.
 inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_site,
                                         double local_density, float local_gr_ovf,
                                         int64_t buf_disp_dbu, int64_t max_neighbor_disp_dbu,
-                                        int64_t row_h_dbu, double max_free_local_dens = 0.92) {
+                                        int64_t row_h_dbu, double max_free_local_dens = 0.92,
+                                        bool is_mandatory_safety_plan = false) {
   if (is_neg_hold_plan) return true;
   if (!has_abacus_site) return false;
   const int64_t rh = std::max<int64_t>(1, row_h_dbu);
+  if (is_mandatory_safety_plan) {
+    return local_density <= max_free_local_dens && local_gr_ovf <= 0.0f &&
+           buf_disp_dbu <= 16 * rh && max_neighbor_disp_dbu <= 4 * rh;
+  }
   if (local_density > max_free_local_dens) return false;
   if (std::isfinite(local_gr_ovf) && local_gr_ovf > 0.0f) return false;
   if (buf_disp_dbu > 4 * rh) return false;
@@ -488,11 +497,12 @@ inline bool holdCushionLocalSiteAllowed(bool is_neg_hold_plan, bool has_abacus_s
 /// the nearest legal standard-cell row by a wide macro halo (> 4..16 rows) in BOTH negative-hold
 /// and positive-margin cushion regimes; honor fixed-load halo clearance BEFORE applying the
 /// 4-row standard-cell cushion clamp (for cushion on fixed loads, allow `halo_anchor_dist + 4*rh`
-/// capped at `96*rh`, while non-fixed cushion buffers stay tightly bounded at `<= 4 * row_h`).
+/// capped at `96*rh`).
 inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fixed_load,
                                               double cur_util, int64_t max_buf_disp_dbu,
                                               int64_t row_h_dbu,
-                                              int64_t halo_anchor_dist_dbu = 0) {
+                                              int64_t halo_anchor_dist_dbu = 0,
+                                              bool is_mandatory_safety_plan = false) {
   const int64_t rh = std::max<int64_t>(1, row_h_dbu);
   if (has_fixed_load) {
     const int64_t fixed_cap = std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(96) * rh);
@@ -506,6 +516,8 @@ inline int64_t computeEffectiveHoldBufDispDbu(bool is_neg_hold_plan, bool has_fi
                              std::max<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(48) * rh));
   }
   if (!is_neg_hold_plan) {
+    // Match the outer mandatory search tier regardless of the optional cushion budget.
+    if (is_mandatory_safety_plan) return 16 * rh;
     return std::min<int64_t>(max_buf_disp_dbu, static_cast<int64_t>(4) * rh);
   }
   if (cur_util >= 0.90) {

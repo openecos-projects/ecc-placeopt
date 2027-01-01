@@ -1141,7 +1141,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       telemetry.stages.push_back(std::move(st));
     };
 
-    auto polishAdditionalSetup = [&] {
+    auto polishAdditionalSetup = [&](bool zero_area_hold_exhausted = false) {
       if (!session.routing().isAttached()) {
         throw std::runtime_error("additional setup could not attach a global router");
       }
@@ -1368,6 +1368,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             uint32_t pri_hold_bufs = 0;
             if (!primary_after.preservesHold(primary_before, cfg.hold_margin_s, &saved_primary)) {
               auto pri_hold_opts = testHoldOptions(cfg, opt_limit);
+              pri_hold_opts.zero_area_first = !zero_area_hold_exhausted;
               pri_hold_opts.max_passes = 1;
               pri_hold_opts.max_buffers_per_pass = 64;
               pri_hold_opts.enable_zone23_tradeoff = false;
@@ -2511,7 +2512,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       opt::ZeroAreaHoldResult za_r;
       GrWaveGuardConfig za_gcfg = hold_gcfg;
       za_gcfg.max_wns_drop_ps = 2.0;
-      if (runGuardedGrWave("zero_area_hold", [&] {
+      const bool za_committed = runGuardedGrWave(
+          "zero_area_hold",
+          [&] {
             syncDirtyGr();
             opt::RepairHoldOptions za_opts;
             za_opts.hold_margin_s = cfg.hold_margin_s;
@@ -2520,14 +2523,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             za_opts.respect_dont_use = cfg.respect_dont_use;
             za_opts.respect_dont_touch = cfg.respect_dont_touch;
             za_r = opt::runZeroAreaHoldClosure(session, parasitics, scale, &abacus, za_opts);
-          }, za_gcfg)) {
+          },
+          za_gcfg);
+      zero_area_hold_exhausted = opt::detail::zeroAreaHoldExhausted(
+          za_committed, za_r, session.timing().globalMetrics().hold_wns);
+      if (za_committed) {
         res.zero_disp_swaps += za_r.swaps;
-        const float post_za_hold = session.timing().globalMetrics().hold_wns;
-        // Only suppress inline zero-area hold in downstream RepairHold waves when 7.4z
-        // genuinely converged (no active negative hold left OR zero remaining ZA candidates);
-        // never lock out zero-area FF/VT swaps while active negative hold remains!
-        zero_area_hold_exhausted =
-            !opt::detail::isHoldViolating(post_za_hold) || za_r.converged;
         if (za_r.swaps > 0 || za_r.culprits_skipped > 0) {
           std::clog << "[iECO-ZA-HOLD] swaps=" << za_r.swaps << "(ff=" << za_r.ff_swaps << ")"
                     << " culprits=" << za_r.culprits_skipped
@@ -2680,7 +2681,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       // residual negative hold (`hold_wns < -1ps`)!
       if (session.timing().globalMetrics().hold_wns < -1e-12f) {
         opt::RepairHoldResult rh_b;
-        if (runGuardedGrWave("hold_tradeoff", [&] { rh_b = repairHold(true, true, true); },
+        if (runGuardedGrWave("hold_tradeoff",
+                             [&] { rh_b = repairHold(true, true, !zero_area_hold_exhausted); },
                              hold_pareto_gcfg)) {
           phase_b_hold_bufs = rh_b.inserted_buffers;
         }
@@ -3256,6 +3258,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             return evaluatePostGrRisk77cGuard(gm);
           };
 
+          const uint32_t risk_net_cap = util_before_77c < risk_util_cap - 0.02 ? 128u : 64u;
           std::vector<ieco::NetId> risk_edited_nets;
           bool risk_monolithic_failed = false;
           {
@@ -3274,9 +3277,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             risk_opts.enable_wire_fraction_risk = true;
             risk_opts.wire_risk_k = risk_k_wire;
             risk_opts.min_wire_fraction = 0.50f;
+            risk_opts.wire_slew_risk_ratio = 0.72f;
             risk_opts.max_passes = 1;
-            risk_opts.max_nets_to_edit = 64u;
-            risk_opts.max_buffers = 64u;
+            risk_opts.max_nets_to_edit = risk_net_cap;
+            risk_opts.max_buffers = risk_net_cap;
             risk_opts.max_utilization = risk_util_cap;
             risk_opts.respect_dont_use = cfg.respect_dont_use;
             risk_opts.respect_dont_touch = cfg.respect_dont_touch;
@@ -3338,7 +3342,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             const auto [bis_ok, bis_skip] = bisectTransactionalNetWave(
                 risk_edited_nets,
                 [&](const std::vector<ieco::NetId>& subset) -> bool {
-                  if (bis_bufs >= 64u) return true;
+                  if (bis_bufs >= risk_net_cap) return true;
                   std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
                   GrRouteCheckpoint sub_routes(session);
                   ieco::EcoTransaction sub_tx(session.design());
@@ -3354,8 +3358,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   ro.enable_wire_fraction_risk = true;
                   ro.wire_risk_k = risk_k_wire;
                   ro.min_wire_fraction = 0.50f;
+                  ro.wire_slew_risk_ratio = 0.72f;
                   ro.max_passes = 1;
-                  ro.max_buffers = 64u - bis_bufs;
+                  ro.max_nets_to_edit = risk_net_cap;
+                  ro.max_buffers = risk_net_cap - bis_bufs;
                   ro.max_utilization = risk_util_cap;
                   ro.respect_dont_use = cfg.respect_dont_use;
                   ro.respect_dont_touch = cfg.respect_dont_touch;
@@ -3429,6 +3435,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
            need_post_77_margin_topup)) {
         abacus.init(session.design());
         opt::RepairHoldOptions rh2_opts;
+        rh2_opts.zero_area_first = !zero_area_hold_exhausted;
         rh2_opts.hold_margin_s = eff_margin_77;
         rh2_opts.setup_margin_s = cfg.setup_margin_s;
         rh2_opts.max_passes = 2;
@@ -3683,7 +3690,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     }
     if (stage_progress.cancelled()) return res;
     if (extra_setup) {
-      polishAdditionalSetup();
+      polishAdditionalSetup(zero_area_hold_exhausted);
       if (stage_progress.cancelled()) return res;
     }
     // The final VT passes can invalidate routing even without cell displacement.

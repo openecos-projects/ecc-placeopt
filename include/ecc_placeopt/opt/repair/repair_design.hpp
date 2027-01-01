@@ -8,6 +8,7 @@
 //   - Legalizes via IncrementalAbacus and reconnects VDD/VSS supplies
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
@@ -46,6 +47,8 @@ struct RepairDesignOptions {
   const std::unordered_set<ieco::NetId>* allowed_nets = nullptr;
   uint32_t max_nets_to_edit = 0;  // 0 => unlimited
   std::vector<ieco::NetId>* edited_nets_out = nullptr;
+  // Additional load slew trigger for wire-fraction risk mode only. Values outside (0, 1) disable it.
+  float wire_slew_risk_ratio = 0.72f;
 };
 
 struct RepairDesignResult {
@@ -64,6 +67,13 @@ struct RepairDesignResult {
 };
 
 namespace detail {
+
+inline bool isWireDominatedSlewRisk(float wire_frac, float min_wire_fraction,
+                                    float worst_load_slew_ratio, float wire_slew_risk_ratio) {
+  return wire_slew_risk_ratio > 0.0f && wire_slew_risk_ratio < 1.0f &&
+         std::isfinite(wire_frac) && wire_frac >= min_wire_fraction &&
+         std::isfinite(worst_load_slew_ratio) && worst_load_slew_ratio > wire_slew_risk_ratio;
+}
 
 /// Congestion-coupled GR->DR wire-cap detour uncertainty multiplier:
 /// - Legacy Tech LEF (`has_captbl_model == false`): `1.0 + min(0.85, 0.25 * max(0, max_net_ovf))`

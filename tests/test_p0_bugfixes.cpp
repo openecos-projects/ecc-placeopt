@@ -29,6 +29,7 @@
 #include "ecc_placeopt/opt/buffering/spatial_hfn.hpp"
 #include "ecc_placeopt/opt/buffering/van_ginneken.hpp"
 #include "ieco/eco_session.hpp"
+#include "ieco/eco_transaction.hpp"
 #include "ecc_placeopt/opt/repair/analytical_sizer.hpp"
 #include "ecc_placeopt/opt/repair/area_recovery.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
@@ -5301,13 +5302,17 @@ void testOpenStaMandatoryHoldSwap() {
   try {
     test_support::writeTinyTimingDesign(root);
     auto lef = readText(root / "cells.lef");
-    for (const std::string name : {"BUF_FAST", "BUF_SLOW"}) {
+    auto addBuffer = [&](const std::string& name, const std::string& input_rect,
+                         const std::string& layer = "M1") {
       lef.insert(lef.find("END LIBRARY"), "MACRO " + name + R"LEF(
   CLASS CORE ; ORIGIN 0 0 ; SIZE 0.800 BY 1.000 ; SYMMETRY X Y ; SITE core ;
-  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
-  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.4 0.75 0.6 ; END END Y
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER )LEF" + layer + " ; RECT " + input_rect + R"LEF( ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER )LEF" + layer + R"LEF( ; RECT 0.65 0.4 0.75 0.6 ; END END Y
 END )LEF" + name + "\n");
-    }
+    };
+    addBuffer("BUF_FAST", "0.05 0.4 0.15 0.6");
+    addBuffer("BUF_SLOW", "0.05 0.4 0.15 0.6");
+    addBuffer("BUF_M2", "0.05 0.4 0.15 0.6", "M2");
     writeText(root / "cells.lef", lef);
     auto def = readText(root / "design.def");
     auto replace = [&](const std::string& from, const std::string& to) {
@@ -5345,6 +5350,7 @@ END )LEF" + name + "\n");
 )LIB";
     };
     writeText(root / "fast.lib", bufferLib("BUF_FAST", 100, 41));
+    writeText(root / "m2.lib", bufferLib("BUF_M2", 100, 41));
     for (int spend_ps : {20, 40}) {
       writeText(root / "slow.lib", bufferLib("BUF_SLOW", 1, 41 + spend_ps));
       ecc_placeopt_native::resetData();
@@ -5358,7 +5364,7 @@ END )LEF" + name + "\n");
       check(dv.attachFromCurrentIdm(), "hold swap design attach");
       ieco::OpenStaAttachConfig cfg;
       cfg.max_lib_paths = {(root / "cells.lib").string(), (root / "fast.lib").string(),
-                           (root / "slow.lib").string()};
+                           (root / "slow.lib").string(), (root / "m2.lib").string()};
       cfg.min_lib_paths = cfg.max_lib_paths;
       cfg.sdc_path = (root / "design.sdc").string();
       cfg.top_module_name = "v2_top";
@@ -5372,6 +5378,8 @@ END )LEF" + name + "\n");
       check(inst != ieco::kInvalidId, "hold swap fixture buffer missing");
       const auto fast = dv.instMaster(inst);
       const auto slow = dv.findMaster("BUF_SLOW");
+      const auto m2 = dv.findMaster("BUF_M2");
+      dv.setDontUseMaster(m2, true);
       opt::CellCandidates candidates;
       candidates.build(dv, tv, true);
       const auto swaps = candidates.sameDriveVtCandidates(fast);
@@ -5426,6 +5434,297 @@ END )LEF" + name + "\n");
           tv.updateIncremental();
         }
       }
+      if (spend_ps == 20) {
+        auto& routing = session.routing();
+        ieco::RoutingConfig gr;
+        gr.skip_timing_rc_extract = true;
+        gr.route_clock_nets = true;
+        check(routing.attachFromGlobalRoute(gr), "attach hold swap routing");
+        routing.updateDirtyNets(0);
+        rc.setRoutingView(&routing);
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, seeds);
+          check(dv.replaceMaster(inst, fast), "restore fast VT in routed trial");
+          trial.commit();
+        }
+        check(routing.dirtyNetCount() == 0 &&
+                  approx(tv.globalMetricsDetailed().raw_setup_wns, before.raw_setup_wns, 1e-12),
+              "same-pin VT swap must update STA without rerouting");
+        const auto loc = dv.instLocation(inst);
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, seeds);
+          check(dv.moveInst(inst, {loc.x + 1, loc.y}, dv.instOrient(inst)), "move by one DBU");
+          trial.commit();
+        }
+        check(routing.dirtyNetCount() == 2, "one DBU must dirty both incident nets");
+
+        // Calibrate a deliberately high-R route that turns setup negative. Keep
+        // the pre-reroute RC cached so the rejected reroute must restore it.
+        analysis::ParasiticEstimatorOptions high_r;
+        high_r.layer_rc_override.assign(2, {2.0e10, 2.0e-10, 1.0});
+        analysis::ParasiticEstimator routed(dv, tv, &routing, high_r);
+        routed.refreshGlobalRouteNetsRc(nets);
+        tv.updateIncremental();
+        check(tv.globalMetrics().setup_wns < -2e-12f, "high-R fixture must break setup");
+        for (auto net : nets) routed.restoreNetRc(rc.snapshotNetRc(net));
+        tv.updateIncremental();
+        const auto pending = routing.dirtyNets();
+        const auto entry = tv.globalMetricsDetailed();
+        const auto demand = routing.edgeDemandChecksum();
+        const auto snapshots = routing.activeSnapshotCount();
+        opts.hold_margin_s = entry.raw_hold_wns + 10e-12f;
+        const auto repair = opt::runRepairHold(session, routed, scale, nullptr, opts);
+        const auto final = tv.globalMetricsDetailed();
+        check(repair.zero_area_swaps == 1 && repair.inserted_buffers == 0 &&
+                  dv.instMaster(inst) == slow && repair.setup_wns_before_s == entry.metrics.setup_wns &&
+                  approx(final.raw_setup_wns, entry.raw_setup_wns - 20e-12, 1e-12) &&
+                  approx(final.raw_hold_wns, entry.raw_hold_wns + 20e-12, 1e-12),
+              "rollback must keep the VT edit and preserve the pre-ZA setup baseline");
+        check(routing.activeSnapshotCount() == snapshots && routing.dirtyNets() == pending &&
+                  routing.edgeDemandChecksum() == demand,
+              "failed reroute must preserve pre-existing dirty nets and release its checkpoint");
+        for (auto net : nets) {
+          const auto original = rc.snapshotNetRc(net);
+          const auto restored = routed.snapshotNetRc(net);
+          check(original.had_rc && restored.had_rc && !original.tree.segments.empty() &&
+                    original.tree.segments.size() == restored.tree.segments.size() &&
+                    original.tree.segments.front().resistance_ohm ==
+                        restored.tree.segments.front().resistance_ohm,
+                "reroute rollback must restore cached resistance");
+        }
+
+        // Exclude the input from the trial's regular RC snapshots.
+        dv.setClockNet(nets.front(), true);
+        routing.updateDirtyNets(0);
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, seeds);
+          check(dv.replaceMaster(inst, fast), "swap with an untracked input");
+          trial.commit();
+        }
+        check(routing.dirtyNetCount() == 0, "unchanged clock input must stay clean");
+        {
+          analysis::LocalConeEvaluator::TrialScope trial(eval, seeds);
+          check(dv.moveInst(inst, loc, dv.instOrient(inst)), "move clock sink back");
+          trial.commit();
+        }
+        check(routing.dirtyNetCount() == 2, "moving a clock sink must dirty the untracked input");
+
+        routing.updateDirtyNets(0);
+        const auto neighbor = dv.findInst("ff1");
+        const auto ff_loc = dv.instLocation(neighbor);
+        analysis::LocalConeEvaluator::TrialScope trial(eval, seeds);
+        check(dv.replaceMaster(inst, slow) && !trial.wouldDirtyRouting(),
+              "same-pin seed swap alone must leave routing clean");
+        {
+          ieco::EcoTransaction nested(dv);
+          check(dv.moveInst(neighbor, {ff_loc.x + 1, ff_loc.y}, dv.instOrient(neighbor)),
+                "move non-seed neighbor in nested transaction");
+          nested.commit();
+        }
+        const auto out_y = dv.findNet("out_y");
+        trial.evaluateTrial({}, std::array{out_y});
+        check(!trial.hasOriginalNetRc(out_y), "late evaluation must not establish pre-edit RC");
+        std::vector<ieco::NetId> expected{dv.findNet("clk"), out_y, nets.back()};
+        std::sort(expected.begin(), expected.end());
+        check(trial.wouldDirtyRouting() && trial.collectRoutingDirtyNets() == expected,
+              "mixed transaction must predict the neighbor's clock and signal invalidations");
+        trial.commit();
+        check(routing.dirtyNets() == expected, "seed VT swap must not mask nested neighbor moves");
+
+        dv.setClockNet(nets.front(), false);
+        dv.setDontUseMaster(m2, false);
+        routing.updateDirtyNets(0);
+        const auto a = dv.findInstPin(inst, "A");
+        const auto y = dv.findInstPin(inst, "Y");
+        const auto a_loc = dv.pinLocation(a), y_loc = dv.pinLocation(y);
+        const auto a_shapes = dv.pinShapes(a), y_shapes = dv.pinShapes(y);
+        analysis::LocalConeEvaluator::TrialScope layer_trial(eval, seeds);
+        check(dv.masterSize(slow) == dv.masterSize(m2) && dv.replaceMaster(inst, m2) &&
+                  dv.pinLocation(a) == a_loc && dv.pinLocation(y) == y_loc &&
+                  dv.pinShapes(a) != a_shapes && dv.pinShapes(y) != y_shapes,
+              "layer-only swap must keep the footprint and pin centers fixed");
+        layer_trial.commit();
+        auto incident = nets;
+        std::sort(incident.begin(), incident.end());
+        check(routing.dirtyNets() == incident, "pin layer changes must dirty both incident nets");
+      }
+      session.flushAllAndDetach();
+    }
+    // Two parallel register paths share a high-fanout input. Only u_shift changes
+    // pin position on replacement. Its input skips local RC evaluation (>128 pins),
+    // so the expensive wire delay first appears during the guarded GR update.
+    test_support::addThirdRoutingLayer(root);
+    def = readText(root / "design.def");
+    addBuffer("BUF_SHIFT", "0.45 0.4 0.55 0.6");
+    writeText(root / "cells.lef", lef);
+    writeText(root / "shift.lib", bufferLib("BUF_SHIFT", 100, 41));
+    writeText(root / "slow.lib", bufferLib("BUF_SLOW", 1, 41 + 20));
+    replace("COMPONENTS 3 ;", R"DEF(COMPONENTS 5 ;
+- u_shift BUF_SHIFT + PLACED ( 16000 2000 ) FS ;
+- ff2 DFFX1 + PLACED ( 32000 1000 ) N ;)DEF");
+    replace("( ff1 CK )", "( ff1 CK ) ( ff2 CK )");
+    replace("NETS 5 ;", "NETS 12 ;\n- shifted ( u_shift Y ) ( ff2 D ) ;");
+    std::string ports, loads, background;
+    for (int i = 0; i < 126; ++i) {
+      const auto name = "load_" + std::to_string(i);
+      ports += "- " + name + " + NET data + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 "
+               "( -50 -50 ) ( 50 50 ) + PLACED ( 5100 1500 ) N ;\n";
+      loads += " ( PIN " + name + " )";
+    }
+    // Overfill a separate horizontal channel to trigger real collateral maze reroutes.
+    for (int i = 0; i < 6; ++i) {
+      const auto name = "col_" + std::to_string(i);
+      ports += "- " + name + "_a + NET " + name + " + DIRECTION INPUT + USE SIGNAL "
+               "+ LAYER M1 ( -50 -50 ) ( 50 50 ) + PLACED ( 1100 9500 ) N ;\n";
+      ports += "- " + name + "_z + NET " + name + " + DIRECTION OUTPUT + USE SIGNAL "
+               "+ LAYER M1 ( -50 -50 ) ( 50 50 ) + PLACED ( 38100 9500 ) N ;\n";
+      background += "- " + name + " ( PIN " + name + "_a ) ( PIN " + name + "_z ) ;\n";
+    }
+    replace("PINS 3 ;", "PINS 141 ;\n" + ports);
+    replace("( u_buf A )", "( u_buf A ) ( u_shift A )" + loads);
+    replace("END NETS", background + "END NETS");
+    writeText(root / "design.def", def);
+
+    auto sameRc = [](const analysis::SavedNetRc& a, const analysis::SavedNetRc& b) {
+      return a.had_rc && b.had_rc && !a.tree.segments.empty() &&
+             a.tree.node_pins == b.tree.node_pins && a.tree.node_cap_f == b.tree.node_cap_f &&
+             std::equal(a.tree.segments.begin(), a.tree.segments.end(),
+                        b.tree.segments.begin(), b.tree.segments.end(), [](const auto& x, const auto& y) {
+                          return x.u == y.u && x.v == y.v && x.resistance_ohm == y.resistance_ohm &&
+                                 x.capacitance_f == y.capacitance_f;
+                        });
+    };
+    for (bool exact : {false, true}) {
+      ecc_placeopt_native::resetData();
+      check(ecc_placeopt_native::initConfig({root / "db.json", "", ""}) &&
+                ecc_placeopt_native::initTechLef(root / "tech.lef") &&
+                ecc_placeopt_native::initLef({root / "cells.lef"}) &&
+                ecc_placeopt_native::readDef(root / "design.def"), "mixed hold fixture load");
+      ieco::EcoSession session;
+      auto& dv = session.design();
+      auto& tv = session.timing();
+      auto& routing = session.routing();
+      check(dv.attachFromCurrentIdm(), "mixed hold design attach");
+      ieco::OpenStaAttachConfig cfg;
+      cfg.max_lib_paths = {(root / "cells.lib").string(), (root / "fast.lib").string(),
+                           (root / "slow.lib").string(), (root / "shift.lib").string()};
+      cfg.min_lib_paths = cfg.max_lib_paths;
+      cfg.sdc_path = (root / "design.sdc").string();
+      cfg.top_module_name = "v2_top";
+      cfg.thread_count = 1;
+      check(tv.attachFromOpenSta(cfg), "mixed hold OpenSTA attach");
+      analysis::ParasiticEstimator placement(dv, tv);
+      placement.estimateAllPlacementRc();
+      tv.updateIncremental();
+      const auto scale = analysis::TechDesignScale::calibrate(dv, tv);
+      ieco::RoutingConfig gr;
+      gr.use_exact_egr = exact;
+      gr.skip_timing_rc_extract = true;
+      gr.max_overflow_iters = 0;
+      gr.gcell_pitch_dbu = 400;
+      check(routing.attachFromGlobalRoute(gr) && routing.isUsingExactEgr() == exact,
+            "mixed hold must exercise the requested routing backend");
+      const auto clk = dv.findNet("clk");
+      if (!exact) {
+        check(!routing.netRouteTree(clk).valid() && placement.estimateNetPlacementRc(clk) &&
+                  tv.hasNetRcTree(clk), "unrouted clock must start with placement RC");
+      }
+      const auto data = dv.findNet("data");
+      const auto clean = dv.findInst("u_buf");
+      const auto moved = dv.findInst("u_shift");
+      const auto original = dv.instMaster(moved);
+      const auto pin = dv.findInstPin(moved, "A");
+      const auto loc = dv.pinLocation(pin);
+      const auto slow = dv.findMaster("BUF_SLOW");
+      analysis::ParasiticEstimatorOptions high_r;
+      high_r.layer_rc_override.assign(3, {2.0e10, 2.0e-10, 1.0});
+      analysis::ParasiticEstimator routed(dv, tv, &routing, high_r);
+      const auto original_rc = placement.snapshotNetRc(data);
+      routed.estimateNetGlobalRouteRc(data);
+      tv.updateIncremental();
+      check(tv.globalMetrics().setup_wns < -2e-12f, "mixed hold GR RC must break setup");
+      routed.restoreNetRc(original_rc);
+      const auto collateral_net = dv.findNet("col_0");
+      routed.estimateNetGlobalRouteRc(collateral_net);
+      const auto collateral_rc = routed.snapshotNetRc(collateral_net);
+      routed.eraseNetRc(collateral_net);
+      check(!routed.hasCachedNetRc(collateral_net), "collateral RC must be a cache miss");
+      tv.updateIncremental();
+      const auto entry = tv.globalMetricsDetailed();
+      const auto clk_cap = tv.netTotalCap(clk);
+      const auto demand = routing.edgeDemandChecksum();
+      const auto wl = routing.totalWirelengthDbu();
+      const auto snapshots = routing.activeSnapshotCount();
+      check(routing.dirtyNetCount() == 0, "mixed hold must start clean");
+      legalizer::IncrementalAbacus abacus;
+      check(abacus.init(dv), "mixed hold Abacus init");
+      opt::RepairHoldOptions opts;
+      opts.hold_margin_s = 45e-12f;
+      const auto result = opt::runZeroAreaHoldClosure(session, routed, scale, &abacus, opts);
+      check(result.swaps == 1 && result.culprits_skipped > 0 && dv.instMaster(clean) == slow &&
+                dv.instMaster(moved) == original && dv.pinLocation(pin) == loc,
+            "mixed rollback must preserve the clean VT edit and revert the displacing edit");
+      check(routing.activeSnapshotCount() == snapshots && routing.dirtyNetCount() == 0 &&
+                routing.edgeDemandChecksum() == demand && routing.totalWirelengthDbu() == wl &&
+                sameRc(original_rc, routed.snapshotNetRc(data)) &&
+                approx(tv.globalMetricsDetailed().raw_setup_wns, entry.raw_setup_wns - 20e-12, 2e-12),
+            "mixed rollback must restore route, RC, timing and dirty state");
+      if (!exact) {
+        check(!routing.netRouteTree(clk).valid() && tv.hasNetRcTree(clk) &&
+                  tv.netTotalCap(clk) == clk_cap,
+              "post-ZA rollback must preserve unrelated unrouted clock parasitics");
+        check(routed.hasCachedNetRc(collateral_net) &&
+                  sameRc(collateral_rc, routed.snapshotNetRc(collateral_net)),
+              "uncached collateral RC must be rebuilt from the restored route");
+
+        // Repeat the displacing edit with no cached RC for its high-fanout input.
+        // The same route has different access stubs at the two pin locations.
+        check(routed.estimateNetGlobalRouteRc(data), "extract original high-fanout route");
+        tv.updateIncremental();
+        const auto original_gr = routed.snapshotNetRc(data);
+        const auto original_setup = tv.globalMetricsDetailed().raw_setup_wns;
+        routed.eraseNetRc(data);
+        placement.restoreNetRc(original_rc);
+        tv.updateIncremental();
+        {
+          analysis::LocalConeEvaluator eval(session, routed);
+          analysis::LocalConeEvaluator::TrialScope trial(eval, std::array{moved});
+          check(!trial.hasOriginalNetRc(data) && dv.replaceMaster(moved, slow) &&
+                    dv.pinLocation(pin) != loc, "trial must displace the untracked input");
+          const auto speculative = routed.snapshotNetRc(data);
+          check(speculative.had_rc && !speculative.tree.segments.empty() &&
+                    !sameRc(original_gr, speculative),
+                "uncached input RC must distinguish the rejected pin position");
+        }
+        check(!routed.hasCachedNetRc(data), "displaced input must enter ZA uncached");
+        const auto rejected = opt::runZeroAreaHoldClosure(session, routed, scale, &abacus, opts);
+        check(rejected.culprits_skipped > 0 && dv.instMaster(moved) == original &&
+                  dv.pinLocation(pin) == loc && routed.hasCachedNetRc(data) &&
+                  sameRc(original_gr, routed.snapshotNetRc(data)) && tv.hasNetRcTree(data) &&
+                  approx(tv.globalMetricsDetailed().raw_setup_wns, original_setup, 1e-12),
+              "uncached input rollback must rebuild RC and timing at the original pin");
+        placement.restoreNetRc(original_rc);
+        tv.updateIncremental();
+        routing.markDirtyNet(data);
+        routing.updateDirtyNets(2);
+        routed.estimateNetGlobalRouteRc(collateral_net);
+        check(!sameRc(collateral_rc, routed.snapshotNetRc(collateral_net)),
+              "overflow must produce a distinguishable speculative collateral route");
+      }
+
+      // With ordinary route resistance the same edit should now commit.
+      placement.setRoutingView(&routing);
+      const auto accepted = opt::runZeroAreaHoldClosure(session, placement, scale, &abacus, opts);
+      check(accepted.swaps == 1 && dv.instMaster(moved) == slow && dv.pinLocation(pin) != loc &&
+                routing.dirtyNetCount() == 0 && routing.activeSnapshotCount() == snapshots,
+            "safe displacing swap must commit its reroute and release the checkpoint");
+
+      opts.hold_margin_s = 0.0f;
+      routing.markDirtyNet(data);
+      const auto met = opt::runZeroAreaHoldClosure(session, placement, scale, &abacus, opts);
+      check(met.swaps == 0 && routing.dirtyNetCount() == 0 &&
+                routing.activeSnapshotCount() == snapshots,
+            "a met hold target must still sync pending routing work");
       session.flushAllAndDetach();
     }
     ecc_placeopt_native::resetData();
@@ -5451,6 +5750,32 @@ void testHoldSafetyFloor() {
             computeMandatoryHoldSafetyFloor(inf, 0.80) == 0.0f &&
             computeAchievedHoldFloor(20e-12f, inf) == 0.0f,
         "Small, nonpositive and non-finite hold requests must be bounded");
+
+  ecc_placeopt::opt::ZeroAreaHoldResult wave;
+  check(zeroAreaHoldExhausted(false, wave, -10e-12f) &&
+            !zeroAreaHoldExhausted(true, wave, -10e-12f) &&
+            zeroAreaHoldExhausted(true, wave, 0.0f),
+        "only a committed, unfinished wave with negative hold may retry inline swaps");
+  wave.converged = true;
+  check(zeroAreaHoldExhausted(true, wave, -10e-12f),
+        "downstream hold repairs must skip exhausted swaps despite remaining violations");
+
+  constexpr int64_t rh = 1000;
+  auto allowed = [](int rows, int neighbors, double density, float overflow, bool site = true) {
+    return holdCushionLocalSiteAllowed(false, site, density, overflow, rows * rh, neighbors * rh,
+                                       rh, 0.96, true);
+  };
+  check(allowed(8, 3, 0.95, 0) && allowed(16, 4, 0.96, 0) &&
+            !allowed(17, 4, 0.96, 0) && !allowed(16, 5, 0.96, 0) &&
+            !allowed(8, 3, 0.961, 0) && !allowed(8, 3, 0.95, 0.01f) &&
+            !allowed(8, 3, 0.95, 0, false),
+        "mandatory safety sites must respect 16/4 rows, 96% density and zero overflow");
+  check(computeEffectiveHoldBufDispDbu(false, false, 0.8, 4 * rh, rh, 0, true) == 16 * rh &&
+            computeEffectiveHoldBufDispDbu(false, false, 0.8, 32 * rh, rh, 0, true) == 16 * rh &&
+            computeEffectiveHoldBufDispDbu(false, false, 0.8, 32 * rh, rh) == 4 * rh &&
+            holdCushionLocalSiteAllowed(false, true, 0.92, 0, 4 * rh, 2 * rh, rh) &&
+            !holdCushionLocalSiteAllowed(false, true, 0.93, 0, 4 * rh, 2 * rh, rh),
+        "optional cushion must retain the 4/2 row and 92% limits");
 
   const float raw = 350e-12f;
   for (float invalid : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {

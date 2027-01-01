@@ -15,6 +15,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ecc_placeopt/analysis/parasitic_estimator.hpp"
@@ -220,6 +221,15 @@ class LocalConeEvaluator::TrialScope {
   LocalConeMetrics evaluateSteinerBaseline(std::span<const ieco::PinId> watched_pins,
                                            std::span<const ieco::NetId> local_nets);
 
+  /// Exact routing invalidations while the ECO journal is still open.
+  std::vector<ieco::NetId> collectRoutingDirtyNets() const;
+  bool wouldDirtyRouting() const { return !collectRoutingDirtyNets().empty(); }
+  bool hasOriginalNetRc(ieco::NetId net) const {
+    return initial_tracked_nets_.contains(net) && saved_orig_rc_.contains(net);
+  }
+  /// Preserve the original RC across an enclosing transaction's commit/rollback decision.
+  SavedNetRc originalNetRc(ieco::NetId net) const;
+
   /// Commit the trial (DesignView + Abacus + mark touched nets dirty in Timing/Routing).
   void commit();
 
@@ -234,18 +244,20 @@ class LocalConeEvaluator::TrialScope {
   std::unique_ptr<ieco::ScopedCallbackPause> pause_guard_;
   ieco::EcoTransaction eco_tx_;
   bool abacus_tx_active_ = false;
-  bool any_cell_moved_ = false;
   int64_t max_abacus_disp_dbu_ = 0;
   int64_t total_abacus_disp_dbu_ = 0;
   uint32_t moved_abacus_insts_ = 0;
   std::unique_ptr<ieco::TimingView::TrialScope> timing_scope_;
 
   std::vector<ieco::InstId> seed_insts_;
+  std::unordered_map<ieco::InstId, size_t> orig_seed_pin_count_;
+  std::unordered_map<ieco::PinId, std::vector<std::pair<int32_t, ieco::BoxDbu>>> orig_seed_pin_shapes_;
   uint32_t orig_inst_slots_ = 0;
   uint32_t orig_net_slots_ = 0;
   std::unordered_map<ieco::InstId, ieco::PointDbu> orig_inst_loc_;
   std::unordered_set<ieco::InstId> unique_moved_old_insts_;
   std::unordered_map<ieco::NetId, SavedNetRc> saved_orig_rc_;
+  std::unordered_set<ieco::NetId> initial_tracked_nets_;
   std::unordered_map<ieco::NetId, size_t> orig_net_pin_count_;
   std::unordered_map<ieco::NetId, uint64_t> orig_net_pin_sig_;
   std::unordered_map<ieco::NetId, ieco::PinId> orig_net_driver_;

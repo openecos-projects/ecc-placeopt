@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <functional>
+#include <deque>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -326,10 +326,8 @@ inline PostGrRisk77cBisectBudget computePostGrRisk77cBisectBudget(size_t alive_n
   return {24u, 16u, 1u};
 }
 
-/// Bounded recursive wave culprit bisection for transactional RepairDesign waves:
-/// given a failed monolithic wave that edited `edited_nets`, partition into initial chunks
-/// of size `min(max_initial_chunk, ceil(N / 4))` and recursively bisect failing chunks down
-/// to `min_chunk` so clean DRV fixes commit while only offending culprit net(s) are skipped.
+/// Try initial chunks before bisecting failures so a few early culprits cannot
+/// consume the trial budget before later clean chunks get a chance to commit.
 /// Returns `{committed_net_count, skipped_net_count}`.
 template <typename TryCommitSubsetFn>
 inline std::pair<uint32_t, uint32_t> bisectTransactionalNetWave(
@@ -341,7 +339,7 @@ inline std::pair<uint32_t, uint32_t> bisectTransactionalNetWave(
   }
   const size_t eff_min_chunk = std::max<size_t>(1u, min_chunk);
   // Scale initial chunk size with population so large waves (e.g. N > 2,000) cover the full
-  // population in <= ~8 initial chunks while retaining budget to recursively isolate culprits.
+  // population in <= ~8 initial chunks while retaining budget to isolate culprits.
   const size_t target_init_chunks = std::max<size_t>(1u, std::min<size_t>(8u, max_trials / 3u));
   const size_t pop_chunk = std::max<size_t>(1u, (n + target_init_chunks - 1u) / target_init_chunks);
   const size_t init_chunk =
@@ -353,32 +351,30 @@ inline std::pair<uint32_t, uint32_t> bisectTransactionalNetWave(
   uint32_t skipped = 0u;
   uint32_t trials = 0u;
 
-  std::function<void(size_t, size_t)> bisect = [&](size_t lo, size_t hi) {
-    if (lo >= hi) return;
+  std::deque<std::pair<size_t, size_t>> pending;
+  for (size_t start = 0; start < n; start += init_chunk) {
+    pending.emplace_back(start, std::min(n, start + init_chunk));
+  }
+  while (!pending.empty()) {
+    const auto [lo, hi] = pending.front();
+    pending.pop_front();
     const size_t len = hi - lo;
     if (trials >= max_trials) {
       skipped += static_cast<uint32_t>(len);
-      return;
+      continue;
     }
     ++trials;
     std::vector<ieco::NetId> subset(edited_nets.begin() + static_cast<std::ptrdiff_t>(lo),
                                     edited_nets.begin() + static_cast<std::ptrdiff_t>(hi));
     if (try_commit_subset(subset)) {
       committed += static_cast<uint32_t>(len);
-      return;
-    }
-    if (len <= eff_min_chunk) {
+    } else if (len <= eff_min_chunk) {
       skipped += static_cast<uint32_t>(len);
-      return;
+    } else {
+      const size_t mid = lo + len / 2u;
+      pending.emplace_back(lo, mid);
+      pending.emplace_back(mid, hi);
     }
-    const size_t mid = lo + len / 2u;
-    bisect(lo, mid);
-    bisect(mid, hi);
-  };
-
-  for (size_t start = 0; start < n; start += init_chunk) {
-    const size_t end = std::min(n, start + init_chunk);
-    bisect(start, end);
   }
   return {committed, skipped};
 }

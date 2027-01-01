@@ -825,6 +825,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       bool fo_viol = false;
       bool drv_slew_viol = false;
       bool load_slew_viol = false;
+      bool wire_slew_risk = false;
       bool raw_cap_viol = false;
       bool raw_drv_slew_viol = false;
       bool raw_load_slew_viol = false;
@@ -1039,11 +1040,12 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           eff_net_cap = pin_cap_sum + wire_cap * detour_mult;
         }
       }
+      float wire_frac = std::numeric_limits<float>::quiet_NaN();
       if (opts.enable_wire_fraction_risk && !is_pre_cts_multi_sink_icg && std::isfinite(cap) &&
           cap > 1.0e-18f) {
         const float wire_cap = std::max(0.0f, cap - pin_cap_sum);
-        const float fw = std::clamp(wire_cap / cap, 0.0f, 1.0f);
-        if (fw >= opts.min_wire_fraction) {
+        wire_frac = std::clamp(wire_cap / cap, 0.0f, 1.0f);
+        if (wire_frac >= opts.min_wire_fraction) {
           wf_cap_scale =
               detail::computeWireFractionCapTargetScale(pin_cap_sum, wire_cap, opts.wire_risk_k);
         }
@@ -1078,7 +1080,11 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       const bool cap_v = vflags.margined_cap || vflags.raw_cap;
       const bool fo_v = !is_cts_clk_net && (sink_cnt > eff_max_fo);
       const bool drv_slew_v = vflags.margined_drv_slew || vflags.raw_drv_slew;
-      const bool load_slew_v = vflags.margined_load_slew || vflags.raw_load_slew;
+      const bool wire_slew_risk =
+          opts.enable_wire_fraction_risk && !is_pre_cts_multi_sink_icg &&
+          detail::isWireDominatedSlewRisk(wire_frac, opts.min_wire_fraction, worst_ld_ratio,
+                                          opts.wire_slew_risk_ratio);
+      const bool load_slew_v = vflags.margined_load_slew || vflags.raw_load_slew || wire_slew_risk;
 
       bool wire_v = false;
       if (opts.max_wire_length_m > 0.0 && min_x <= max_x) {
@@ -1088,7 +1094,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       }
 
       if (cap_v || fo_v || drv_slew_v || load_slew_v || wire_v) {
-        const float risk_ratio =
+        const float cap_risk_ratio =
             (std::isfinite(raw_max_cap) && raw_max_cap > 0.0f && std::isfinite(eff_net_cap))
                 ? (eff_net_cap / std::max(raw_max_cap * net_cap_scale, 1.0e-18f))
                 : worst_ld_ratio;
@@ -1103,7 +1109,9 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         pvn.raw_load_slew_viol = vflags.raw_load_slew;
         pvn.wire_viol = wire_v;
         pvn.wf_cap_scale = wf_cap_scale;
-        pvn.risk_ratio = risk_ratio;
+        pvn.wire_slew_risk = wire_slew_risk;
+        pvn.risk_ratio = std::max(cap_risk_ratio,
+                                  wire_slew_risk ? worst_ld_ratio / opts.wire_slew_risk_ratio : 0.0f);
         pvn.worst_load_slew_lim = worst_ld_lim;
         pvn.frozen_raw_cap = cap;
         pvn.frozen_eff_cap = eff_net_cap;
@@ -1544,7 +1552,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
       }
 
       const bool cur_load_slew_viol =
-          vn.load_slew_viol && (!driver_resized_this_net ||
+          vn.load_slew_viol && (vn.wire_slew_risk || !driver_resized_this_net ||
                                 (std::isfinite(vn.worst_load_slew_lim) &&
                                  r_drvr * cur_cap * slew_rc_factor >
                                      vn.worst_load_slew_lim * slew_scale));
@@ -1794,6 +1802,11 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         const double eff_cap_lim =
             std::isfinite(target_max_cap) ? (static_cast<double>(target_max_cap) * net_cap_cushion)
                                           : std::numeric_limits<double>::infinity();
+        // A stronger driver cannot eliminate downstream wire RC. Apply the
+        // risk target during wire splitting and junction isolation as well.
+        const float load_slew_scale = vn.wire_slew_risk
+                                          ? std::min(slew_scale, opts.wire_slew_risk_ratio)
+                                          : slew_scale;
         uint32_t planned_bufs = 0;
 
         auto repairSubtree = [&](auto&& self, const BufferedNetPtr& node) -> SubtreeRepairState {
@@ -1851,7 +1864,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                 seg_len_m, ref_cap, row_h_m, /*max_seg_buffers=*/128u);
             while (planned_bufs < net_buf_budget) {
               const float max_slew_marg =
-                  std::isfinite(max_load_slew) ? (max_load_slew * slew_scale)
+                  std::isfinite(max_load_slew) ? (max_load_slew * load_slew_scale)
                                                : std::numeric_limits<float>::infinity();
               const bool len_v = (max_len_m > 0.0 && total_len > max_len_m);
               const bool cap_v = (wire_cap_per_m > 0.0 && std::isfinite(eff_cap_lim) &&
@@ -1993,7 +2006,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             const double comb_cap = lhs.cap_f + rhs.cap_f;
             const float comb_max_slew = std::min(lhs.max_load_slew_s, rhs.max_load_slew_s);
             const float comb_slew_marg =
-                std::isfinite(comb_max_slew) ? (comb_max_slew * slew_scale)
+                std::isfinite(comb_max_slew) ? (comb_max_slew * load_slew_scale)
                                              : std::numeric_limits<float>::infinity();
             const double comb_load_slew =
                 static_cast<double>(r_drvr) * comb_cap * static_cast<double>(slew_rc_factor);
@@ -2002,12 +2015,12 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
                 comb_load_slew > static_cast<double>(comb_slew_marg)) {
               const double sl_l =
                   (std::isfinite(lhs.max_load_slew_s)
-                       ? static_cast<double>(lhs.max_load_slew_s * slew_scale)
+                       ? static_cast<double>(lhs.max_load_slew_s * load_slew_scale)
                        : 1e9) -
                   static_cast<double>(r_drvr) * lhs.cap_f * static_cast<double>(slew_rc_factor);
               const double sl_r =
                   (std::isfinite(rhs.max_load_slew_s)
-                       ? static_cast<double>(rhs.max_load_slew_s * slew_scale)
+                       ? static_cast<double>(rhs.max_load_slew_s * load_slew_scale)
                        : 1e9) -
                   static_cast<double>(r_drvr) * rhs.cap_f * static_cast<double>(slew_rc_factor);
               if (sl_l < sl_r) buf_left = true;
@@ -2029,7 +2042,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
             auto isolateBranch = [&](SubtreeRepairState& br) {
               if (planned_bufs >= net_buf_budget) return;
               const float br_slew_lim =
-                  std::isfinite(br.max_load_slew_s) ? (br.max_load_slew_s * slew_scale)
+                  std::isfinite(br.max_load_slew_s) ? (br.max_load_slew_s * load_slew_scale)
                                                     : eff_drv_max_slew;
               const auto* bs_ptr = selectBufferForLoad(
                   ladder, static_cast<float>(br.cap_f), br_slew_lim, cap_scale, ref_buf_in_slew,
@@ -2086,8 +2099,10 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         // When a max-sized/weak driver (e.g., DFFRQ_X2 / DFFQ_X2) STILL exceeds cap/slew
         // on a compact cluster where no individual branch triggered bottom-up splitting, place
         // 1 strong load-matched buffer at drv + 0.20*(centroid - drv) if its Cin fits the driver!
-        if (planned_bufs == 0 && opts.enable_driver_after_buffer && planned_bufs < net_buf_budget &&
-            bnet) {
+        // The scalar Elmore model can underestimate measured high-R load slew.
+        // In that case split the span at its midpoint even without a cap violation.
+        if (planned_bufs == 0 && (vn.wire_slew_risk || opts.enable_driver_after_buffer) &&
+            net_buf_budget > 0 && bnet) {
           const ieco::PointDbu drv_loc = dv.pinLocation(drv);
           int64_t sx = 0, sy = 0;
           for (ieco::PinId sp : sinks) {
@@ -2098,20 +2113,20 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
           const int32_t cx = static_cast<int32_t>(sx / static_cast<int64_t>(sinks.size()));
           const int32_t cy = static_cast<int32_t>(sy / static_cast<int64_t>(sinks.size()));
           const ieco::PointDbu near_drv =
-              extreme_detour_2pin
+              (vn.wire_slew_risk || extreme_detour_2pin)
                   ? ieco::PointDbu{drv_loc.x + (cx - drv_loc.x) / 2,
                                    drv_loc.y + (cy - drv_loc.y) / 2}
                   : ieco::PointDbu{drv_loc.x + (cx - drv_loc.x) / 5,
                                    drv_loc.y + (cy - drv_loc.y) / 5};
           const float tgt_slew = std::isfinite(vn.worst_load_slew_lim)
-                                     ? (vn.worst_load_slew_lim * slew_scale)
+                                     ? (vn.worst_load_slew_lim * load_slew_scale)
                                      : eff_drv_max_slew;
           const auto* bs = selectBufferForLoad(ladder, cur_cap, tgt_slew, cap_scale, ref_buf_in_slew,
                                                /*prefer_strong=*/true, tv, sinks.size());
           if (!bs) continue;
           const bool cin_safe =
               !std::isfinite(target_max_cap) || (bs->in_cap_f < target_max_cap * 0.90f);
-          if (cin_safe && bs->in_cap_f < cur_cap * 0.70f) {
+          if (cin_safe && (vn.wire_slew_risk || bs->in_cap_f < cur_cap * 0.70f)) {
             ieco::PointDbu safe_loc = near_drv;
             if (resolveMacroSafeLocation(near_drv, bs->width_dbu, dv, macro_obs, abacus,
                                          live_routing,

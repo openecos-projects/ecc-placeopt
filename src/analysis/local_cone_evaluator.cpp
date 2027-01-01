@@ -162,9 +162,24 @@ LocalConeEvaluator::TrialScope::TrialScope(LocalConeEvaluator& eval,
   }
   trackOriginalNets(initial_orig_nets);
   seed_insts_.assign(seed_insts.begin(), seed_insts.end());
+  auto& dv = eval_.design();
   for (ieco::InstId iid : seed_insts) {
+    if (!dv.isInstAlive(iid)) continue;
     trackIncidentOriginalNets(iid);
+    // Include clock and high-fanout pins even when we skip their full RC snapshots.
+    orig_inst_loc_.emplace(iid, dv.instLocation(iid));
+    size_t count = 0;
+    for (auto pin : dv.instPins(iid)) {
+      if (!dv.isPinAlive(pin)) continue;
+      if (!orig_pin_loc_.contains(pin)) orig_pin_loc_.emplace(pin, dv.pinLocation(pin));
+      orig_seed_pin_shapes_.emplace(pin, dv.pinShapes(pin));
+      ++count;
+    }
+    orig_seed_pin_count_.emplace(iid, count);
   }
+  // Later evaluation may first see a neighbor net after a nested edit has moved it.
+  initial_tracked_nets_.reserve(saved_orig_rc_.size());
+  for (const auto& [net, _] : saved_orig_rc_) initial_tracked_nets_.insert(net);
 }
 
 LocalConeEvaluator::TrialScope::~TrialScope() {
@@ -363,7 +378,6 @@ bool LocalConeEvaluator::TrialScope::flushAbacusMoves(std::vector<ieco::InstId>*
   }
   std::vector<ieco::InstId> local_moved;
   eval_.abacus()->applyPendingToDb(&local_moved);
-  if (!local_moved.empty()) any_cell_moved_ = true;
   for (ieco::InstId iid : local_moved) {
     trackAllIncidentOriginalNets(iid);
     if (dv.isInstAlive(iid) && iid < orig_inst_slots_) {
@@ -437,7 +451,7 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateTrial(
   // CRITICAL Post-GR parity fix: when 3D GR is attached (`rv.isAttached()`), `base` uses exact
   // 3D GR parasitics (MET2..MET5 + vias) and `commit()` preserves 3D GR parasitics on all
   // topology-unchanged nets until end-of-phase `updateDirtyNets()`. Previously, ANY width-changing
-  // resize set `any_cell_moved_ = true` via Abacus and overwrote ALL incident + neighbor 3D GR
+  // resize via Abacus overwrote ALL incident + neighbor 3D GR
   // nets with 2D MET2 Steiner RC inside `evaluateTrial()`, creating a 2D-vs-3D RC mismatch that
   // rejected 80-90% of valid Post-GR ConeOpt upsizes, AreaRecovery downsizes, and RTO/VG trials!
   if (rv.isAttached()) {
@@ -625,6 +639,69 @@ LocalConeMetrics LocalConeEvaluator::measureSteinerBaseline(
   return sb_trial.evaluateSteinerBaseline(watched_pins, local_nets);
 }
 
+SavedNetRc LocalConeEvaluator::TrialScope::originalNetRc(ieco::NetId net) const {
+  assert(hasOriginalNetRc(net));
+  return saved_orig_rc_.at(net);
+}
+
+std::vector<ieco::NetId> LocalConeEvaluator::TrialScope::collectRoutingDirtyNets() const {
+  const auto& dv = eval_.design();
+  auto isNetTrackedAndUnchanged = [&](ieco::NetId net) {
+    // The trial RC approximation tolerates two sites. Routing needs even a 1 DBU move.
+    int64_t max_pin_disp = 0;
+    return initial_tracked_nets_.contains(net) &&
+           classifyNetMutation(net, nullptr, &max_pin_disp) == NetMutation::kUnchanged &&
+           max_pin_disp == 0 && !geom_displaced_nets_.contains(net);
+  };
+  auto seedPinShapesUnchanged = [&](ieco::PinId pin) {
+    const auto it = orig_seed_pin_shapes_.find(pin);
+    return it != orig_seed_pin_shapes_.end() && it->second == dv.pinShapes(pin);
+  };
+  auto isSeedPhysicallyUnchanged = [&](ieco::InstId inst) {
+    if (!orig_seed_pin_count_.contains(inst) || !dv.isInstAlive(inst) ||
+        dv.instLocation(inst) != orig_inst_loc_.at(inst)) return false;
+    size_t alive = 0;
+    for (auto pin : dv.instPins(inst)) {
+      if (!dv.isPinAlive(pin)) continue;
+      ++alive;
+      const auto it = orig_pin_loc_.find(pin);
+      if (it == orig_pin_loc_.end() || it->second != dv.pinLocation(pin) ||
+          !seedPinShapesUnchanged(pin)) return false;
+    }
+    return alive == orig_seed_pin_count_.at(inst);
+  };
+
+  // A same-pin seed replacement cannot cancel a nested neighbor move or reconnect.
+  std::vector<ieco::NetId> dirty;
+  auto consider = [&](ieco::NetId net) {
+    if (!dv.isNetAlive(net) || created_nets_.contains(net) || !isNetTrackedAndUnchanged(net)) {
+      dirty.push_back(net);
+    }
+  };
+  for (auto net : eco_tx_.nonReplaceAffectedNets()) consider(net);
+  for (auto inst : eco_tx_.replacedInsts()) {
+    if (isSeedPhysicallyUnchanged(inst)) continue;
+    if (!dv.isInstAlive(inst)) {
+      for (auto net : eco_tx_.affectedNets()) consider(net);
+      break;
+    }
+    for (auto pin : dv.instPins(inst)) {
+      if (!dv.isPinAlive(pin)) continue;
+      const auto net = dv.pinNet(pin);
+      if (!dv.isNetAlive(net)) continue;
+      // The RC mutation classifier only checks pin centers, not routing access shapes.
+      if (!seedPinShapesUnchanged(pin)) {
+        dirty.push_back(net);
+      } else {
+        consider(net);
+      }
+    }
+  }
+  std::sort(dirty.begin(), dirty.end());
+  dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+  return dirty;
+}
+
 void LocalConeEvaluator::TrialScope::commit() {
   if (committed_ || rolled_back_) return;
   committed_ = true;
@@ -649,11 +726,10 @@ void LocalConeEvaluator::TrialScope::commit() {
     eval_.abacus()->commitTx();
     abacus_tx_active_ = false;
   }
-  // Paused callbacks also hide clock sinks, high-fanout inputs and moves
-  // below the trial RC threshold. Route every committed journal delta, even
-  // when the trial approximated its timing as unchanged.
-  if (pause_guard_ && eval_.routing().isAttached()) {
-    for (auto net : eco_tx_.affectedNets()) eval_.routing().markDirtyNet(net);
+  auto& dv = eval_.design();
+  auto& rv = eval_.routing();
+  if (pause_guard_ && rv.isAttached()) {
+    for (auto net : collectRoutingDirtyNets()) rv.markDirtyNet(net);
   }
   eco_tx_.commit();
   pause_guard_.reset();
@@ -665,9 +741,7 @@ void LocalConeEvaluator::TrialScope::commit() {
   // Notify TimingView & RoutingView of all committed nets and ensure newly created
   // or moved placement nets have fresh post-edit RC trees (preserving GR RC trees
   // on untouched original nets until RoutingView::updateDirtyNets() reroutes them).
-  auto& dv = eval_.design();
   auto& tv = eval_.timing();
-  auto& rv = eval_.routing();
   std::vector<ieco::NetId> placement_refresh_nets;
   std::vector<std::pair<ieco::PinId, int64_t>> commit_moved_pins;
   for (const auto& [nid, orig_snap] : saved_orig_rc_) {

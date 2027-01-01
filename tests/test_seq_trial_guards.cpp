@@ -21,6 +21,7 @@
 #include "ecc_placeopt/opt/candidates/cell_candidates.hpp"
 #include "ecc_placeopt/opt/repair/clock_protection.hpp"
 #include "ecc_placeopt/opt/repair/cone_opt.hpp"
+#include "ecc_placeopt/opt/repair/repair_hold.hpp"
 #include "ecc_placeopt/opt/repair/repair_setup.hpp"
 #include "ecc_placeopt/opt/repair/setup_ops.hpp"
 #include "ieco/eco_session.hpp"
@@ -521,6 +522,239 @@ set_input_delay -clock clk 200 [get_ports div_in]
         "Cushion-only full-incremental VT hold polish did not respect slow-trial breaker (used=" +
             std::to_string(cushion_slow_used) + ", swaps=" + std::to_string(cushion_swaps) +
             ", rvt_cands=" + std::to_string(cells.sameDriveVtCandidates(rvt).size()) + ")");
+
+  // 5. runZeroAreaHoldClosure: deterministic full_eval cap + clock-driving divider protection.
+  for (int i = 0; i < kDataPaths; ++i) {
+    const auto li = design.findInst("launch" + std::to_string(i));
+    check(design.replaceMaster(li, lvt), "Failed to reset launch FF to LVT for ZA test");
+    session.timing().markDirtyInst(li);
+  }
+  session.timing().updateIncremental();
+  {
+    opt::RepairHoldOptions za_capped;
+    za_capped.hold_margin_s = 45e-12f;
+    za_capped.max_zero_area_full_evals = 2u;
+    const auto r_cap = opt::runZeroAreaHoldClosure(session, parasitics, scale, nullptr, za_capped);
+    check(r_cap.full_evals == 2u && r_cap.aborted && !r_cap.converged &&
+              r_cap.swaps >= 1u && r_cap.swaps <= 2u && design.instMaster(div_ff) == lvt,
+          "runZeroAreaHoldClosure max_zero_area_full_evals cap or divider guard failed");
+    check(opt::detail::zeroAreaHoldExhausted(true, r_cap, -10e-12f),
+          "Aborted zero-area hold wave must mark zeroAreaHoldExhausted");
+  }
+  {
+    opt::RepairHoldOptions za_full;
+    za_full.hold_margin_s = 45e-12f;
+    const auto r_full = opt::runZeroAreaHoldClosure(session, parasitics, scale, nullptr, za_full);
+    check(!r_full.aborted && design.instMaster(div_ff) == lvt,
+          "runZeroAreaHoldClosure illegally swapped clock-driving divider FF");
+    for (int i = 0; i < kDataPaths; ++i) {
+      const auto li = design.findInst("launch" + std::to_string(i));
+      check(design.instMaster(li) != lvt,
+            "runZeroAreaHoldClosure did not slow down launch" + std::to_string(i));
+    }
+  }
+  session.flushAllAndDetach();
+}
+
+void checkZeroAreaBisectAndMaskedNegativeR2r(const fs::path& root) {
+  // 1. Unit-test deterministic binary-bisect chunk replay helper directly.
+  {
+    constexpr size_t kN = 32u;
+    constexpr size_t kCulprit = 23u;
+    opt::detail::HoldBisectReplayBudget budget{/*max_failed_attempts=*/8u,
+                                               /*max_failed_gr_attempts=*/4u};
+    std::vector<size_t> committed_indices;
+    auto tryRange = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+      if (lo <= kCulprit && kCulprit < hi) return opt::detail::HoldBisectAttemptResult::kFailedSta;
+      for (size_t i = lo; i < hi; ++i) committed_indices.push_back(i);
+      committed_out = static_cast<uint32_t>(hi - lo);
+      return opt::detail::HoldBisectAttemptResult::kCommitted;
+    };
+    const uint32_t replayed = opt::detail::bisectReplayHoldRange(
+        0u, kN, /*skip_full_range=*/true, budget, tryRange);
+    check(replayed == 31u && budget.failed_attempts == 5u && budget.attempts == 10u &&
+              committed_indices.size() == 31u &&
+              std::find(committed_indices.begin(), committed_indices.end(), kCulprit) ==
+                  committed_indices.end(),
+          "bisectReplayHoldRange must isolate 1 culprit in 32 edits in 5 failures / 10 attempts");
+
+    opt::detail::HoldBisectReplayBudget gr_budget{/*max_failed_attempts=*/8u,
+                                                  /*max_failed_gr_attempts=*/4u};
+    auto alwaysFailGr = [&](size_t, size_t, uint32_t&) {
+      return opt::detail::HoldBisectAttemptResult::kFailedGr;
+    };
+    const uint32_t gr_replayed = opt::detail::bisectReplayHoldRange(
+        0u, kN, /*skip_full_range=*/true, gr_budget, alwaysFailGr);
+    check(gr_replayed == 0u && gr_budget.failed_gr_attempts == 4u && gr_budget.attempts == 4u,
+          "bisectReplayHoldRange must stop systematically failing GR chunks at 4 attempts");
+  }
+
+  // 2. Masked-negative reg2reg design (like e203: deep negative IO WNS masking negative reg2reg
+  //    WNS): runZeroAreaHoldClosure must NOT trigger per-candidate full-STA storms, must preserve
+  //    reg2reg setup WNS and divider FF, and must close hold on safe data launch FFs.
+  const fs::path sub = root / "za_masked_neg_r2r";
+  check(fs::create_directory(sub), "Cannot create " + sub.string());
+  writeText(sub / "tech.lef", kTech);
+
+  std::ostringstream lef;
+  lef << "VERSION 5.8 ;\n";
+  auto writeDff = [&](const std::string& lib_name, const std::string& cell_name,
+                      const std::string& lib_file, int ckq_ps, double leakage) {
+    lef << "MACRO " << cell_name << R"LEF(
+ CLASS CORE ; ORIGIN 0 0 ; SIZE 1.2 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+ PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.4 0.2 0.6 ; END END CK
+ PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.4 0.4 0.6 ; END END D
+ PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.4 0.7 0.6 ; END END Q
+END )LEF" << cell_name << "\n";
+    std::ostringstream lib;
+    lib << "library(" << lib_name << ") {" << kLibertyTables
+        << "  cell(" << cell_name << ") { area : 1.2; cell_leakage_power : " << leakage << R"LIB(;
+    ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin(CK) { direction : input; clock : true; capacitance : 0.004; }
+    pin(D) { direction : input; capacitance : 0.002;
+      timing() { related_pin : "CK"; timing_type : setup_rising;
+        rise_constraint(check2) { values("30, 30", "30, 30"); }
+        fall_constraint(check2) { values("30, 30", "30, 30"); }
+      }
+      timing() { related_pin : "CK"; timing_type : hold_rising;
+        rise_constraint(check2) { values("60, 60", "60, 60"); }
+        fall_constraint(check2) { values("60, 60", "60, 60"); }
+      }
+    }
+    pin(Q) { direction : output; function : "IQ"; max_capacitance : 0.1;
+      timing() { related_pin : "CK"; timing_type : rising_edge;
+        cell_rise(delay2) { values(")LIB" << ckq_ps << ", " << ckq_ps + 5 << "\", \""
+        << ckq_ps + 2 << ", " << ckq_ps + 7 << R"LIB("); }
+        cell_fall(delay2) { values(")LIB" << ckq_ps << ", " << ckq_ps + 5 << "\", \""
+        << ckq_ps + 2 << ", " << ckq_ps + 7 << R"LIB("); }
+        rise_transition(delay2) { values("15, 25", "20, 30"); }
+        fall_transition(delay2) { values("15, 25", "20, 30"); }
+      }
+    }
+  }
+}
+)LIB";
+    writeText(sub / lib_file, lib.str());
+  };
+  writeDff("mn_lvt", "DFFX1_LVT", "lvt.lib", 25, 100.0);
+  writeDff("mn_hvt", "DFFX1_HVT", "hvt.lib", 95, 1.0);
+  lef << R"LEF(MACRO BUF_SLOW
+ CLASS CORE ; ORIGIN 0 0 ; SIZE 1.2 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+ PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.2 0.4 0.3 0.6 ; END END A
+ PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.4 0.7 0.6 ; END END Y
+END BUF_SLOW
+END LIBRARY
+)LEF";
+  writeText(sub / "cells.lef", lef.str());
+  writeText(sub / "buf.lib", std::string("library(mn_buf) {") + kLibertyTables + R"LIB(
+  cell(BUF_SLOW) { area : 1.2; cell_leakage_power : 1.0;
+    pin(A) { direction : input; capacitance : 0.002; }
+    pin(Y) { direction : output; function : "A"; max_capacitance : 0.1;
+      timing() { related_pin : "A"; timing_sense : positive_unate;
+        cell_rise(delay2) { values("450, 455", "452, 457"); }
+        cell_fall(delay2) { values("450, 455", "452, 457"); }
+        rise_transition(delay2) { values("20, 30", "25, 35"); }
+        fall_transition(delay2) { values("20, 30", "25, 35"); }
+      }
+    }
+  }
+}
+)LIB");
+
+  // Period = 400ps:
+  // - io_in -> io_ff (input_delay=550ps -> setup ~ -180ps, global WNS ~ -180ps)
+  // - crit_l -> slow_buf (450ps) -> crit_c (reg2reg setup ~ -105ps, masked by -180ps IO WNS!)
+  // - div_ff -> div_cap on clock net div_net (protected clock-driving FF)
+  // - hold_l0..hold_l3 -> hold_c0..hold_c3 (hold ~ -35ps, plenty of setup slack ~ +340ps)
+  writeText(sub / "design.def", R"DEF(VERSION 5.8 ;
+DESIGN za_masked_neg_r2r ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 80000 4000 ) ;
+ROW row0 core 1000 1000 N DO 390 BY 1 STEP 200 0 ;
+COMPONENTS 14 ;
+- io_ff DFFX1_LVT + PLACED ( 2000 1000 ) N ;
+- crit_l DFFX1_LVT + PLACED ( 4000 1000 ) N ;
+- slow_buf BUF_SLOW + PLACED ( 6000 1000 ) N ;
+- crit_c DFFX1_LVT + PLACED ( 8000 1000 ) N ;
+- div_ff DFFX1_LVT + PLACED ( 10000 1000 ) N ;
+- div_cap DFFX1_LVT + PLACED ( 12000 1000 ) N ;
+- hold_l0 DFFX1_LVT + PLACED ( 16000 1000 ) N ;
+- hold_c0 DFFX1_LVT + PLACED ( 18000 1000 ) N ;
+- hold_l1 DFFX1_LVT + PLACED ( 22000 1000 ) N ;
+- hold_c1 DFFX1_LVT + PLACED ( 24000 1000 ) N ;
+- hold_l2 DFFX1_LVT + PLACED ( 28000 1000 ) N ;
+- hold_c2 DFFX1_LVT + PLACED ( 30000 1000 ) N ;
+- hold_l3 DFFX1_LVT + PLACED ( 34000 1000 ) N ;
+- hold_c3 DFFX1_LVT + PLACED ( 36000 1000 ) N ;
+END COMPONENTS
+PINS 3 ;
+- clk + NET clk + DIRECTION INPUT + USE CLOCK + FIXED ( 0 1000 ) N ;
+- io_in + NET io_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 2000 ) N ;
+- safe_in + NET safe_in + DIRECTION INPUT + USE SIGNAL + FIXED ( 0 3000 ) N ;
+END PINS
+NETS 10 ;
+- clk ( PIN clk ) ( io_ff CK ) ( crit_l CK ) ( crit_c CK ) ( div_ff CK ) ( div_cap CK ) ( hold_l0 CK ) ( hold_c0 CK ) ( hold_l1 CK ) ( hold_c1 CK ) ( hold_l2 CK ) ( hold_c2 CK ) ( hold_l3 CK ) ( hold_c3 CK ) + USE CLOCK ;
+- io_in ( PIN io_in ) ( io_ff D ) ;
+- safe_in ( PIN safe_in ) ( crit_l D ) ( div_ff D ) ( hold_l0 D ) ( hold_l1 D ) ( hold_l2 D ) ( hold_l3 D ) ;
+- crit_n0 ( crit_l Q ) ( slow_buf A ) ;
+- crit_n1 ( slow_buf Y ) ( crit_c D ) ;
+- div_net ( div_ff Q ) ( div_cap D ) + USE CLOCK ;
+- hn0 ( hold_l0 Q ) ( hold_c0 D ) ;
+- hn1 ( hold_l1 Q ) ( hold_c1 D ) ;
+- hn2 ( hold_l2 Q ) ( hold_c2 D ) ;
+- hn3 ( hold_l3 Q ) ( hold_c3 D ) ;
+END NETS
+END DESIGN
+)DEF");
+  writeText(sub / "design.sdc", R"SDC(create_clock -name clk -period 400 [get_ports clk]
+set_input_delay -clock clk 550 [get_ports io_in]
+set_input_delay -clock clk 80 [get_ports safe_in]
+)SDC");
+
+  ecc_placeopt_native::resetData();
+  ieco::EcoSession session;
+  check(ecc_placeopt_native::initConfig({{}, sub / "out", sub / "feat"}), "mn initConfig failed");
+  check(ecc_placeopt_native::initTechLef(sub / "tech.lef"), "mn initTechLef failed");
+  check(ecc_placeopt_native::initLef({sub / "cells.lef"}), "mn initLef failed");
+  check(ecc_placeopt_native::readDef(sub / "design.def"), "mn readDef failed");
+  auto& design = session.design();
+  check(design.attachFromCurrentIdm(), "mn DesignView attach failed");
+  design.setClockNet(design.findNet("div_net"), true);
+  ieco::OpenStaAttachConfig config;
+  config.max_lib_paths = {(sub / "lvt.lib").string(), (sub / "hvt.lib").string(),
+                          (sub / "buf.lib").string()};
+  config.min_lib_paths = config.max_lib_paths;
+  config.sdc_path = (sub / "design.sdc").string();
+  config.thread_count = 1;
+  check(session.timing().attachFromOpenSta(config), "mn OpenSTA attach failed");
+  session.timing().updateIncremental();
+
+  analysis::ParasiticEstimator parasitics(design, session.timing());
+  const auto scale = analysis::TechDesignScale::calibrate(design, session.timing());
+  const auto m0 = session.timing().globalMetricsDetailed();
+  const float r2r_before = opt::detail::computeRawReg2RegSetupWns(design, session.timing());
+  check(m0.raw_setup_wns < -100e-12f && r2r_before < -40e-12f &&
+            opt::detail::hasReg2RegSetupGuard(r2r_before, m0.metrics.setup_wns),
+        "Masked-negative r2r fixture must have negative IO WNS masking negative r2r WNS");
+
+  opt::RepairHoldOptions opts;
+  opts.hold_margin_s = 30e-12f;
+  const auto res = opt::runZeroAreaHoldClosure(session, parasitics, scale, nullptr, opts);
+  const float r2r_after = opt::detail::computeRawReg2RegSetupWns(design, session.timing());
+  const auto lvt = design.findMaster("DFFX1_LVT");
+  const auto hvt = design.findMaster("DFFX1_HVT");
+  check(res.full_evals == 0u && res.swaps == 4u && res.ff_swaps == 4u && !res.aborted,
+        "Masked-negative r2r ZA must close all 4 data paths without per-candidate full STA");
+  check(design.instMaster(design.findInst("div_ff")) == lvt &&
+            design.instMaster(design.findInst("crit_l")) == lvt,
+        "ZA must protect both clock-driving div_ff and negative-setup crit_l");
+  for (int i = 0; i < 4; ++i) {
+    check(design.instMaster(design.findInst("hold_l" + std::to_string(i))) == hvt,
+          "Data hold_l" + std::to_string(i) + " must swap to HVT");
+  }
+  check(r2r_after >= r2r_before - 2e-12f,
+        "Masked-negative r2r setup WNS must not regress");
+  session.flushAllAndDetach();
 }
 
 }  // namespace
@@ -539,6 +773,7 @@ int main() {
       checkBudgets(eval, cells);
     }
     checkVtHoldPolishGuards(temp.root);
+    checkZeroAreaBisectAndMaskedNegativeR2r(temp.root);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "seq_trial_guards failed: " << e.what() << '\n';

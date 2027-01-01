@@ -50,6 +50,12 @@ struct RepairHoldOptions {
   bool shared_fanin_buffering = true;
   bool zero_area_first = true;       // exhaust 0-area/shrinking VT+downsize (comb+launch FF) first
   uint32_t max_zero_area_swaps = 1024;
+  // Deterministic count-based guards for runZeroAreaHoldClosure() (0 = unlimited).
+  uint32_t max_zero_area_full_evals = 3072;
+  uint32_t max_zero_area_rejected_full_evals = 256;
+  uint32_t max_zero_area_consecutive_rejected_full_evals = 32;
+  uint32_t max_zero_area_chunk_rollbacks = 6;
+  uint32_t max_zero_area_gr_chunk_rollbacks = 2;
   bool respect_dont_use = true;
   bool respect_dont_touch = true;
   // More delay per insertion can avoid long chains on short scan paths.
@@ -64,7 +70,12 @@ struct ZeroAreaHoldResult {
   uint32_t ff_swaps = 0;
   uint32_t tradeoff_swaps = 0;
   uint32_t culprits_skipped = 0;
+  uint32_t full_evals = 0;
+  uint32_t rejected_full_evals = 0;
+  uint32_t chunk_rollbacks = 0;
+  uint32_t gr_chunk_rollbacks = 0;
   bool converged = false;
+  bool aborted = false;
   float hold_wns_before_s = 0.0f;
   float hold_wns_after_s = 0.0f;
 };
@@ -461,7 +472,7 @@ inline bool isHoldViolating(float hold_slack_s) {
 /// active violations with unexplored candidates.
 inline bool zeroAreaHoldExhausted(bool committed, const ZeroAreaHoldResult& wave,
                                   float post_hold_wns) {
-  return !committed || wave.converged || !isHoldViolating(post_hold_wns);
+  return !committed || wave.converged || wave.aborted || !isHoldViolating(post_hold_wns);
 }
 
 enum class SwapTier { kViolation, kMandatory, kOptional };
@@ -507,6 +518,49 @@ uint32_t replayHoldEdits(const std::vector<Edit>& edits, SwapTier original_tier,
     if (try_edit(edit, live, tier, floor)) ++committed;
   }
   return committed;
+}
+
+struct HoldBisectReplayBudget {
+  uint32_t max_failed_attempts = 8u;
+  uint32_t max_failed_gr_attempts = 4u;
+  uint32_t failed_attempts = 0u;
+  uint32_t failed_gr_attempts = 0u;
+  uint32_t attempts = 0u;
+
+  bool exhausted() const {
+    return (max_failed_attempts > 0u && failed_attempts >= max_failed_attempts) ||
+           (max_failed_gr_attempts > 0u && failed_gr_attempts >= max_failed_gr_attempts);
+  }
+};
+
+enum class HoldBisectAttemptResult : uint8_t {
+  kCommitted = 0,
+  kFailedSta,
+  kFailedGr,
+};
+
+/// Deterministic binary-bisect chunk replay over `[lo, hi)`.
+/// When `skip_full_range` is true and `hi - lo > 1`, immediately splits `[lo, hi)` instead of
+/// retrying the exact range that just rolled back at chunk flush.
+template <typename TryRange>
+uint32_t bisectReplayHoldRange(size_t lo, size_t hi, bool skip_full_range,
+                               HoldBisectReplayBudget& budget, TryRange& try_range) {
+  if (lo >= hi || budget.exhausted()) return 0u;
+  if (!skip_full_range || (hi - lo) == 1u) {
+    ++budget.attempts;
+    uint32_t committed = 0u;
+    const HoldBisectAttemptResult r = try_range(lo, hi, committed);
+    if (r == HoldBisectAttemptResult::kCommitted) return committed;
+    ++budget.failed_attempts;
+    if (r == HoldBisectAttemptResult::kFailedGr) ++budget.failed_gr_attempts;
+    if ((hi - lo) == 1u || budget.exhausted()) return 0u;
+  }
+  const size_t mid = lo + (hi - lo) / 2u;
+  uint32_t total = bisectReplayHoldRange(lo, mid, /*skip_full_range=*/false, budget, try_range);
+  if (!budget.exhausted()) {
+    total += bisectReplayHoldRange(mid, hi, /*skip_full_range=*/false, budget, try_range);
+  }
+  return total;
 }
 
 /// Strict upstream-edge violation filter shared between upstream cut discovery and execution.

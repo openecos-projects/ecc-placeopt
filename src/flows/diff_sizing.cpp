@@ -86,7 +86,8 @@ Json refresh_from_ecc_backend(PlacementEngine& engine, bool sizing_promoted, boo
   python_interface::PlaceDBOptions options;
   options.with_sta = true;
   engine.rawdb = ecc_placeopt_native::buildPlaceDB(options);
-  engine.rawdb_timing = ecc_placeopt_native::buildPlaceDBTiming(engine.rawdb, model_only);
+  engine.rawdb_timing = ecc_placeopt_native::buildPlaceDBTiming(
+      engine.rawdb, model_only, cfg.timing.timing_hold_enabled);
   auto rebuild = engine.placedb.rebuild(cfg, engine.rawdb, &*engine.rawdb_timing);
   // The pydb counts of the refreshed export (PlaceDB node/pin/net names).
   Json counts = {{"nodes", engine.rawdb.num_nodes}, {"pins", engine.rawdb.pin_names.size()}, {"nets", engine.rawdb.net_names.size()}};

@@ -47,6 +47,10 @@ struct PhyMapConeResynOptions {
   bool allow_branch_aware_repeaters = false;
   uint32_t max_internal_fanout = 16;  // zero disables the additional cut boundary
   bool shadow = false;
+  /// When true together with `shadow = true`, keep shadow ranking (both Osz and mapped
+  /// candidates) strictly on fast `kLocalProjection` without escalating to whole-chip
+  /// `kFullIncremental`; authoritative `kFullIncremental` runs only on winning commit replay.
+  bool shadow_local_only = false;
   /// For Phase 2, the unchanged original wins ties at both trial and replay.
   bool require_improvement = false;
   /// Bundled local NLDM drive sizing rounds run inside the trial transaction before

@@ -72,6 +72,8 @@ struct ConeOptOptions {
   bool tns_topology_polish = false;
   // Orthogonal advanced search flags propagated into every RepairSetup phase.
   SetupSearch search;
+  // Optional wall-clock budget in seconds across ConeOpt phases (<= 0 => unlimited).
+  double max_wall_s = 0.0;
 };
 
 struct ConeOptResult {

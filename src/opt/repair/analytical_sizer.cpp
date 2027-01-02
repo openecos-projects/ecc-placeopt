@@ -2816,6 +2816,7 @@ WholeConeVtPromotionResult runWholeConeVtPromotion(analysis::LocalConeEvaluator&
 
   if (!edits.empty()) {
     std::sort(edits.begin(), edits.end(), [](const LrBatchEdit& a, const LrBatchEdit& b) {
+      if (a.slack_bucket != b.slack_bucket) return a.slack_bucket < b.slack_bucket;
       if (a.orig_slack_s != b.orig_slack_s) return a.orig_slack_s < b.orig_slack_s;
       return a.inst < b.inst;
     });
@@ -2827,11 +2828,31 @@ WholeConeVtPromotionResult runWholeConeVtPromotion(analysis::LocalConeEvaluator&
     vopts.max_utilization = 1.0;
     vopts.use_area_budget = false;
     vopts.use_gr_routes = eval.routing().isAttached();
-    uint32_t split_budget = vopts.use_gr_routes ? 3u : 4u;
-    const auto oc = commitLrMasterWave(eval, edits, vopts, scale.d_fo4, split_budget,
-                                       /*drv_pinpoint_retries=*/2u);
-    res.promoted_insts = oc.committed;
-    res.rollbacks = oc.waves_rolled_back;
+    constexpr size_t kVtChunkSize = 3000u;
+    const bool multi_chunk = edits.size() > kVtChunkSize;
+    const float stop_tol_s = std::max(scale.noiseFloor(), 1e-12f);
+    uint32_t consecutive_zero_tail_chunks = 0u;
+    for (size_t start = 0u; start < edits.size(); start += kVtChunkSize) {
+      if (start > 0u) {
+        const auto cur_m = timing.globalMetrics();
+        if (cur_m.setup_wns >= target_slack_s - stop_tol_s) break;
+        if (consecutive_zero_tail_chunks >= 3u && edits[start].slack_bucket >= 2u) break;
+      }
+      const size_t end = std::min(edits.size(), start + kVtChunkSize);
+      std::vector<LrBatchEdit> chunk(edits.begin() + static_cast<std::ptrdiff_t>(start),
+                                     edits.begin() + static_cast<std::ptrdiff_t>(end));
+      uint32_t split_budget =
+          multi_chunk ? (vopts.use_gr_routes ? 2u : 3u) : (vopts.use_gr_routes ? 3u : 4u);
+      const auto oc = commitLrMasterWave(eval, chunk, vopts, scale.d_fo4, split_budget,
+                                         /*drv_pinpoint_retries=*/2u);
+      res.promoted_insts += oc.committed;
+      res.rollbacks += oc.waves_rolled_back;
+      if (oc.committed == 0u) {
+        ++consecutive_zero_tail_chunks;
+      } else {
+        consecutive_zero_tail_chunks = 0u;
+      }
+    }
   }
 
   const auto m1 = timing.globalMetrics();

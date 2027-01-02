@@ -6,6 +6,7 @@
 //      iECO Midplace <-> FlushAndDetach <-> Re-Attach <-> CCOPT <-> RouteOpt)
 //   3. Checkpoint split-resume (--stop-after legalize -> --resume-from cts) +
 //      valid structured JSON telemetry & 100% legal placement / 0 DRV / Hold >= 0!
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,8 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -577,10 +580,23 @@ int main() {
       const uint32_t c_zero_hr = ecc_placeopt::flows::computePhase2FrontierConeScope(5600u, 0.94, 0.92);
       check(c_zero_hr >= 16u && c_zero_hr < c_861,
             "Zero growth headroom must smoothly taper while keeping >= 16 cones alive");
+      // Smooth scale-aware upper cap for large (>100k inst) netlists without cliffs.
+      const uint32_t c_100k =
+          ecc_placeopt::flows::computePhase2FrontierConeScope(30000u, 0.45, 0.94, 100000u);
+      const uint32_t c_200k =
+          ecc_placeopt::flows::computePhase2FrontierConeScope(60000u, 0.45, 0.94, 200000u);
+      const uint32_t c_400k =
+          ecc_placeopt::flows::computePhase2FrontierConeScope(120000u, 0.45, 0.94, 400000u);
+      const uint32_t c_800k =
+          ecc_placeopt::flows::computePhase2FrontierConeScope(240000u, 0.45, 0.94, 800000u);
+      check(c_100k == 128u && c_200k == 64u && c_400k == 32u && c_800k == 24u,
+            "Large-chip Phase-2 cone cap must smoothly taper 128 -> 64 -> 32 -> 24");
       std::cout << "[PASS] Continuous Phase-2 cone scope invariants: c78=" << c_779 << "/" << c_781
                 << " c86=" << c_859 << "/" << c_861
                 << " large=" << c_large
-                << " zero_hr=" << c_zero_hr << "\n";
+                << " zero_hr=" << c_zero_hr
+                << " scale_caps=" << c_100k << "/" << c_200k << "/" << c_400k << "/" << c_800k
+                << "\n";
       session.flushAllAndDetach();
     }
 
@@ -2462,6 +2478,93 @@ set_output_delay 0.010 [get_ports out0]
     } else {
       std::cout << "[SKIP] RepairDesign parent guard and hold tier retry (OpenSTA not built)\n";
     }
+
+    // -------------------------------------------------------------------------
+    // Test 11: Balanced split_budget, fb_full plateau guard, and bisect wall-clock cap
+    // -------------------------------------------------------------------------
+    {
+      // (a) splitBalancedBudget: strictly bounded total splits (<= initial budget),
+      //     no exponential 2^k blow-up, and unused left budget flows to right half.
+      auto simulateBalancedSplits = [](uint32_t init_budget, size_t n, size_t good_idx) {
+        uint32_t total_splits = 0;
+        uint32_t total_evals = 0;
+        uint32_t committed = 0;
+        std::function<void(size_t, size_t, uint32_t&)> rec =
+            [&](size_t lo, size_t hi, uint32_t& budget) {
+              if (lo >= hi) return;
+              ++total_evals;
+              const size_t len = hi - lo;
+              if (len == 1u && lo == good_idx) {
+                ++committed;
+                return;
+              }
+              if (len <= 1u || budget == 0u) return;
+              auto [lb, rb] = ecc_placeopt::opt::detail::splitBalancedBudget(budget);
+              ++total_splits;
+              const size_t mid = lo + len / 2u;
+              rec(lo, mid, lb);
+              rb += lb;
+              rec(mid, hi, rb);
+              budget = rb;
+            };
+        uint32_t b = init_budget;
+        rec(0u, n, b);
+        return std::tuple<uint32_t, uint32_t, uint32_t>{total_splits, total_evals, committed};
+      };
+      const auto [s4, e4, c4] = simulateBalancedSplits(4u, 64u, 999u);
+      check(s4 == 4u && e4 == 9u && c4 == 0u,
+            "balanced split_budget=4 on all-failing wave must perform exactly 4 splits (9 evals)");
+      const auto [s2, e2, c2] = simulateBalancedSplits(2u, 32u, 999u);
+      check(s2 == 2u && e2 == 5u && c2 == 0u,
+            "balanced split_budget=2 on all-failing wave must perform exactly 2 splits (5 evals)");
+
+      // (b) shouldStopOnFallbackFullExplosion: stops on fb_full storm with negligible gain,
+      //     but allows meaningful WNS/TNS gains or low fb_full counts to continue.
+      check(ecc_placeopt::opt::detail::shouldStopOnFallbackFullExplosion(
+                260u, 1000u, 0.5e-12f, 0.001, 25e-12f),
+            "fb_full >= 256 with negligible WNS/TNS gain must trigger early plateau stop");
+      check(ecc_placeopt::opt::detail::shouldStopOnFallbackFullExplosion(
+                80u, 120u, 1.0e-12f, 0.002, 25e-12f),
+            "dominant fb_full >= 64 (>=50% trials) with negligible gain must stop");
+      check(!ecc_placeopt::opt::detail::shouldStopOnFallbackFullExplosion(
+                300u, 400u, 10.0e-12f, 0.001, 25e-12f),
+            "meaningful WNS gain must NOT trigger fb_full early stop");
+      check(!ecc_placeopt::opt::detail::shouldStopOnFallbackFullExplosion(
+                300u, 400u, 0.0f, 0.02, 25e-12f),
+            "meaningful TNS gain must NOT trigger fb_full early stop");
+      check(!ecc_placeopt::opt::detail::shouldStopOnFallbackFullExplosion(
+                20u, 200u, 0.0f, 0.0, 25e-12f),
+            "low fb_full count must NOT trigger fb_full early stop");
+
+      // (c) bisectTransactionalNetWave wall-clock cap (enabled vs disabled <= 0).
+      std::vector<ieco::NetId> wall_nets;
+      for (ieco::NetId i = 1; i <= 64; ++i) wall_nets.push_back(i);
+      uint32_t capped_trials = 0;
+      const auto [w_ok, w_skip] = ecc_placeopt::flows::bisectTransactionalNetWave(
+          wall_nets,
+          [&](const std::vector<ieco::NetId>&) -> bool {
+            ++capped_trials;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            return false;
+          },
+          /*max_trials=*/24u, /*max_initial_chunk=*/16u, /*min_chunk=*/1u,
+          /*max_wall_s=*/0.025);
+      check(w_ok == 0u && w_skip == 64u && capped_trials >= 1u && capped_trials < 24u,
+            "bisectTransactionalNetWave must honor max_wall_s cap and skip remaining nets");
+      uint32_t uncapped_trials = 0;
+      const auto [u_ok, u_skip] = ecc_placeopt::flows::bisectTransactionalNetWave(
+          wall_nets,
+          [&](const std::vector<ieco::NetId>&) -> bool {
+            ++uncapped_trials;
+            return true;
+          },
+          /*max_trials=*/24u, /*max_initial_chunk=*/16u, /*min_chunk=*/1u,
+          /*max_wall_s=*/0.0);
+      check(u_ok == 64u && u_skip == 0u && uncapped_trials == 4u,
+            "bisectTransactionalNetWave with max_wall_s<=0 must disable wall-clock cap");
+      std::cout << "[PASS] Test 11: balanced split_budget + fb_full plateau + bisect wall-clock cap\n";
+    }
+
     ecc_placeopt_native::resetData();
     fs::remove_all(tmp);
     std::cout << "ALL WAVE 6 FIELD-COUPLED FLOW TESTS PASSED!\n";

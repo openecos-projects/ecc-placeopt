@@ -46,6 +46,10 @@ struct RepairDesignOptions {
   const std::unordered_set<ieco::NetId>* allowed_nets = nullptr;
   uint32_t max_nets_to_edit = 0;  // 0 => unlimited
   std::vector<ieco::NetId>* edited_nets_out = nullptr;
+  // Max GR overflow rip-up/reroute iterations for post-pass incremental sync (bisect trials use 2).
+  uint32_t gr_max_overflow_iters = 10;
+  // Optional output accumulating every net refreshed via GR RC extraction during this call.
+  std::vector<ieco::NetId>* gr_touched_nets_out = nullptr;
 };
 
 struct RepairDesignResult {

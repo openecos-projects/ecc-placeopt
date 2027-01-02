@@ -175,6 +175,9 @@ struct UnifiedFlowConfig {
   float setup_margin_s = 0.0f;
   double max_utilization = 0.96;
   uint32_t gr_max_overflow_iters = 10;
+  // Wall-clock guards for Stage 7 post_gr (seconds; <= 0 disables).
+  double post_gr_bisect_wall_s = 120.0;
+  double post_gr_max_wall_s = 900.0;
   bool prefer_cuda_buffering = true;
   bool respect_dont_use = true;
   bool respect_dont_touch = true;

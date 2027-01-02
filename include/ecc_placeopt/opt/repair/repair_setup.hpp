@@ -106,6 +106,8 @@ struct RepairSetupOptions {
   // Unlock multi-stage forward-slew ChainResize DP, FO>=2 multi-partition CloneGate,
   // and Elmore/2-pin symmetric PinSwap on whitespace-rich uncongested violating dies.
   bool unlock_aggressive_ops = false;
+  // Optional wall-clock budget in seconds (<= 0 => unlimited).
+  double max_wall_s = 0.0;
 };
 
 namespace detail {
@@ -275,6 +277,35 @@ struct RepairSetupResult {
 };
 
 namespace detail {
+
+/// Divide a remaining binary-split budget across left and right sub-waves after consuming
+/// one split, preventing both exponential 2^k blow-up and left-half starvation.
+inline std::pair<uint32_t, uint32_t> splitBalancedBudget(uint32_t& split_budget) {
+  if (split_budget == 0u) return {0u, 0u};
+  --split_budget;
+  const uint32_t left_budget = split_budget / 2u;
+  const uint32_t right_budget = split_budget - left_budget;
+  return {left_budget, right_budget};
+}
+
+/// Detect pathological full-STA fallback thrashing: when a pass incurs a storm of
+/// fallback full-chip STA trials (`pass_fb_full >= 256`, or `pass_fb_full >= 64` and at
+/// least half of total trials) while delivering negligible WNS AND TNS progress over
+/// best-so-far, trigger an immediate plateau exit instead of burning additional passes.
+inline bool shouldStopOnFallbackFullExplosion(uint64_t pass_fb_full,
+                                              uint64_t pass_total_trials,
+                                              float best_wns_gain_s,
+                                              double best_rho_tns,
+                                              float d_fo4_s) {
+  const bool fb_storm =
+      (pass_fb_full >= 256u) ||
+      (pass_fb_full >= 64u && pass_total_trials > 0u &&
+       pass_fb_full * 2u >= pass_total_trials);
+  if (!fb_storm) return false;
+  const float eff_fo4 = std::max(d_fo4_s, 20e-12f);
+  const float min_wns_gain_s = std::max(0.10f * eff_fo4, 2.0e-12f);
+  return (best_wns_gain_s < min_wns_gain_s) && (best_rho_tns < 0.005);
+}
 
 /// Zero-loss diminishing-return pass detector: true when a Setup pass yields negligible
 /// progress (< 0.1 ps WNS gain AND < 0.2% relative TNS gain). Two consecutive diminishing

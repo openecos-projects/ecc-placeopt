@@ -41,10 +41,13 @@ PreCtsUtilizationReserve computePreCtsUtilizationReserve(
 /// Compute continuous Phase-2 cone scope from active failing-cone frontier size
 /// (`selected_insts`) and live CTS-reserved pre-CTS utilization headroom
 /// (`phase2_max_util - cur_util`), eliminating fixed utilization step cliffs.
-/// Returns 0 when `selected_insts == 0`, otherwise continuously clamped to [16, 128].
+/// When `total_insts > 100k`, smoothly tapers the upper cap from 128 down to 24
+/// inversely with netlist size so very large designs stay within bounded STA cost.
+/// Returns 0 when `selected_insts == 0`, otherwise continuously clamped to [16, cap].
 uint32_t computePhase2FrontierConeScope(size_t selected_insts,
                                         double cur_util,
-                                        double phase2_max_util);
+                                        double phase2_max_util,
+                                        size_t total_insts = 0u);
 
 struct PlaceOptUnifiedResult {
   bool ok = false;

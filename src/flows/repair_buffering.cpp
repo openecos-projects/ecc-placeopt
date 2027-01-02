@@ -746,11 +746,13 @@ RepairBufferingStageResult run_repair_buffering_stage(
     apply_size_only_rawdb_updates(rawdb, resized_rawdb_updates, /*sync_from_idb=*/true);
   }
 
-  if (any_mutation && (used_opensta || res.deleted_count > 0) &&
+  if (any_mutation && !res.size_only_inplace && (used_opensta || res.deleted_count > 0) &&
       cfg.timing.with_sta && ecc_placeopt_native::placeTimingActive() &&
       !cfg.io.design_inputs.lib_paths.empty()) {
     // Re-sync live iSTA with the edited iDB netlist when edits ran on OpenSTA
     // or deleted existing instances so PlaceDBTiming never sees stale netlist IDs.
+    // Skip when `res.size_only_inplace` because masters/geometry/arcs are updated
+    // in-place without rebuilding PlaceDBTiming.
     prepare_place_timing(cfg);
   }
 
@@ -762,7 +764,8 @@ RepairBufferingStageResult run_repair_buffering_stage(
     if (cfg.timing.with_sta && ecc_placeopt_native::placeTimingActive()) {
       const bool model_only = cfg.io.design_inputs.timing_mode.empty() ||
                               cfg.io.design_inputs.timing_mode == "model_only";
-      rawdb_timing = ecc_placeopt_native::buildPlaceDBTiming(rawdb, model_only);
+      rawdb_timing = ecc_placeopt_native::buildPlaceDBTiming(
+          rawdb, model_only, cfg.timing.timing_hold_enabled);
     }
     placedb.rebuild(cfg, rawdb, rawdb_timing ? &*rawdb_timing : nullptr);
     res.rebuilt = true;

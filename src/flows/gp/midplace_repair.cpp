@@ -959,7 +959,8 @@ GpRunOutcome MidplaceRepairSession::execute(NonLinearPlace& placer, PlaceObj& mo
     if (cfg_.timing.with_sta && ecc_placeopt_native::placeTimingActive()) {
       const bool model_only = cfg_.io.design_inputs.timing_mode.empty() ||
                               cfg_.io.design_inputs.timing_mode == "model_only";
-      rawdb_timing_ = ecc_placeopt_native::buildPlaceDBTiming(rawdb_, model_only);
+      rawdb_timing_ = ecc_placeopt_native::buildPlaceDBTiming(
+          rawdb_, model_only, cfg_.timing.timing_hold_enabled);
     }
     placedb_.rebuild(cfg_, rawdb_, rawdb_timing_ ? &*rawdb_timing_ : nullptr);
   }

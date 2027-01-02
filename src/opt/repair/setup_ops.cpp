@@ -6661,10 +6661,30 @@ int64_t batchNetHpwlDbu(const ieco::DesignView& dv, ieco::NetId nid) {
 
 }  // namespace
 
+uint32_t applyLogicRestructureBatchImpl(std::span<const PendingLogicRestructure> batch,
+                                        analysis::LocalConeEvaluator& eval,
+                                        const SetupOpOptions& opts,
+                                        const CellCandidates& candidates,
+                                        uint32_t& top_split_budget,
+                                        uint32_t top_pinpoint_retries,
+                                        std::vector<bool>* committed_flags_out);
+
 uint32_t applyLogicRestructureBatch(std::span<const PendingLogicRestructure> batch,
                                     analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
                                     const CellCandidates& candidates,
                                     std::vector<bool>* committed_flags_out) {
+  uint32_t split_budget = 2u;
+  return applyLogicRestructureBatchImpl(batch, eval, opts, candidates, split_budget,
+                                        /*top_pinpoint_retries=*/1u, committed_flags_out);
+}
+
+uint32_t applyLogicRestructureBatchImpl(std::span<const PendingLogicRestructure> batch,
+                                        analysis::LocalConeEvaluator& eval,
+                                        const SetupOpOptions& opts,
+                                        const CellCandidates& candidates,
+                                        uint32_t& top_split_budget,
+                                        uint32_t top_pinpoint_retries,
+                                        std::vector<bool>* committed_flags_out) {
   if (committed_flags_out) committed_flags_out->assign(batch.size(), false);
   if (batch.empty()) return 0u;
 
@@ -7019,8 +7039,9 @@ uint32_t applyLogicRestructureBatch(std::span<const PendingLogicRestructure> bat
       }
       if (clean_batch.empty()) return 0u;
       std::vector<bool> clean_flags;
-      const uint32_t committed =
-          applyLogicRestructureBatch(clean_batch, eval, opts, candidates, &clean_flags);
+      const uint32_t committed = applyLogicRestructureBatchImpl(
+          clean_batch, eval, opts, candidates, split_budget,
+          (pinpoint_retries > 0u) ? (pinpoint_retries - 1u) : 0u, &clean_flags);
       if (committed_flags_out) {
         for (size_t si = 0; si < clean_map.size(); ++si) {
           if (clean_flags[si]) (*committed_flags_out)[clean_map[si]] = true;
@@ -7033,18 +7054,38 @@ uint32_t applyLogicRestructureBatch(std::span<const PendingLogicRestructure> bat
     if (len <= 1u || split_budget == 0u) return 0u;
     --split_budget;
     const size_t mid = len / 2u;
-    return applyRange(start, mid, split_budget, 0u) +
-           applyRange(start + mid, len - mid, split_budget, 0u);
+    uint32_t left_budget = split_budget / 2u;
+    uint32_t right_budget = split_budget - left_budget;
+    const uint32_t left_committed = applyRange(start, mid, left_budget, 0u);
+    right_budget += left_budget;
+    const uint32_t right_committed = applyRange(start + mid, len - mid, right_budget, 0u);
+    split_budget = right_budget;
+    return left_committed + right_committed;
   };
 
-  uint32_t split_budget = 2u;
-  return applyRange(0u, batch.size(), split_budget, /*pinpoint_retries=*/1u);
+  return applyRange(0u, batch.size(), top_split_budget, top_pinpoint_retries);
 }
+
+uint32_t applyUnbufferBatchImpl(std::span<const PendingUnbufferEdit> batch,
+                                analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
+                                const CellCandidates* candidates, uint32_t& top_split_budget,
+                                uint32_t top_pinpoint_retries,
+                                std::vector<bool>* committed_flags_out);
 
 uint32_t applyUnbufferBatch(std::span<const PendingUnbufferEdit> batch,
                             analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
                             const CellCandidates* candidates,
                             std::vector<bool>* committed_flags_out) {
+  uint32_t split_budget = 2u;
+  return applyUnbufferBatchImpl(batch, eval, opts, candidates, split_budget,
+                                /*top_pinpoint_retries=*/1u, committed_flags_out);
+}
+
+uint32_t applyUnbufferBatchImpl(std::span<const PendingUnbufferEdit> batch,
+                                analysis::LocalConeEvaluator& eval, const SetupOpOptions& opts,
+                                const CellCandidates* candidates, uint32_t& top_split_budget,
+                                uint32_t top_pinpoint_retries,
+                                std::vector<bool>* committed_flags_out) {
   if (committed_flags_out) committed_flags_out->assign(batch.size(), false);
   if (batch.empty()) return 0u;
 
@@ -7362,8 +7403,9 @@ uint32_t applyUnbufferBatch(std::span<const PendingUnbufferEdit> batch,
       }
       if (clean_batch.empty()) return 0u;
       std::vector<bool> clean_flags;
-      const uint32_t committed =
-          applyUnbufferBatch(clean_batch, eval, opts, candidates, &clean_flags);
+      const uint32_t committed = applyUnbufferBatchImpl(
+          clean_batch, eval, opts, candidates, split_budget,
+          (pinpoint_retries > 0u) ? (pinpoint_retries - 1u) : 0u, &clean_flags);
       if (committed_flags_out) {
         for (size_t si = 0; si < clean_map.size(); ++si) {
           if (clean_flags[si]) (*committed_flags_out)[clean_map[si]] = true;
@@ -7375,18 +7417,39 @@ uint32_t applyUnbufferBatch(std::span<const PendingUnbufferEdit> batch,
     if (len <= 1u || split_budget == 0u) return 0u;
     --split_budget;
     const size_t mid = len / 2u;
-    return applyRange(start, mid, split_budget, 0u) +
-           applyRange(start + mid, len - mid, split_budget, 0u);
+    uint32_t left_budget = split_budget / 2u;
+    uint32_t right_budget = split_budget - left_budget;
+    const uint32_t left_committed = applyRange(start, mid, left_budget, 0u);
+    right_budget += left_budget;
+    const uint32_t right_committed = applyRange(start + mid, len - mid, right_budget, 0u);
+    split_budget = right_budget;
+    return left_committed + right_committed;
   };
 
-  uint32_t split_budget = 2u;
-  return applyRange(0u, batch.size(), split_budget, /*pinpoint_retries=*/1u);
+  return applyRange(0u, batch.size(), top_split_budget, top_pinpoint_retries);
 }
+
+BatchedProposalResult applyStructuralProposalsBatchedImpl(
+    std::span<const BatchedProposalItem> items, analysis::LocalConeEvaluator& eval,
+    const analysis::TechDesignScale& scale, bool check_hold, float hold_margin_s,
+    float wns_tol_s, double max_utilization, uint32_t& top_split_budget,
+    uint32_t top_pinpoint_retries);
 
 BatchedProposalResult applyStructuralProposalsBatched(
     std::span<const BatchedProposalItem> items, analysis::LocalConeEvaluator& eval,
     const analysis::TechDesignScale& scale, bool check_hold, float hold_margin_s,
     float wns_tol_s, double max_utilization) {
+  uint32_t split_budget = 2u;
+  return applyStructuralProposalsBatchedImpl(items, eval, scale, check_hold, hold_margin_s,
+                                             wns_tol_s, max_utilization, split_budget,
+                                             /*top_pinpoint_retries=*/1u);
+}
+
+BatchedProposalResult applyStructuralProposalsBatchedImpl(
+    std::span<const BatchedProposalItem> items, analysis::LocalConeEvaluator& eval,
+    const analysis::TechDesignScale& scale, bool check_hold, float hold_margin_s,
+    float wns_tol_s, double max_utilization, uint32_t& top_split_budget,
+    uint32_t top_pinpoint_retries) {
   BatchedProposalResult result;
   result.outcomes.resize(items.size());
   if (items.empty()) return result;
@@ -8023,8 +8086,9 @@ BatchedProposalResult applyStructuralProposalsBatched(
         }
       }
       if (!clean_items.empty()) {
-        const auto sub = applyStructuralProposalsBatched(
-            clean_items, eval, scale, check_hold, hold_margin_s, wns_tol_s, max_utilization);
+        const auto sub = applyStructuralProposalsBatchedImpl(
+            clean_items, eval, scale, check_hold, hold_margin_s, wns_tol_s, max_utilization,
+            split_budget, (pinpoint_retries > 0u) ? (pinpoint_retries - 1u) : 0u);
         result.batch_rollbacks += sub.batch_rollbacks;
         result.batch_splits += sub.batch_splits;
         for (size_t si = 0; si < clean_map.size(); ++si) {
@@ -8039,12 +8103,15 @@ BatchedProposalResult applyStructuralProposalsBatched(
     --split_budget;
     ++result.batch_splits;
     const size_t mid = len / 2u;
-    applyRange(start, mid, split_budget, 0u);
-    applyRange(start + mid, len - mid, split_budget, 0u);
+    uint32_t left_budget = split_budget / 2u;
+    uint32_t right_budget = split_budget - left_budget;
+    applyRange(start, mid, left_budget, 0u);
+    right_budget += left_budget;
+    applyRange(start + mid, len - mid, right_budget, 0u);
+    split_budget = right_budget;
   };
 
-  uint32_t split_budget = 2u;
-  applyRange(0u, items.size(), split_budget, /*pinpoint_retries=*/1u);
+  applyRange(0u, items.size(), top_split_budget, top_pinpoint_retries);
   return result;
 }
 

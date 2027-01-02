@@ -289,22 +289,81 @@ opt::RepairSetupOptions additionalSetupOptions(
 // Snapshot before the first edit, including nets outside the edited cones that
 // the router can rip up during overflow repair. Do not reroute restored nets.
 class GrRouteCheckpoint {
+  class DirtyNetRecorder final : public ieco::DesignEventListener {
+   public:
+    void attach(ieco::DesignView* design, ieco::EventBus* bus) {
+      design_ = design;
+      bus_ = bus;
+      if (bus_) bus_->subscribe(this);
+    }
+    void detach() {
+      if (bus_) {
+        bus_->unsubscribe(this);
+        bus_ = nullptr;
+      }
+      design_ = nullptr;
+    }
+    ~DirtyNetRecorder() override { detach(); }
+
+    size_t size() const { return touched_.size(); }
+    void appendTo(std::vector<ieco::NetId>& out) const {
+      out.insert(out.end(), touched_.begin(), touched_.end());
+    }
+
+    void onInstMoved(ieco::InstId inst, ieco::PointDbu, ieco::Orient, ieco::PointDbu,
+                     ieco::Orient) override {
+      recordIncidentNets(inst);
+    }
+    void onMasterChanged(ieco::InstId inst, ieco::MasterId, ieco::MasterId) override {
+      recordIncidentNets(inst);
+    }
+    void onPinConnected(ieco::PinId, ieco::NetId net) override { recordNet(net); }
+    void onPinDisconnected(ieco::PinId, ieco::NetId net) override { recordNet(net); }
+    void onNetDestroyed(ieco::NetId net) override { recordNet(net); }
+
+   private:
+    void recordNet(ieco::NetId net) {
+      if (net != ieco::kInvalidId) touched_.insert(net);
+    }
+    void recordIncidentNets(ieco::InstId inst) {
+      if (!design_ || !design_->isAttached() || !design_->isInstAlive(inst)) return;
+      for (ieco::PinId p : design_->instPins(inst)) {
+        recordNet(design_->pinNet(p));
+      }
+    }
+
+    ieco::DesignView* design_ = nullptr;
+    ieco::EventBus* bus_ = nullptr;
+    std::unordered_set<ieco::NetId> touched_;
+  };
+
  public:
-  explicit GrRouteCheckpoint(ieco::EcoSession& session)
-      : session_(session), slots_(session.design().numNetSlots()) {
+  explicit GrRouteCheckpoint(ieco::EcoSession& session, bool incremental = false,
+                             std::span<const ieco::NetId> seed_nets = {})
+      : session_(session), slots_(session.design().numNetSlots()), incremental_(incremental) {
+    if (incremental_) {
+      recorder_.attach(&session_.design(), &session_.eventBus());
+    }
     auto& routing = session_.routing();
     if (!routing.isAttached()) return;
-    std::vector<ieco::NetId> nets(slots_);
-    std::iota(nets.begin(), nets.end(), 0u);
     checksum_ = routing.edgeDemandChecksum();
     wirelength_ = routing.totalWirelengthDbu();
-    snapshot_ = routing.snapshotRoutes(nets);
+    if (incremental_ && routing.isUsingExactEgr()) {
+      // ExactEgr automatically journals all mutated/collateral nets into snapshot state,
+      // avoiding full-chip route cloning on every bisect trial.
+      snapshot_ = routing.snapshotRoutes(seed_nets);
+    } else {
+      std::vector<ieco::NetId> nets(slots_);
+      std::iota(nets.begin(), nets.end(), 0u);
+      snapshot_ = routing.snapshotRoutes(nets);
+    }
     // The router owns its copy, and restoring uses the snapshot id.
     snapshot_.saved_trees.clear();
   }
   GrRouteCheckpoint(const GrRouteCheckpoint&) = delete;
   GrRouteCheckpoint& operator=(const GrRouteCheckpoint&) = delete;
   ~GrRouteCheckpoint() {
+    recorder_.detach();
     if (snapshot_.snapshot_id) session_.routing().releaseSnapshot(snapshot_);
   }
 
@@ -342,12 +401,69 @@ class GrRouteCheckpoint {
     }
   }
 
+  // Incremental rollback for bisect trials: restores exact routes and refreshes GR
+  // parasitics ONLY for dirty/touched nets instead of whole-chip extraction.
+  void rollbackIncremental(const char* tag, ieco::EcoTransaction& tx,
+                           legalizer::IncrementalAbacus& abacus,
+                           analysis::ParasiticEstimator& parasitics,
+                           std::span<const ieco::NetId> extra_touched = {}) {
+    const auto post_slots = session_.design().numNetSlots();
+    parasitics.eraseNetsFrom(slots_);
+    abacus.rollbackTx();
+    tx.rollback();
+    auto& routing = session_.routing();
+    if (!routing.isAttached()) {
+      std::vector<ieco::NetId> dirty(extra_touched.begin(), extra_touched.end());
+      recorder_.appendTo(dirty);
+      std::sort(dirty.begin(), dirty.end());
+      dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+      for (ieco::NetId nid : dirty) {
+        if (session_.design().isNetAlive(nid)) {
+          parasitics.estimateNetPlacementRc(nid, /*apply_spef_scale=*/true);
+          session_.timing().markDirtyNet(nid);
+        }
+      }
+      session_.timing().updateIncremental();
+      return;
+    }
+    std::vector<ieco::NetId> restored_nets;
+    if (!routing.restoreRoutes(snapshot_, &restored_nets))
+      throw std::runtime_error(std::string("GR checkpoint unavailable for ") + tag);
+    for (ieco::NetId net = slots_; net < post_slots; ++net) routing.markDirtyNet(net);
+    std::vector<ieco::NetId> post_rb_touched;
+    routing.updateDirtyNets(0, &post_rb_touched);
+    const bool match = routing.edgeDemandChecksum() == checksum_ &&
+                       routing.totalWirelengthDbu() == wirelength_ && !routing.dirtyNetCount();
+    if (match) {
+      std::vector<ieco::NetId> dirty;
+      dirty.reserve(extra_touched.size() + recorder_.size() + post_rb_touched.size() +
+                    (routing.isUsingExactEgr() ? restored_nets.size() : 0u));
+      dirty.insert(dirty.end(), extra_touched.begin(), extra_touched.end());
+      recorder_.appendTo(dirty);
+      dirty.insert(dirty.end(), post_rb_touched.begin(), post_rb_touched.end());
+      if (routing.isUsingExactEgr()) {
+        dirty.insert(dirty.end(), restored_nets.begin(), restored_nets.end());
+      }
+      parasitics.setRoutingView(&routing);
+      parasitics.refreshGlobalRouteNetsRc(dirty, session_.timing().isPropagatedClock());
+      session_.timing().updateIncremental();
+    } else {
+      std::clog << "[iECO-GR-RESTORE] WARNING: " << tag
+                << " post-rollback demand/WL differed slightly from snapshot; "
+                   "running fallback dirty-net GR sync instead of aborting.\n";
+      routing.updateDirtyNets(2);
+      extractAllGrParasitics(session_, parasitics);
+    }
+  }
+
  private:
   ieco::EcoSession& session_;
   uint32_t slots_;
+  bool incremental_ = false;
   uint64_t checksum_ = 0;
   int64_t wirelength_ = 0;
   ieco::RouteSnapshot snapshot_;
+  DirtyNetRecorder recorder_;
 };
 
 ieco::RoutingConfig buildRoutingConfig(const UnifiedFlowConfig& cfg, bool propagated_clock,
@@ -962,6 +1078,54 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       if (!session.routing().isAttached() || session.routing().dirtyNetCount() == 0) return;
       session.routing().updateDirtyNets(cfg.gr_max_overflow_iters);
       extractAllGrParasitics(session, parasitics);
+    };
+    auto syncDirtyGrIncremental = [&](uint32_t max_ovf_iters,
+                                      std::vector<ieco::NetId>* touched_accum = nullptr) {
+      auto& routing = session.routing();
+      if (!routing.isAttached() || routing.dirtyNetCount() == 0) return;
+      std::vector<ieco::NetId> dirty_before = routing.dirtyNets();
+      std::vector<ieco::NetId> gr_touched;
+      routing.updateDirtyNets(max_ovf_iters, &gr_touched);
+      std::vector<ieco::NetId> refresh_nets;
+      refresh_nets.reserve(dirty_before.size() + gr_touched.size());
+      refresh_nets.insert(refresh_nets.end(), dirty_before.begin(), dirty_before.end());
+      refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
+      if (touched_accum) {
+        touched_accum->insert(touched_accum->end(), refresh_nets.begin(), refresh_nets.end());
+      }
+      if (!refresh_nets.empty()) {
+        parasitics.setRoutingView(&routing);
+        parasitics.refreshGlobalRouteNetsRc(refresh_nets, session.timing().isPropagatedClock());
+      }
+      session.timing().updateIncremental();
+    };
+    auto postGrElapsedS = [&]() -> double {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto remainingPostGrWallS = [&]() -> double {
+      if (cfg.post_gr_max_wall_s <= 0.0) return 0.0;
+      return std::max(0.0, cfg.post_gr_max_wall_s - postGrElapsedS());
+    };
+    bool post_gr_budget_logged = false;
+    auto postGrBudgetExceeded = [&](const char* next_phase) -> bool {
+      if (cfg.post_gr_max_wall_s <= 0.0) return false;
+      const double elapsed_s = postGrElapsedS();
+      if (elapsed_s < cfg.post_gr_max_wall_s) return false;
+      if (!post_gr_budget_logged) {
+        post_gr_budget_logged = true;
+        std::clog << "[iECO-POSTGR] wall-clock budget reached (" << elapsed_s << "s >= "
+                  << cfg.post_gr_max_wall_s << "s); skipping remaining speculative Stage 7 phases"
+                  << " starting at " << next_phase << " to finalize cleanly for Stage 8 DR.\n";
+      }
+      return true;
+    };
+    auto remainingBisectWallS = [&]() -> double {
+      double cap = cfg.post_gr_bisect_wall_s;
+      if (cfg.post_gr_max_wall_s > 0.0) {
+        const double rem = std::max(1.0, cfg.post_gr_max_wall_s - postGrElapsedS());
+        cap = (cap > 0.0) ? std::min(cap, rem) : rem;
+      }
+      return cap;
     };
     auto computePostGrUtil = [&]() -> double {
       return analysis::computePlaceableUtilization(session.design());
@@ -1843,11 +2007,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               uniq_nets,
               [&](const std::vector<ieco::NetId>& subset) -> bool {
                 std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
+                std::vector<ieco::NetId> trial_touched(subset.begin(), subset.end());
                 const auto sub_pre_m = session.timing().globalMetrics();
                 const uint32_t sub_pre_drv = sub_pre_m.slew_violations +
                                              sub_pre_m.cap_violations +
                                              sub_pre_m.fanout_violations;
-                GrRouteCheckpoint sub_routes(session);
+                GrRouteCheckpoint sub_routes(session, /*incremental=*/true, subset);
                 ieco::EcoTransaction sub_tx(session.design());
                 abacus.beginTx();
                 uint32_t sub_mut = 0;
@@ -1865,6 +2030,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   uo.respect_dont_touch = cfg.respect_dont_touch;
                   uo.use_gr_routes = true;
                   uo.allowed_nets = &allow_set;
+                  uo.gr_max_overflow_iters = 2;
+                  uo.gr_touched_nets_out = &trial_touched;
                   const auto r_u = opt::runRepairDesign(session, parasitics, scale, &abacus, uo);
                   sub_mut += r_u.resized_drivers;
                 }
@@ -1878,6 +2045,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 ro.respect_dont_touch = cfg.respect_dont_touch;
                 ro.use_gr_routes = true;
                 ro.allowed_nets = &allow_set;
+                ro.gr_max_overflow_iters = 2;
+                ro.gr_touched_nets_out = &trial_touched;
                 const auto r_b = opt::runRepairDesign(session, parasitics, scale, &abacus, ro);
                 sub_mut += r_b.resized_drivers + r_b.inserted_buffers;
                 sub_bufs += r_b.inserted_buffers;
@@ -1886,7 +2055,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   sub_tx.rollback();
                   return true;
                 }
-                syncDirtyGr();
+                syncDirtyGrIncremental(/*max_ovf_iters=*/2u, &trial_touched);
                 session.timing().updateIncremental();
                 const auto sub_post_m = session.timing().globalMetrics();
                 const uint32_t sub_post_drv = sub_post_m.slew_violations +
@@ -1901,12 +2070,15 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   bis_bufs += sub_bufs;
                   return true;
                 }
-                sub_routes.rollback("rd_72_bisect", sub_tx, abacus, parasitics);
+                sub_routes.rollbackIncremental("rd_72_bisect", sub_tx, abacus, parasitics,
+                                               trial_touched);
                 return false;
               },
-              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u);
+              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u,
+              remainingBisectWallS());
           res.post_gr_drv_buffers += bis_bufs;
           if (bis_ok > 0) {
+            extractAllGrParasitics(session, parasitics);
             std::clog << "[iECO-POSTGR] rd_72_bisect: committed_nets=" << bis_ok
                       << " skipped_nets=" << bis_skip << " bufs=" << bis_bufs << "\n";
           }
@@ -1937,6 +2109,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     const auto pre_ar_m = session.timing().globalMetrics();
     const bool pre_ar_setup_clean = (pre_ar_m.setup_wns >= 0.0f);
     const bool run_pre_ar =
+        !postGrBudgetExceeded("7.2b_pre_ar") &&
         cfg.enable_post_gr_area_recovery &&
         (pre_ar_setup_clean
              ? needCleanAreaRecovery(post_gr_util, pre_ar_live_ovf, pre_ar_m.hold_wns)
@@ -1973,7 +2146,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     // 7.2c Pre-ConeOpt redundant buffer-chain dissolve on 3D GR RC (merged from Stage 5.1b:
     //      removes stacked midplace/RD buffers BEFORE 7.3a ConeOpt upsizes them!).
     opt::RepeaterTreeOptResult pre_rto_gr;
-    if (session.timing().globalMetrics().setup_wns < 0.0f) {
+    if (!postGrBudgetExceeded("7.2c_pre_rto") && session.timing().globalMetrics().setup_wns < 0.0f) {
       opt::RepeaterTreeOptOptions diss_opts;
       diss_opts.max_utilization = opt_limit;
       diss_opts.check_hold = pre_hold_check_hold;
@@ -2102,9 +2275,12 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //      blanket global-util kill-switch; if co1 and co1_safe both roll back, run a WNS-preserving
     //      focused fallback wave so valid WNS recovery is not lost to wide-band TNS churn!)
     opt::ConeOptResult co1;
-    {
+    if (!postGrBudgetExceeded("7.3a_co1")) {
       auto runCo1Pass = [&](bool allow_expansion, bool allow_iso, bool wns_tight_only = false) {
         opt::ConeOptOptions co_opts;
+        if (cfg.post_gr_max_wall_s > 0.0) {
+          co_opts.max_wall_s = std::max(30.0, remainingPostGrWallS() * 0.60);
+        }
         co_opts.use_slack_loss_cones = cfg.coneopt_slack_loss_cones;
         co_opts.independent_topology_waves = cfg.coneopt_independent_topology_waves;
         co_opts.per_group_band = cfg.coneopt_per_group_band;
@@ -2193,7 +2369,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //      Per-Tree GR-Verified RepeaterTreeOpt (dissolve stacked chains & buffer heavy tails!)
     opt::RepeaterTreeOptResult rto_gr;
     uint32_t mid_ar_edits = 0;
-    {
+    if (!postGrBudgetExceeded("7.3b_mid_ar_rto")) {
       const float over_target_s = post_gr_over_target_s;
       if (cfg.enable_post_gr_area_recovery) {
         const auto mid_ar_det = session.timing().globalMetricsDetailed();
@@ -2288,6 +2464,9 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     opt::ConeOptResult co2;
     auto runPolish = [&](bool revisit, bool allow_iso) {
       opt::ConeOptOptions co2_opts;
+      if (cfg.post_gr_max_wall_s > 0.0) {
+        co2_opts.max_wall_s = std::max(20.0, remainingPostGrWallS() * 0.50);
+      }
       co2_opts.use_slack_loss_cones = cfg.coneopt_slack_loss_cones;
       co2_opts.independent_topology_waves = cfg.coneopt_independent_topology_waves;
       co2_opts.per_group_band = cfg.coneopt_per_group_band;
@@ -2356,13 +2535,14 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       }
       return kept;
     };
-    const bool try_tns = cfg.post_gr_tns_polish && session.routing().isAttached() &&
+    const bool try_tns = !postGrBudgetExceeded("7.3c_co2") && cfg.post_gr_tns_polish &&
+                         session.routing().isAttached() &&
                          session.timing().globalMetrics().setup_tns < 0.0f;
     const bool co2_want_iso = session.timing().globalMetrics().setup_wns < 0.0f;
     bool co2_kept = try_tns && runPolish(/*revisit=*/true, /*allow_iso=*/true);
-    if (!co2_kept) {
+    if (!co2_kept && !postGrBudgetExceeded("7.3c_co2")) {
       co2_kept = runPolish(/*revisit=*/false, co2_want_iso);
-      if (!co2_kept && co2_want_iso) {
+      if (!co2_kept && co2_want_iso && !postGrBudgetExceeded("7.3c_co2_safe")) {
         co2_kept = runPolish(/*revisit=*/false, /*allow_iso=*/false);
       }
     }
@@ -2569,7 +2749,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
       std::clog << "[iECO-PRESKEW-HOLD] bufs=" << pre_skew_hold_bufs
                 << " hold_wns_ps=" << h_before_ps << "->" << h_after_ps << '\n';
     }
-    if (try_skew) {
+    if (try_skew && !postGrBudgetExceeded("7.4_skew_hold")) {
       std::vector<std::pair<ieco::PinId, float>> hold_floors;
       clock::UsefulSkewResult us;
       joint_accepted = runGuardedGrWave("skew_hold", [&] {
@@ -2634,7 +2814,10 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
         rh = {};
       }
     }
-    if (cfg.enable_hold_repair) {
+    if (cfg.enable_hold_repair &&
+        (!postGrBudgetExceeded("7.5_hold") ||
+         (session.timing().globalMetrics().hold_wns < -1e-12f &&
+          (cfg.post_gr_max_wall_s <= 0.0 || postGrElapsedS() < 1.15 * cfg.post_gr_max_wall_s)))) {
       uint32_t phase_a_hold_bufs = rh.inserted_buffers;
       uint32_t phase_b_hold_bufs = 0;
       if (!joint_accepted) {
@@ -2718,7 +2901,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //     Demand-driven on WNS >= 0 chips so clean passing designs never lose positive cushion.
     const double wns_pre_ar2_ps = curWnsPs();
     uint32_t ar2_edits = 0;
-    if (cfg.enable_post_gr_area_recovery) {
+    if (cfg.enable_post_gr_area_recovery && !postGrBudgetExceeded("7.6_ar2")) {
       const float over_target_s = post_gr_over_target_s;
       const auto ar2_det = session.timing().globalMetricsDetailed();
       const auto& ar2_m = ar2_det.metrics;
@@ -2780,7 +2963,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     // If Stage 7.6 ar2 trimmed side-load capacitance / freed drive headroom on a still-failing
     // design, immediately spend that newly unlocked headroom with a fast guarded, hold-safe
     // Post-AR2 bidirectional KKT LR micro-pass!
-    if (session.timing().globalMetrics().setup_wns < -std::max(scale.d_fo4, 25e-12f) &&
+    if (!postGrBudgetExceeded("7.6_post_ar2_wns") &&
+        session.timing().globalMetrics().setup_wns < -std::max(scale.d_fo4, 25e-12f) &&
         (wns_after_ar2_raw_ps > wns_pre_ar2_ps + 3.0 || ar2_edits >= 16u)) {
       const double ovf_post_ar2 = liveGrOverflow();
       GrWaveGuardConfig post_ar2_guard = makeCongestionGuard(ovf_post_ar2);
@@ -2827,7 +3011,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     //       repair degraded Hold, run a surgical post-7.7 Hold recovery micro-pass.
     //   (c) If any DRV buffers were inserted, re-route & run a quick surgical post-DRV setup
     //       polish so any critical-path DRV buffer gets upsized cleanly instead of stalling WNS!
-    {
+    if (!postGrBudgetExceeded("7.7_final_drv")) {
       const auto pre_77_m_det = session.timing().globalMetricsDetailed();
       const auto& pre_77_m = pre_77_m_det.metrics;
       const float pre_77_raw_hold =
@@ -2941,14 +3125,16 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             }
           }
         }
-        if (up_monolithic_failed && up_edited_nets.size() > 1u) {
+        if (up_monolithic_failed && up_edited_nets.size() > 1u &&
+            !postGrBudgetExceeded("7.7a_bisect")) {
           uint32_t bis_resized = 0;
           abacus.init(session.design());
           const auto [bis_ok, bis_skip] = bisectTransactionalNetWave(
               up_edited_nets,
               [&](const std::vector<ieco::NetId>& subset) -> bool {
                 std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
-                GrRouteCheckpoint sub_routes(session);
+                std::vector<ieco::NetId> trial_touched(subset.begin(), subset.end());
+                GrRouteCheckpoint sub_routes(session, /*incremental=*/true, subset);
                 ieco::EcoTransaction sub_tx(session.design());
                 abacus.beginTx();
                 opt::RepairDesignOptions uo;
@@ -2967,6 +3153,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 uo.respect_dont_touch = cfg.respect_dont_touch;
                 uo.use_gr_routes = true;
                 uo.allowed_nets = &allow_set;
+                uo.gr_max_overflow_iters = 2;
+                uo.gr_touched_nets_out = &trial_touched;
                 const auto r_u = opt::runRepairDesign(session, parasitics, scale, &abacus, uo);
                 if (r_u.resized_drivers == 0) {
                   abacus.rollbackTx();
@@ -2981,7 +3169,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 const bool sub_legal = legalizer::checkPlacement(session.design()).legal();
                 if (sub_legal) {
                   session.design().reconnectSupplies();
-                  syncDirtyGr();
+                  syncDirtyGrIncremental(/*max_ovf_iters=*/2u, &trial_touched);
                   session.timing().updateIncremental();
                 }
                 const auto sub_det = session.timing().globalMetricsDetailed();
@@ -2992,12 +3180,15 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   bis_resized += r_u.resized_drivers;
                   return true;
                 }
-                sub_routes.rollback("rd_up_77a_bisect", sub_tx, abacus, parasitics);
+                sub_routes.rollbackIncremental("rd_up_77a_bisect", sub_tx, abacus, parasitics,
+                                               trial_touched);
                 if (ran_fallback_leg) abacus.init(session.design());
                 return false;
               },
-              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u);
+              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u,
+              remainingBisectWallS());
           if (bis_resized > 0) {
+            extractAllGrParasitics(session, parasitics);
             any_drv_edit = true;
             rd_up_77a_committed = true;
             std::clog << "[iECO-POSTGR] rd_up_77a_bisect: committed_nets=" << bis_ok
@@ -3137,16 +3328,18 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
             }
           }
         }
-        if (rd77b_monolithic_failed && rd77b_edited_nets.size() > 1u) {
+        if (rd77b_monolithic_failed && rd77b_edited_nets.size() > 1u &&
+            !postGrBudgetExceeded("7.7b_bisect")) {
           uint32_t bis_bufs = 0;
           abacus.init(session.design());
           const auto [bis_ok, bis_skip] = bisectTransactionalNetWave(
               rd77b_edited_nets,
               [&](const std::vector<ieco::NetId>& subset) -> bool {
                 std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
+                std::vector<ieco::NetId> trial_touched(subset.begin(), subset.end());
                 const auto sub_pre_m = session.timing().globalMetrics();
                 const uint32_t sub_pre_vios = sub_pre_m.slew_violations + sub_pre_m.cap_violations;
-                GrRouteCheckpoint sub_routes(session);
+                GrRouteCheckpoint sub_routes(session, /*incremental=*/true, subset);
                 ieco::EcoTransaction sub_tx(session.design());
                 abacus.beginTx();
                 opt::RepairDesignOptions ro;
@@ -3160,6 +3353,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 ro.respect_dont_touch = cfg.respect_dont_touch;
                 ro.use_gr_routes = true;
                 ro.allowed_nets = &allow_set;
+                ro.gr_max_overflow_iters = 2;
+                ro.gr_touched_nets_out = &trial_touched;
                 const auto r_b = opt::runRepairDesign(session, parasitics, scale, &abacus, ro);
                 if (r_b.inserted_buffers == 0 && r_b.resized_drivers == 0) {
                   abacus.rollbackTx();
@@ -3174,7 +3369,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 const bool sub_legal = legalizer::checkPlacement(session.design()).legal();
                 if (sub_legal) {
                   session.design().reconnectSupplies();
-                  syncDirtyGr();
+                  syncDirtyGrIncremental(/*max_ovf_iters=*/2u, &trial_touched);
                   session.timing().updateIncremental();
                 }
                 const auto sub_post_m = session.timing().globalMetrics();
@@ -3187,14 +3382,17 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   any_drv_edit = true;
                   return true;
                 }
-                sub_routes.rollback("rd_77b_bisect", sub_tx, abacus, parasitics);
+                sub_routes.rollbackIncremental("rd_77b_bisect", sub_tx, abacus, parasitics,
+                                               trial_touched);
                 if (ran_fallback_leg) abacus.init(session.design());
                 return false;
               },
-              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u);
+              /*max_trials=*/24u, /*max_initial_chunk=*/32u, /*min_chunk=*/1u,
+              remainingBisectWallS());
           res.post_gr_drv_buffers += bis_bufs;
           late_drv_bufs += bis_bufs;
           if (bis_ok > 0) {
+            extractAllGrParasitics(session, parasitics);
             std::clog << "[iECO-POSTGR] rd_77b_bisect: committed_nets=" << bis_ok
                       << " skipped_nets=" << bis_skip << " bufs=" << bis_bufs << "\n";
           }
@@ -3329,7 +3527,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
               risk_tx.rollback();
             }
           }
-          if (risk_monolithic_failed && risk_edited_nets.size() > 1u) {
+          if (risk_monolithic_failed && risk_edited_nets.size() > 1u &&
+              !postGrBudgetExceeded("7.7c_risk_bisect")) {
             uint32_t bis_bufs = 0;
             uint32_t bis_up = 0;
             const auto bisect_budget =
@@ -3340,7 +3539,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                 [&](const std::vector<ieco::NetId>& subset) -> bool {
                   if (bis_bufs >= 64u) return true;
                   std::unordered_set<ieco::NetId> allow_set(subset.begin(), subset.end());
-                  GrRouteCheckpoint sub_routes(session);
+                  std::vector<ieco::NetId> trial_touched(subset.begin(), subset.end());
+                  GrRouteCheckpoint sub_routes(session, /*incremental=*/true, subset);
                   ieco::EcoTransaction sub_tx(session.design());
                   abacus.beginTx();
                   opt::RepairDesignOptions ro;
@@ -3361,6 +3561,8 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   ro.respect_dont_touch = cfg.respect_dont_touch;
                   ro.use_gr_routes = true;
                   ro.allowed_nets = &allow_set;
+                  ro.gr_max_overflow_iters = 2;
+                  ro.gr_touched_nets_out = &trial_touched;
                   const auto r_sub = opt::runRepairDesign(session, parasitics, scale, &abacus, ro);
                   if (r_sub.inserted_buffers == 0 && r_sub.resized_drivers == 0) {
                     abacus.rollbackTx();
@@ -3375,7 +3577,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                   const bool legal = legalizer::checkPlacement(session.design()).legal();
                   if (legal) {
                     session.design().reconnectSupplies();
-                    syncDirtyGr();
+                    syncDirtyGrIncremental(/*max_ovf_iters=*/2u, &trial_touched);
                     session.timing().updateIncremental();
                   }
                   const auto post_det = session.timing().globalMetricsDetailed();
@@ -3389,14 +3591,17 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
                     any_drv_edit = true;
                     return true;
                   }
-                  sub_routes.rollback("rd_risk_77c_bisect", sub_tx, abacus, parasitics);
+                  sub_routes.rollbackIncremental("rd_risk_77c_bisect", sub_tx, abacus, parasitics,
+                                                 trial_touched);
                   if (ran_fallback_leg) abacus.init(session.design());
                   return false;
                 },
-                bisect_budget.max_trials, bisect_budget.max_initial_chunk, bisect_budget.min_chunk);
+                bisect_budget.max_trials, bisect_budget.max_initial_chunk, bisect_budget.min_chunk,
+                remainingBisectWallS());
             res.post_gr_drv_buffers += bis_bufs;
             late_drv_bufs += bis_bufs;
             if (bis_ok > 0) {
+              extractAllGrParasitics(session, parasitics);
               std::clog << "[iECO-POSTGR-RISK77C] bisect: committed_nets=" << bis_ok
                         << " skipped_nets=" << bis_skip << " bufs=" << bis_bufs
                         << " up=" << bis_up << '\n';
@@ -3576,7 +3781,7 @@ RouteOptUnifiedResult runRouteOptUnified(ieco::EcoSession& session,
     // 7.8 Pre-DR strictly LEF-pin-identical same-drive VT-only polish (0 displacement,
     //     0 routing perturbation): harvests any remaining setup/DRV/hold VT swaps after
     //     UsefulSkew + RepairHold + final DRV cleanup!
-    if (cfg.enable_post_dr_zero_disp_eco) {
+    if (cfg.enable_post_dr_zero_disp_eco && !postGrBudgetExceeded("7.8_predr_vt")) {
       const auto pre_78_det = session.timing().globalMetricsDetailed();
       const float pre_78_raw_hold = std::isfinite(pre_78_det.raw_hold_wns)
                                         ? pre_78_det.raw_hold_wns

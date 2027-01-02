@@ -208,7 +208,8 @@ PreCtsUtilizationReserve computePreCtsUtilizationReserve(
 
 uint32_t computePhase2FrontierConeScope(size_t selected_insts,
                                         double cur_util,
-                                        double phase2_max_util) {
+                                        double phase2_max_util,
+                                        size_t total_insts) {
   if (selected_insts == 0u) return 0u;
   const double safe_cur = std::isfinite(cur_util) ? cur_util : 0.0;
   const double safe_max = std::isfinite(phase2_max_util) ? phase2_max_util : safe_cur;
@@ -219,7 +220,14 @@ uint32_t computePhase2FrontierConeScope(size_t selected_insts,
   const double headroom_factor = 0.35 + 0.65 * std::clamp(headroom / 0.12, 0.0, 1.0);
   const double frontier_cones = std::ceil(static_cast<double>(selected_insts) / 64.0);
   const double scaled = std::round(frontier_cones * headroom_factor);
-  return static_cast<uint32_t>(std::clamp(scaled, 16.0, 128.0));
+  // Smoothly taper the upper cone cap on >100k-inst designs so Phase 2 stays bounded
+  // in wall-clock time without any step cliff or small/medium-design regression.
+  const double upper_cap =
+      (total_insts > 100000u)
+          ? std::clamp(std::round(128.0 * (100000.0 / static_cast<double>(total_insts))),
+                       24.0, 128.0)
+          : 128.0;
+  return static_cast<uint32_t>(std::clamp(scaled, 16.0, upper_cap));
 }
 
 PlaceOptUnifiedResult runPlaceOptUnified(ieco::EcoSession& session,
@@ -1025,6 +1033,16 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
   auto& design = session.design();
   auto& timing = session.timing();
   if (!design.isAttached() || !timing.isAttached()) return false;
+  const auto t_p2_total0 = std::chrono::steady_clock::now();
+  const auto elapsedSec = [](auto t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+  double early_gr_s = 0.0;
+  double hfn_s = 0.0;
+  double rd_s = 0.0;
+  double resyn_s = 0.0;
+  double cleanup_s = 0.0;
+  const size_t initial_insts = design.aliveInstCount();
 
   if (!cfg.dont_use_patterns.empty()) {
     applyDontUsePatterns(design, cfg.dont_use_patterns);
@@ -1038,11 +1056,13 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
   analysis::ParasiticEstimator parasitics(design, timing, nullptr, buildParasiticEstimatorOptions(cfg));
   // Run FastEGR placement RC BEFORE Phase-2 SpatialHFN so HFN & lens evaluation
   // see congestion-aware L/Z-shape RC with zero 3D ExactEgr overhead.
+  const auto t_egr0 = std::chrono::steady_clock::now();
   EarlyFastEgrScope early_gr(session, parasitics, cfg, /*route_clock_nets=*/false, "phase2_lens");
   if (!early_gr.active()) {
     parasitics.estimateAllPlacementRc(/*include_clocks=*/false);
     timing.updateIncremental();
   }
+  early_gr_s = elapsedSec(t_egr0);
   const auto scale = analysis::TechDesignScale::calibrate(design, timing);
 
   // Record original combinational instances & signal nets BEFORE opening temp HFN/RD lens tx.
@@ -1080,6 +1100,7 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
   double util_post_hfn = raw_util;
   double hfn_shock = 0.0;
   bool defer_hfn_to_s5b1 = false;
+  const auto t_hfn0 = std::chrono::steady_clock::now();
   {
     opt::SpatialHfnOptions hfn_opts;
     hfn_opts.compact_area_mode = dense;
@@ -1164,9 +1185,11 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
     parasitics.estimateAllPlacementRc(/*include_clocks=*/false);
     timing.updateIncremental();
   }
+  hfn_s = elapsedSec(t_hfn0);
 
   // Match the original logic selection, but include every newly split HFN
   // branch in the post-RD timing snapshot. Keep a list for selective rollback.
+  const auto t_rd0 = std::chrono::steady_clock::now();
   const auto pre_rd_nets = design.numNetSlots();
   std::vector<ieco::MasterId> originals;
   std::vector<std::pair<ieco::InstId, ieco::MasterId>> resized;
@@ -1221,7 +1244,9 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
 
   design.reconnectSupplies();
   early_gr.sync(/*max_ovf_iters=*/1);
+  rd_s = elapsedSec(t_rd0);
 
+  const auto t_resyn0 = std::chrono::steady_clock::now();
   if (shared_phase2) {
     if (!lens.valid) {
       std::clog << "[PHASE2-PREP] rd_resizes_replayed=" << resized.size()
@@ -1235,13 +1260,14 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
           std::clamp(phase2_cts_res.growth_ceiling, std::min(0.01, cfg.max_utilization),
                      cfg.max_utilization);
       const double cur_phase2_util = analysis::computePlaceableUtilization(design);
-      // Drive Phase-2 cone scope continuously from the active failing-cone frontier
-      // and live CTS-reserved pre-CTS utilization headroom (preserving explicit user
-      // overrides such as --phase2-max-cones 5 or shadow diagnostics).
+      // Drive Phase-2 cone scope continuously from the active failing-cone frontier,
+      // live CTS-reserved pre-CTS utilization headroom, and netlist scale (preserving
+      // explicit user overrides such as --phase2-max-cones 5 or shadow diagnostics).
       if (eff_phase2.engine == opt::Phase2Engine::kPhySyn && !eff_phase2.shadow &&
           (eff_phase2.max_cones == 0u || eff_phase2.max_cones == 10u)) {
         eff_phase2.max_cones = computePhase2FrontierConeScope(
-            lens.selected_insts.size(), cur_phase2_util, phase2_max_util);
+            lens.selected_insts.size(), cur_phase2_util, phase2_max_util,
+            design.aliveInstCount());
       }
       std::clog << "[PHASE2-PREP] rd_resizes_replayed=" << resized.size()
                 << " selected=" << lens.selected_insts.size()
@@ -1277,17 +1303,24 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
       throw std::runtime_error("physical-lens lowstack resyn failed: " + ls_res.error);
     }
   }
+  resyn_s = elapsedSec(t_resyn0);
 
   // Step 3: Under shared_phase2 + deferred_midplace_opt, honor the continuum whitespace-
   // absorption gate: dissolve 100% of temporary GP0 HFN buffers before cold GP1 when
   // whitespace can cleanly absorb S5B1-W1 HFN; keep GP0 HFN trees intact on tight-whitespace
   // / high-shock dies so GP1 co-places buffers smoothly with their sinks from ov=1.0->0.07.
+  const auto t_cleanup0 = std::chrono::steady_clock::now();
   if (shared_phase2 && cfg.deferred_midplace_opt && !defer_hfn_to_s5b1) {
     std::clog << "[PHASE2-CLEANUP] keeping " << first_hfn_buffers.size()
               << " GP0 HFN buffers for GP1 co-placement (util_post=" << (util_post_hfn * 100.0)
               << "%, shock=" << hfn_shock << ")\n";
     early_gr.sync(/*max_ovf_iters=*/1);
     tracePhase2Sta(session, "post_cleanup");
+    cleanup_s = elapsedSec(t_cleanup0);
+    std::clog << "[PHASE2-TIMING] total_s=" << elapsedSec(t_p2_total0)
+              << " early_gr_s=" << early_gr_s << " hfn_s=" << hfn_s
+              << " rd_s=" << rd_s << " resyn_s=" << resyn_s
+              << " cleanup_s=" << cleanup_s << " insts=" << initial_insts << "\n";
     return true;
   }
   opt::RemoveBuffersOptions rb_opts;
@@ -1306,6 +1339,11 @@ bool runPhysicalLensLowStackResyn(ieco::EcoSession& session, const UnifiedFlowCo
     early_gr.sync(/*max_ovf_iters=*/1);
     tracePhase2Sta(session, "post_cleanup");
   }
+  cleanup_s = elapsedSec(t_cleanup0);
+  std::clog << "[PHASE2-TIMING] total_s=" << elapsedSec(t_p2_total0)
+            << " early_gr_s=" << early_gr_s << " hfn_s=" << hfn_s
+            << " rd_s=" << rd_s << " resyn_s=" << resyn_s
+            << " cleanup_s=" << cleanup_s << " insts=" << initial_insts << "\n";
   return true;
 }
 

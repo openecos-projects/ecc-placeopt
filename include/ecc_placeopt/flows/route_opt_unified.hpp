@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -330,15 +331,24 @@ inline PostGrRisk77cBisectBudget computePostGrRisk77cBisectBudget(size_t alive_n
 /// given a failed monolithic wave that edited `edited_nets`, partition into initial chunks
 /// of size `min(max_initial_chunk, ceil(N / 4))` and recursively bisect failing chunks down
 /// to `min_chunk` so clean DRV fixes commit while only offending culprit net(s) are skipped.
+/// Optional `max_wall_s` caps total wall-clock time spent bisecting (disabled if `<= 0`).
 /// Returns `{committed_net_count, skipped_net_count}`.
 template <typename TryCommitSubsetFn>
 inline std::pair<uint32_t, uint32_t> bisectTransactionalNetWave(
     const std::vector<ieco::NetId>& edited_nets, TryCommitSubsetFn&& try_commit_subset,
-    uint32_t max_trials = 24u, size_t max_initial_chunk = 32u, size_t min_chunk = 1u) {
+    uint32_t max_trials = 24u, size_t max_initial_chunk = 32u, size_t min_chunk = 1u,
+    double max_wall_s = 120.0) {
   const size_t n = edited_nets.size();
   if (n <= 1u || max_trials == 0u) {
     return {0u, static_cast<uint32_t>(n)};
   }
+  const auto bisect_t0 = std::chrono::steady_clock::now();
+  auto wallExceeded = [&]() -> bool {
+    if (max_wall_s <= 0.0) return false;
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - bisect_t0).count();
+    return elapsed_s >= max_wall_s;
+  };
   const size_t eff_min_chunk = std::max<size_t>(1u, min_chunk);
   // Scale initial chunk size with population so large waves (e.g. N > 2,000) cover the full
   // population in <= ~8 initial chunks while retaining budget to recursively isolate culprits.
@@ -356,7 +366,7 @@ inline std::pair<uint32_t, uint32_t> bisectTransactionalNetWave(
   std::function<void(size_t, size_t)> bisect = [&](size_t lo, size_t hi) {
     if (lo >= hi) return;
     const size_t len = hi - lo;
-    if (trials >= max_trials) {
+    if (trials >= max_trials || (trials > 0u && wallExceeded())) {
       skipped += static_cast<uint32_t>(len);
       return;
     }

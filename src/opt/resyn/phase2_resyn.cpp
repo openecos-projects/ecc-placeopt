@@ -1180,7 +1180,10 @@ void selectAndCommit(ieco::EcoSession& session, const Window& w, size_t id, Guar
 
   // Symmetric baseline: evaluate the UNCHANGED original cone under the exact same local sizer
   // (always rolled back) so we only commit topologies that beat sized(O).
+  // On large netlists (>= 32k alive insts), keep shadow Osz + candidate ranking strictly on
+  // symmetric `kLocalProjection` so whole-chip `kFullIncremental` runs only on winning commit!
   guard.shadow = true;
+  guard.shadow_local_only = (session.design().aliveInstCount() >= 32000u);
   const auto orig_sized = phymap::evaluateOriginalConeWithLocalSizing(session, w.cone, guard);
   const auto orig_score = rank(orig_sized.sta_wns_after_ps, orig_sized.cone_po_wns_after_ps,
                                orig_sized.sta_tns_after_ps, orig_sized.mapped_area_um2);
@@ -1289,6 +1292,7 @@ void selectAndCommit(ieco::EcoSession& session, const Window& w, size_t id, Guar
   ++stats.eligible_windows;
   if (trial_only) return;
   guard.shadow = false;
+  guard.shadow_local_only = false;
   const auto result = phymap::evaluateMappedCandidate(session, w.cone, winner->mapped_cone, guard);
   if (result.accepted) ++stats.committed;
   std::clog << "[PHASE2-REPLAY] id=" << id << " candidate=" << winner->label
@@ -1314,8 +1318,11 @@ Phase2Summary runPhase2Resyn(ieco::EcoSession& session, analysis::ParasiticEstim
   guard.max_wns_regression_ps = 0;
   guard.require_improvement = true;
   Phase2Summary stats;
+  const auto t_phase2_start = std::chrono::steady_clock::now();
+  const auto ts_before = session.timing().trialEvalStats();
   session.timing().updateIncremental();
   session.timing().ensureRequiredsReady();
+  const auto wave0_pre_gm = session.timing().globalMetrics();
   stats.utilization_before = analysis::computePlaceableUtilization(session.design());
   CellCandidates candidates;
   candidates.build(session.design(), session.timing(), respect_dont_use);
@@ -1437,19 +1444,46 @@ Phase2Summary runPhase2Resyn(ieco::EcoSession& session, analysis::ParasiticEstim
       stats.waves = 1u;
 
       // Dynamic multi-wave cone re-extraction over the tight WNS-binding frontier:
-      // skip redundant Wave 1 if Wave 0 already reached zero-commit stationarity on the frontier.
+      // skip redundant Wave 1 if Wave 0 already reached zero-commit stationarity on the frontier,
+      // or if a large netlist (>= 200k insts) saw negligible Wave 0 global WNS/TNS progress.
+      const size_t alive_insts_p2 = session.design().aliveInstCount();
+      bool wave0_low_gain_large = false;
+      if (alive_insts_p2 >= 200000u && stats.committed > 0u) {
+        const auto w0_post_gm = session.timing().globalMetrics();
+        const double d_w0 = static_cast<double>(w0_post_gm.setup_wns - wave0_pre_gm.setup_wns);
+        const double d_t0 = static_cast<double>(w0_post_gm.setup_tns - wave0_pre_gm.setup_tns);
+        const double abs_w0 = std::isfinite(wave0_pre_gm.setup_wns)
+                                  ? std::abs(static_cast<double>(wave0_pre_gm.setup_wns))
+                                  : 0.0;
+        const double abs_t0 = std::isfinite(wave0_pre_gm.setup_tns)
+                                  ? std::abs(static_cast<double>(wave0_pre_gm.setup_tns))
+                                  : 0.0;
+        wave0_low_gain_large =
+            isDynamicPhySynWaveLowGain(d_w0, d_t0, abs_w0, abs_t0, wave0_d_fo4);
+      }
       const bool run_dynamic_waves =
           !options.shadow && (options.max_cones == 0u || options.max_cones >= 16u) &&
           max_utilization > 0.10 && stats.utilization_before < max_utilization &&
-          session.design().aliveInstCount() >= 64u &&
-          !(wave0_stationary && stats.committed == 0u);
+          alive_insts_p2 >= 64u &&
+          !(wave0_stationary && stats.committed == 0u) &&
+          !wave0_low_gain_large;
       if (run_dynamic_waves) {
         const double d_fo4 = std::max(5e-12, static_cast<double>(scale.d_fo4));
         const double placeable_um2 = analysis::computePlaceableAreaUm2(session.design());
+        const uint32_t max_dyn_waves =
+            (alive_insts_p2 >= 300000u) ? 1u
+                                        : ((alive_insts_p2 >= 100000u)
+                                               ? 2u
+                                               : std::numeric_limits<uint32_t>::max());
+        const uint32_t dyn_cone_cap =
+            (alive_insts_p2 >= 100000u)
+                ? std::max<uint32_t>(16u, options.max_cones > 0u ? options.max_cones : 32u)
+                : 0u;
         std::unordered_set<ieco::InstId> tried_reclaim;
         uint32_t low_gain_waves = 0u;
+        uint32_t dyn_wave_idx = 0u;
         size_t global_win_id = wave0_visited;
-        for (;;) {
+        for (; dyn_wave_idx < max_dyn_waves; ++dyn_wave_idx) {
           session.timing().updateIncremental();
           session.timing().ensureRequiredsReady();
           const auto pre_gm = session.timing().globalMetrics();
@@ -1479,7 +1513,7 @@ Phase2Summary runPhase2Resyn(ieco::EcoSession& session, analysis::ParasiticEstim
           // online in-wave stationarity (zero wall-clock caps, never explodes on flat-slack walls).
           const float mp_band_frac = 0.08f;
           auto dyn_wins = collectDynamicCriticalWindows(
-              session, candidates, &field, /*max_cones=*/0u, guard.max_internal_fanout,
+              session, candidates, &field, dyn_cone_cap, guard.max_internal_fanout,
               /*max_fanin_hops=*/5u, /*max_cone_insts=*/32u, /*max_pi_count=*/20u, worklist_cache,
               stats, d_fo4, mp_band_frac);
           if (dyn_wins.empty()) break;
@@ -1566,6 +1600,9 @@ Phase2Summary runPhase2Resyn(ieco::EcoSession& session, analysis::ParasiticEstim
       throw std::invalid_argument("missing Phase 2 engine");
   }
   stats.utilization_after = analysis::computePlaceableUtilization(session.design());
+  const double phase2_resyn_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_phase2_start).count();
+  const auto ts_after = session.timing().trialEvalStats();
   std::clog << "[PHASE2] engine=" << engine << " manifest=" << stats.manifest
             << " waves=" << stats.waves << " windows=" << stats.windows
             << " missing_boundary=" << stats.missing_boundary
@@ -1575,7 +1612,12 @@ Phase2Summary runPhase2Resyn(ieco::EcoSession& session, analysis::ParasiticEstim
             << " shadow=" << options.shadow << " refreshed=" << stats.refreshed
             << " eligible_windows=" << stats.eligible_windows
             << " util=" << stats.utilization_before << "->" << stats.utilization_after
-            << " max_util=" << max_utilization << "\n";
+            << " max_util=" << max_utilization
+            << " resyn_s=" << phase2_resyn_s
+            << " local_trials=" << (ts_after.local_trials - ts_before.local_trials)
+            << " full_trials=" << (ts_after.explicit_full_trials - ts_before.explicit_full_trials)
+            << " fb_full=" << (ts_after.fallback_full_trials - ts_before.fallback_full_trials)
+            << "\n";
   return stats;
 }
 

@@ -5084,6 +5084,30 @@ DIEAREA ( 0 0 ) ( 200000 60000 ) ;
   check(std::abs(after_rb_gm.metrics.setup_tns - base_gm.metrics.setup_tns) < 1e-15f,
         "40 ConeTrial shadow rollbacks drifted baseline TNS!");
 
+  // Also verify `shadow_local_only = true` keeps both Osz and mapped-candidate shadow ranking
+  // strictly on `kLocalProjection` (zero explicit full-chip STA trials) with 0.0000ps drift!
+  {
+    auto loc_opts = popts;
+    loc_opts.shadow = true;
+    loc_opts.shadow_local_only = true;
+    const auto ts0 = tv.trialEvalStats();
+    const auto osh_loc = ecc_placeopt::phymap::evaluateOriginalConeWithLocalSizing(sess, cone, loc_opts);
+    const auto cand_loc = ecc_placeopt::phymap::evaluateMappedCandidate(sess, cone, mc, loc_opts);
+    const auto ts1 = tv.trialEvalStats();
+    check(osh_loc.cec_passed && osh_loc.passed_guards && osh_loc.local_resizes >= 1u,
+          "shadow_local_only Osz must pass guards and resize locally");
+    check(cand_loc.cec_passed && cand_loc.passed_guards && !cand_loc.accepted &&
+              cand_loc.local_resizes >= 1u,
+          "shadow_local_only candidate must pass guards, resize locally, and roll back");
+    check(ts1.explicit_full_trials == ts0.explicit_full_trials,
+          "shadow_local_only must NOT escalate to explicit kFullIncremental!");
+    check(ts1.local_trials > ts0.local_trials,
+          "shadow_local_only must execute kLocalProjection trials");
+    const auto after_loc_gm = tv.globalMetricsDetailed();
+    check(std::abs(after_loc_gm.raw_setup_wns - base_gm.raw_setup_wns) < 1e-15f,
+          "shadow_local_only rollback drifted baseline WNS!");
+  }
+
   // Now commit via shadow=false (two-stage kLocalProjection -> authoritative kFullIncremental)!
   popts.shadow = false;
   const auto committed = ecc_placeopt::phymap::evaluateMappedCandidate(sess, cone, mc, popts);

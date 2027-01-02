@@ -1207,17 +1207,26 @@ PhyMapConeResynOutcome evaluateCone(ieco::EcoSession& session, const abc_bridge:
     return true;
   };
 
+  const bool local_only_shadow = opts.shadow && opts.shadow_local_only;
   if (opts.verify_opensta) {
     // Stage 1: Fast local-subgraph DMP-Ceff + O(|touched|) DRV screening via TimingView::TrialScope.
-    // Rejects ~88-97% of non-winning candidates in ~0.2ms; escalates EVERY passing candidate
-    // (both shadow ranking winners & commit path!) to authoritative kFullIncremental so Osz vs
-    // candidate global WNS/TNS/PO/PI-side comparisons are 100% symmetric and bit-exact!
+    // Rejects ~88-97% of non-winning candidates in ~0.2ms. When `shadow_local_only` is set on
+    // large chips, shadow ranking (both Osz and candidates) stays strictly on `kLocalProjection`
+    // and only the winning commit (`shadow == false`) escalates to authoritative `kFullIncremental`.
     after.detail = tx.evaluateLocal(nets);
     bt_after = measureBoundaryTiming(design, timing, cone, outside);
-    bool need_full = !after.validLocal() ||
-                     after.detail.measured_setup_endpoints != before.detail.measured_setup_endpoints ||
-                     after.detail.measured_hold_endpoints != before.detail.measured_hold_endpoints ||
-                     (before.wns() > -0.5f);
+    if (local_only_shadow &&
+        (!after.validLocal() ||
+         after.detail.measured_setup_endpoints != before.detail.measured_setup_endpoints ||
+         after.detail.measured_hold_endpoints != before.detail.measured_hold_endpoints)) {
+      out.reject_reason = "sta_endpoint_coverage";
+      return out;
+    }
+    bool need_full = !local_only_shadow &&
+                     (!after.validLocal() ||
+                      after.detail.measured_setup_endpoints != before.detail.measured_setup_endpoints ||
+                      after.detail.measured_hold_endpoints != before.detail.measured_hold_endpoints ||
+                      (before.wns() > -0.5f));
     if (!need_full) {
       std::string screen_reason;
       const bool screen_ok = checkTimingGuards(after, bt_after, /*local_screen=*/true,
@@ -1251,7 +1260,7 @@ PhyMapConeResynOutcome evaluateCone(ieco::EcoSession& session, const abc_bridge:
         }
         return out;
       }
-      need_full = true;
+      if (!local_only_shadow) need_full = true;
     }
     if (oversized || too_dense) {
       out.sta_wns_after_ps = after.wns();
@@ -1291,7 +1300,7 @@ PhyMapConeResynOutcome evaluateCone(ieco::EcoSession& session, const abc_bridge:
     out.reject_reason = oversized ? "area_ratio_exceeded" : "utilization_cap_exceeded";
     return out;
   }
-  if (opts.verify_opensta) {
+  if (opts.verify_opensta && !local_only_shadow) {
     std::string guard_reason;
     if (!checkTimingGuards(after, bt_after, /*local_screen=*/false, guard_reason)) {
       out.reject_reason = guard_reason;
@@ -1572,35 +1581,46 @@ PhyMapConeResynOutcome evaluateOriginalConeWithLocalSizing(ieco::EcoSession& ses
       (abacus && abacus->active() && placeable_um2_t > 0.0)
           ? (abacus->movableAreaUm2() / placeable_um2_t)
           : analysis::computePlaceableUtilization(design);
-  // Authoritative kFullIncremental for Osz (runs only 1x/cone when resizes > 0) so global
-  // Osz WNS/TNS never stays frozen behind kLocalProjection when cone PO is >2 hops from endpoint!
+  // Use symmetric kLocalProjection for Osz when `shadow_local_only` is enabled on large chips;
+  // otherwise keep authoritative kFullIncremental for bit-exact small/medium-chip Osz parity.
+  const bool local_only_shadow = opts.shadow && opts.shadow_local_only;
   StaSample after;
-  after.detail = tx.evaluateFullIncremental(nets);
+  after.detail = local_only_shadow ? tx.evaluateLocal(nets) : tx.evaluateFullIncremental(nets);
   const auto bt_after = measureBoundaryTiming(design, timing, cone, outside);
   const bool drv_ok = after.validLocal() &&
-                      after.detail.complete_requireds && after.detail.complete_drv &&
+                      (local_only_shadow ||
+                       (after.detail.complete_requireds && after.detail.complete_drv)) &&
                       after.detail.metrics.slew_violations <= before.detail.metrics.slew_violations &&
                       after.detail.metrics.cap_violations <= before.detail.metrics.cap_violations &&
                       after.detail.metrics.fanout_violations <= before.detail.metrics.fanout_violations;
+  const float hold_tol_s = local_only_shadow ? 3e-12f : 1e-12f;
+  const float hold_tns_tol_s = local_only_shadow ? 10e-12f : 1e-12f;
   const bool hold_ok =
       !opts.check_hold ||
       (std::isfinite(after.detail.metrics.hold_wns) &&
        std::isfinite(after.detail.metrics.hold_tns) &&
-       after.detail.metrics.hold_wns >= std::min(before.detail.metrics.hold_wns, opts.hold_margin_s) - 1e-12f &&
-       after.detail.metrics.hold_tns >= before.detail.metrics.hold_tns - 1e-12f);
+       after.detail.metrics.hold_wns >=
+           std::min(before.detail.metrics.hold_wns, opts.hold_margin_s) - hold_tol_s &&
+       after.detail.metrics.hold_tns >= before.detail.metrics.hold_tns - hold_tns_tol_s);
   const bool side_is_critical =
       bt_before.pi_side_wns_ps < 200.0f &&
       (!bt_before.has_po || bt_before.pi_side_wns_ps < bt_before.po_wns_ps + 150.0f);
+  const float side_tol_ps = local_only_shadow ? 3.0f : 0.0f;
   const bool side_ok =
       !(opts.max_pi_side_regression_ps > 0.0f && bt_before.has_pi_side && bt_after.has_pi_side &&
         side_is_critical &&
-        bt_after.pi_side_wns_ps < bt_before.pi_side_wns_ps - opts.max_pi_side_regression_ps);
+        bt_after.pi_side_wns_ps < bt_before.pi_side_wns_ps - opts.max_pi_side_regression_ps - side_tol_ps);
   const bool util_ok = trial_util <= opts.max_utilization &&
                        (!(opts.max_area_ratio > 0.0) ||
                         sized_area <= out.orig_area_um2 * opts.max_area_ratio);
+  const bool is_local_proj =
+      (after.detail.actual_accuracy == ieco::TrialAccuracy::kLocalProjection);
+  const float ref_before_wns = is_local_proj ? std::min(0.0f, before.wns()) : before.wns();
+  const float wns_tol_ps = local_only_shadow ? 3.0f : 0.0f;
+  const double tns_tol_ps = local_only_shadow ? 10.0 : 0.0;
   const bool improved_or_equal =
-      after.wns() >= before.wns() - opts.max_wns_regression_ps &&
-      after.tns() >= before.tns() - static_cast<double>(opts.max_tns_regression_ps) &&
+      after.wns() >= ref_before_wns - opts.max_wns_regression_ps - wns_tol_ps &&
+      after.tns() >= before.tns() - static_cast<double>(opts.max_tns_regression_ps) - tns_tol_ps &&
       (!bt_before.has_po || !bt_after.has_po ||
        bt_after.po_wns_ps >= bt_before.po_wns_ps - 0.5f);
   if (drv_ok && hold_ok && side_ok && util_ok && improved_or_equal) {

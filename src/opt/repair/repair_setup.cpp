@@ -540,19 +540,22 @@ BatchCommitCounts applyBatchedSingleGateWaveImpl(
   }
 
   // Case B: Global WNS / Hold cross-path conflict (or shared-net DRV contention) —
-  // budget-bounded binary split so a single conflicting gate isolates cleanly while
-  // systemic all-bad waves terminate in strictly bounded O(1) STA calls!
+  // balanced budget-bounded binary split so a single conflicting gate isolates cleanly while
+  // systemic all-bad waves terminate in strictly bounded O(1) STA calls and neither half
+  // can starve the other!
   if (split_src.size() <= 1 || split_budget == 0u) return counts;
-  --split_budget;
+  auto [left_budget, right_budget] = detail::splitBalancedBudget(split_budget);
   ++counts.bisections;
   const size_t mid = split_src.size() / 2;
   const auto left = applyBatchedSingleGateWaveImpl(
       eval, split_src.subspan(0, mid), zero_displacement_only, check_hold, hold_margin_s,
-      wns_tol_s, max_utilization, wave_floor_wns_s, wave_floor_hold_s, split_budget, 1u,
+      wns_tol_s, max_utilization, wave_floor_wns_s, wave_floor_hold_s, left_budget, 1u,
       committed_insts_out);
+  right_budget += left_budget;
   const auto right = applyBatchedSingleGateWaveImpl(
       eval, split_src.subspan(mid), zero_displacement_only, check_hold, hold_margin_s, wns_tol_s,
-      max_utilization, wave_floor_wns_s, wave_floor_hold_s, split_budget, 1u, committed_insts_out);
+      max_utilization, wave_floor_wns_s, wave_floor_hold_s, right_budget, 1u, committed_insts_out);
+  split_budget = right_budget;
   counts.upsized = left.upsized + right.upsized;
   counts.endpoint_ffs = left.endpoint_ffs + right.endpoint_ffs;
   counts.pin_swapped = left.pin_swapped + right.pin_swapped;
@@ -865,6 +868,15 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
     float best_pass_wns = -std::numeric_limits<float>::infinity();
     float best_pass_tns = -std::numeric_limits<float>::infinity();
     for (uint32_t pass = 0; pass < opts.max_passes && total_commits < opts.max_commits; ++pass) {
+      if (pass > 0u && opts.max_wall_s > 0.0) {
+        const double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - search_start).count();
+        if (elapsed_s >= opts.max_wall_s) {
+          std::clog << "[SETUP-PASS] wall-clock budget exceeded (" << elapsed_s << "s >= "
+                    << opts.max_wall_s << "s) before pass " << (pass + 1u) << "; stopping.\n";
+          break;
+        }
+      }
       const auto pass_before = timing.globalMetrics();
       if (pass == 0) {
         best_pass_wns = pass_before.setup_wns;
@@ -2753,7 +2765,15 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           if (!b_locked_insts.empty()) invalidateFailedAroundInsts(b_locked_insts);
         }
       };
-      if (need_phase_b) {
+      bool run_phase_b = need_phase_b;
+      if (run_phase_b && opts.max_wall_s > 0.0) {
+        const double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - search_start).count();
+        if (elapsed_s >= opts.max_wall_s) {
+          run_phase_b = false;
+        }
+      }
+      if (run_phase_b) {
         const bool need_pb_rebuild = !phase_a_committed.empty();
         if (independent_buffers) {
           const uint32_t before_buffer = total_commits;
@@ -2879,6 +2899,19 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       const double best_rho_tns =
           static_cast<double>(pass_after.setup_tns - best_pass_tns) / best_tns_denom;
       const float best_wns_gain = pass_after.setup_wns - best_pass_wns;
+      const auto pass_ts_end = eval.trialStats();
+      const uint64_t pass_fb_full =
+          pass_ts_end.fallback_full_trials - trial_stats_start.fallback_full_trials;
+      const uint64_t pass_total_trials =
+          pass_ts_end.total_trials - trial_stats_start.total_trials;
+      if (detail::shouldStopOnFallbackFullExplosion(
+              pass_fb_full, pass_total_trials, best_wns_gain, best_rho_tns, eff_fo4_pass)) {
+        std::clog << "[SETUP-PASS] early plateau stop: fb_full storm (fb_full=" << pass_fb_full
+                  << "/" << pass_total_trials << " wns_gain_ps=" << (best_wns_gain * 1e12f)
+                  << " rho_tns=" << best_rho_tns << ")\n";
+        progress.plateau = true;
+        break;
+      }
       const bool had_meaningful_qor_gain =
           (best_wns_gain >= qor_eps) || (best_rho_tns >= 0.004);
       if (pass_after.setup_wns > best_pass_wns) best_pass_wns = pass_after.setup_wns;

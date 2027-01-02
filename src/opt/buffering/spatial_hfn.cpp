@@ -2673,12 +2673,14 @@ SpatialHfnResult runSpatialHfnSynthesis(ieco::EcoSession& session,
     }
   };
 
-  // Partition HFN nets into Wave 0 (giant cliffs for chip_wns_s clearing) + chunked waves:
-  //  - High-density >=86% chips (`ultra_dense || util_before >= 0.86`): chunk size 160 (~7-10 waves
-  //    on dense high-utilization chips so slacks/compact classification stay crisp at O(1) STA cost!).
-  //  - Sparse/normal chips (`util_before < 0.86`, including large SoCs): chunk size 256 (only 2-4
-  //    waves total -> ~45-65s on 80k-cell SoCs and ~120-160s on 258k-cell SoCs!).
-  const size_t wave_chunk = (ultra_dense || res.util_before >= 0.86) ? 160u : 256u;
+  // Partition HFN nets into Wave 0 (giant cliffs for chip_wns_s clearing) + bounded chunked waves:
+  // Keep small/medium SoCs at 160 (dense) / 256 (normal), while scaling wave_chunk proportionally
+  // on 10k-20k+ HFN-net chips so total wave count stays bounded (~6 normal / ~10 dense) instead of
+  // exploding to 35-80 full-chip STA waves!
+  const size_t base_chunk = (ultra_dense || res.util_before >= 0.86) ? 160u : 256u;
+  const size_t target_waves = (ultra_dense || res.util_before >= 0.86) ? 10u : 6u;
+  const size_t wave_chunk =
+      std::max(base_chunk, (hfn_nets.size() + target_waves - 1u) / target_waves);
   auto executeChunked = [&](const std::vector<ieco::NetId>& nets, bool allow_neg_rel_compact,
                             size_t tail_after_group) {
     for (size_t start = 0; start < nets.size(); start += wave_chunk) {

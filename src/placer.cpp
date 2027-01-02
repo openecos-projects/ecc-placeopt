@@ -91,7 +91,10 @@ void read_rawdb(const PlaceOptConfig& cfg, python_interface::PlaceDB& rawdb,
   options.with_sta = with_sta;
   rawdb = ecc_placeopt_native::buildPlaceDB(options);
   timing.reset();
-  if (with_sta) timing = ecc_placeopt_native::buildPlaceDBTiming(rawdb, model_only);
+  if (with_sta) {
+    timing = ecc_placeopt_native::buildPlaceDBTiming(rawdb, model_only,
+                                                     cfg.timing.timing_hold_enabled);
+  }
 }
 
 void seed_all(uint64_t seed, bool deterministic) {

@@ -22,6 +22,15 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
                          const ConeOptOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
   ConeOptResult res;
+  auto remainingWallS = [&]() -> double {
+    if (opts.max_wall_s <= 0.0) return 0.0;
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return std::max(0.0, opts.max_wall_s - elapsed);
+  };
+  auto wallBudgetExceeded = [&]() -> bool {
+    return opts.max_wall_s > 0.0 && remainingWallS() <= 0.0;
+  };
   eval.timing().updateIncremental();
   const auto before = eval.timing().globalMetrics();
   res.wns_before_s = before.setup_wns;
@@ -314,9 +323,11 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
 
   // Phase 1: Wide-band multi-operator pass (strong DAP area discipline, all critical cones;
   // gate moves are restricted to Phase 3 WNS-focus to prevent wide-band routing churn).
-  if (opts.run_wide_band && eval.timing().globalMetrics().setup_wns < 0.0f) {
+  if (opts.run_wide_band && !wallBudgetExceeded() &&
+      eval.timing().globalMetrics().setup_wns < 0.0f) {
     RepairSetupOptions r;
     configureBase(r, /*allow_move_this_phase=*/false);
+    r.max_wall_s = remainingWallS();
     r.dap_area_weight_ps_per_um2 = opts.dap_area_weight_ps_per_um2 * 1.15;
     r.side_slack_floor_s = std::max(0.0f, 0.5f * over_target_s);
     r.wns_weight = 1.0;
@@ -340,9 +351,11 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
   }
 
   // Phase 2: TNS-band pass targeting remaining negative-slack endpoints.
-  if (opts.run_tns_band && eval.timing().globalMetrics().setup_tns < 0.0f) {
+  if (opts.run_tns_band && !wallBudgetExceeded() &&
+      eval.timing().globalMetrics().setup_tns < 0.0f) {
     RepairSetupOptions r;
     configureBase(r, /*allow_move_this_phase=*/false);
+    r.max_wall_s = remainingWallS();
     r.side_slack_floor_s = std::max(0.0f, 0.5f * over_target_s);
     r.wns_weight = 0.8;
     r.tns_weight = 1.2;
@@ -379,7 +392,8 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
   // inside ConeOpt right before WNS Focus so rebuilt trees get immediately co-sized in Phase 3!).
   // Decoupled from `allow_vg_rebuffer`: even when VG expansion is disabled on dense/congested
   // Post-GR dies, area-neutral dissolve + INV2 rebuilds stay active before Phase 3 co-sizing!
-  if (opts.allow_tree_rebuffer && eval.timing().globalMetrics().setup_wns < 0.0f) {
+  if (opts.allow_tree_rebuffer && !wallBudgetExceeded() &&
+      eval.timing().globalMetrics().setup_wns < 0.0f) {
     RepeaterTreeOptOptions rto_opts;
     rto_opts.check_hold = opts.check_hold;
     rto_opts.max_utilization = pass1_max_util;
@@ -425,7 +439,8 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
   // convex window resyn), inserted right before Phase 3 WNS Focus so newly restructured gates
   // are immediately co-sized in Phase 3! Runs ONLY pre-GR when explicitly enabled via CLI.
   if ((opts.enable_post_place_resyn_a1 || opts.enable_post_place_resyn_a2) && !opts.use_gr_routes &&
-      eval.abacus() && eval.abacus()->active() && eval.timing().globalMetrics().setup_wns < 0.0f) {
+      !wallBudgetExceeded() && eval.abacus() && eval.abacus()->active() &&
+      eval.timing().globalMetrics().setup_wns < 0.0f) {
     const double mod_a_area_budget_um2 =
         use_area_budget ? remainingAreaBudgetUm2(0.85) : (0.015 * res.area_before_um2);
     double mod_a_used_um2 = 0.0;
@@ -493,7 +508,8 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
   // Phase 2.8: Interleaved Post-Structural LR Co-Sizing!
   // Newly cloned, load-isolated, VG-buffered, or tree-rebuilt cones from Phases 1-2.75
   // immediately get coupled multi-stage KKT co-sizing across the full Liberty ladder!
-  if ((res.cloned_cells + res.rebuffered_nets + res.tree_rebuf_commits + res.restructures) > 0u) {
+  if (!wallBudgetExceeded() &&
+      (res.cloned_cells + res.rebuffered_nets + res.tree_rebuf_commits + res.restructures) > 0u) {
     runLrStage(/*is_post_struct_polish=*/true);
   }
 
@@ -501,7 +517,7 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
   // area-expanding search passes — limit over-target push strictly to zero-area VT/PinSwap
   // in Phase 4 so closed designs never waste 300s or bloat density/overflow!).
   bool ran_raw_positive_polish = false;
-  if (opts.run_wns_focus) {
+  if (opts.run_wns_focus && !wallBudgetExceeded()) {
     const auto worst_end = eval.timing().findPathEnds(ieco::CornerMode::kLate, 1);
     const float worst_slk =
         (!worst_end.empty() && std::isfinite(worst_end.front().slack_s))
@@ -510,6 +526,7 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
     if (worst_slk < 0.0f) {
       RepairSetupOptions r;
       configureBase(r, /*allow_move_this_phase=*/true);
+      r.max_wall_s = remainingWallS();
       r.max_utilization = wns_max_util;
       r.dap_area_weight_ps_per_um2 = opts.dap_area_weight_ps_per_um2 * 0.65;
       r.slack_margin_s = over_target_s;
@@ -554,7 +571,7 @@ ConeOptResult runConeOpt(analysis::LocalConeEvaluator& eval,
 
   // Phase 4: Post-legalize zero-displacement cushion polish (skip redundant sequential sweep
   // if RawSlackPositivePolish already promoted the positive-slack raw cones in O(1) wave!).
-  if (opts.run_post_legalize_polish && !ran_raw_positive_polish) {
+  if (opts.run_post_legalize_polish && !ran_raw_positive_polish && !wallBudgetExceeded()) {
     const auto worst_end = eval.timing().findPathEnds(ieco::CornerMode::kLate, 1);
     const float worst_slk =
         (!worst_end.empty() && std::isfinite(worst_end.front().slack_s))

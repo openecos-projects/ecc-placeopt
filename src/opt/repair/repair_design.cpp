@@ -1151,7 +1151,7 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
     for (const auto& vn_item : viol_nets) active_wave.push_back(&vn_item);
     std::vector<const PassViolNet*> deferred_wave;
     bool sta_dirty_in_wave = false;
-    constexpr int kMaxSubwavesPerPass = 3;
+    constexpr int kMaxSubwavesPerPass = 4;
 
     for (int subwave = 0; subwave < kMaxSubwavesPerPass && !active_wave.empty(); ++subwave) {
       deferred_wave.clear();
@@ -1252,13 +1252,19 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
               if (pass + 1u < opts.max_passes) {
                 continue;
               }
-              tv.updateIncremental();
-              sta_dirty_in_wave = false;
+              // Route A batch-boundary discipline: never trigger per-net full-chip
+              // tv.updateIncremental() inside the final subwave. Under dual-corner hold
+              // checking defer safely; otherwise reuse the clean wave-start frozen estimates.
+              if (opts.check_hold && tv.hasDualCorner()) {
+                continue;
+              }
+              upstream_invalidated = false;
+            } else {
+              active_drv_early_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kEarly);
+              active_drv_late_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kLate);
+              drv_out_term = std::string(dv.pinTermName(drv));
+              drv_in_arcs = collectClampedInputArcs(dv, tv, drv_inst, scale);
             }
-            active_drv_early_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kEarly);
-            active_drv_late_slack = tv.pinWorstSlack(drv, ieco::CornerMode::kLate);
-            drv_out_term = std::string(dv.pinTermName(drv));
-            drv_in_arcs = collectClampedInputArcs(dv, tv, drv_inst, scale);
           }
         }
         if (drv_alive && !dv.isInstFixed(drv_inst) &&
@@ -2243,6 +2249,10 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
         std::vector<ieco::NetId> refresh_nets(gr_dirty_nets.begin(), gr_dirty_nets.end());
         refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
         parasitics.refreshGlobalRouteNetsRc(refresh_nets);
+        if (opts.gr_touched_nets_out) {
+          opts.gr_touched_nets_out->insert(opts.gr_touched_nets_out->end(), refresh_nets.begin(),
+                                           refresh_nets.end());
+        }
         gr_dirty_nets.clear();
       }
     }
@@ -2256,10 +2266,14 @@ RepairDesignResult runRepairDesign(ieco::EcoSession& session,
     parasitics.setRoutingView(&session.routing());
     for (const auto net : session.routing().dirtyNets()) gr_dirty_nets.insert(net);
     std::vector<ieco::NetId> gr_touched;
-    session.routing().updateDirtyNets(/*max_overflow_iters=*/10, &gr_touched);
+    session.routing().updateDirtyNets(opts.gr_max_overflow_iters, &gr_touched);
     std::vector<ieco::NetId> refresh_nets(gr_dirty_nets.begin(), gr_dirty_nets.end());
     refresh_nets.insert(refresh_nets.end(), gr_touched.begin(), gr_touched.end());
     parasitics.refreshGlobalRouteNetsRc(refresh_nets);
+    if (opts.gr_touched_nets_out) {
+      opts.gr_touched_nets_out->insert(opts.gr_touched_nets_out->end(), refresh_nets.begin(),
+                                       refresh_nets.end());
+    }
   }
   tv.updateIncremental();
 

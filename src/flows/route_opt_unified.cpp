@@ -382,7 +382,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
                                  const opt::CellCandidates& candidates,
                                  float hold_margin_s, float d_fo4_s, uint32_t max_swaps,
                                  float setup_margin_s, uint32_t max_eval_trials,
-                                 uint32_t max_slow_trials) {
+                                 uint32_t max_full_trials) {
   auto& design = session.design();
   auto& timing = session.timing();
   const float eff_hold_target = std::max(0.0f, hold_margin_s);
@@ -418,15 +418,15 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
   const float post_setup_floor = std::max(setup_margin_s, 0.0f) + 2e-12f;
 
   const opt::detail::SetupTrialBudget trial_budget{
-      eval.trialEvaluations(), eval.slowTrialEvaluations(), max_eval_trials, max_slow_trials};
+      eval.trialEvaluations(), eval.fullTrialEvaluations(), max_eval_trials, max_full_trials};
   bool circuit_logged = false;
   uint32_t swapped = 0;
   auto budgetExhausted = [&] {
     if (!trial_budget.exhausted(eval)) return false;
-    if (!circuit_logged && trial_budget.slowBreakerTripped(eval)) {
+    if (!circuit_logged && trial_budget.fullBreakerTripped(eval)) {
       circuit_logged = true;
-      std::clog << "[HOLD-VT-CIRCUIT] slow_trials="
-                << (eval.slowTrialEvaluations() - trial_budget.slow_trial_start)
+      std::clog << "[HOLD-VT-CIRCUIT] full_trials="
+                << (eval.fullTrialEvaluations() - trial_budget.full_trial_start)
                 << " trials=" << (eval.trialEvaluations() - trial_budget.trial_start)
                 << " swaps=" << swapped << "\n";
     }
@@ -448,7 +448,7 @@ uint32_t runZeroDispVtHoldPolish(ieco::EcoSession& session,
         if (p == pe.endpoint_pin || !design.isPinAlive(p) || design.pinIsIoPort(p)) continue;
         const ieco::InstId inst = design.pinInst(p);
         if (inst == ieco::kInvalidId || !design.isInstAlive(inst) ||
-            design.isInstProtected(inst) ||
+            design.isInstProtected(inst) || design.isInstFixed(inst) ||
             opt::detail::isProtectedClockComb(design, timing, inst)) {
           continue;
         }

@@ -691,15 +691,15 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
   probe_opts.dry_run = true;
 
   auto startPassBudget = [&] {
-    op_opts.trial_budget = {eval.trialEvaluations(), eval.slowTrialEvaluations(),
-                            opts.max_eval_trials_per_pass, opts.max_slow_trials_per_pass};
+    op_opts.trial_budget = {eval.trialEvaluations(), eval.fullTrialEvaluations(),
+                            opts.max_eval_trials_per_pass, opts.max_full_trials_per_pass};
     probe_opts.trial_budget = op_opts.trial_budget;
   };
   auto passTrialBudgetExhausted = [&] { return op_opts.trial_budget.exhausted(eval); };
-  auto reportSlowBreaker = [&](uint32_t pass) {
-    if (!op_opts.trial_budget.slowBreakerTripped(eval)) return false;
+  auto reportFullBreaker = [&](uint32_t pass) {
+    if (!op_opts.trial_budget.fullBreakerTripped(eval)) return false;
     std::clog << "[SETUP-CIRCUIT] pass=" << pass + 1
-              << " slow_trials=" << eval.slowTrialEvaluations() - op_opts.trial_budget.slow_trial_start
+              << " full_trials=" << eval.fullTrialEvaluations() - op_opts.trial_budget.full_trial_start
               << " sta_trials=" << eval.trialEvaluations() - op_opts.trial_budget.trial_start << '\n';
     return true;
   };
@@ -2511,7 +2511,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
           }
         }
       }
-      if (reportSlowBreaker(pass) || progress.plateau || areaExhausted(total_area_cap_um2)) break;
+      if (reportFullBreaker(pass) || progress.plateau || areaExhausted(total_area_cap_um2)) break;
       // Stop immediately once setup is cleanly closed if no positive over-target was requested.
       if (opts.slack_margin_s <= 0.0f && pass_after.setup_wns >= 0.0f &&
           pass_after.setup_tns >= 0.0f) {
@@ -3055,7 +3055,7 @@ RepairSetupResult runRepairSetup(analysis::LocalConeEvaluator& eval,
       }
     }
 
-    if (reportSlowBreaker(pass) || pass_commits == 0 || areaExhausted(total_area_cap_um2)) break;
+    if (reportFullBreaker(pass) || pass_commits == 0 || areaExhausted(total_area_cap_um2)) break;
     timing.updateIncremental();
   }
 
@@ -3131,7 +3131,8 @@ std::vector<std::pair<ieco::InstId, ieco::MasterId>> criticalVtSwaps(
 ZeroDispPolishResult runZeroDispSameFootprintPolish(
     analysis::LocalConeEvaluator& eval, const CellCandidates& candidates,
     float hold_margin_s, uint32_t max_swaps, float slack_cutoff_s,
-    bool vt_only_pin_identical, bool enforce_local_hold_floor) {
+    bool vt_only_pin_identical, bool enforce_local_hold_floor,
+    uint32_t max_eval_trials) {
   const auto t0 = std::chrono::steady_clock::now();
   ZeroDispPolishResult res;
   auto& design = eval.design();
@@ -3148,13 +3149,16 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   constexpr uint32_t kMaxEpFfProbes = 64u;
   constexpr uint32_t kMaxEpFfConsecutiveMisses = 24u;
   constexpr uint32_t kMaxQueueConsecutiveMisses = 64u;
-  const uint64_t polish_slow_start = eval.slowTrialEvaluations();
+  const uint64_t polish_trial_start = eval.trialEvaluations();
+  const uint64_t polish_full_start = eval.fullTrialEvaluations();
+  const uint32_t eff_max_eval_trials =
+      max_eval_trials > 0u ? max_eval_trials : std::max<uint32_t>(1024u, max_swaps * 8u);
   detail::RejectedTrialCache polish_rejected_cache;
   detail::RejectedTrialCache ep_ff_polish_rejected_cache;
   SetupOpOptions probe_opts;
   probe_opts.rejected_trial_cache = &polish_rejected_cache;
-  probe_opts.trial_budget = {eval.trialEvaluations(), polish_slow_start, 0u, 12u};
-  auto slowBreakerTripped = [&] { return probe_opts.trial_budget.slowBreakerTripped(eval); };
+  probe_opts.trial_budget = {polish_trial_start, polish_full_start, eff_max_eval_trials, 16u};
+  auto budgetExhausted = [&] { return probe_opts.trial_budget.exhausted(eval); };
   probe_opts.zero_displacement_only = true;  // STRICTLY zero displacement!
   probe_opts.check_hold = (hold_margin_s > -0.5f);
   probe_opts.enforce_local_hold_floor = enforce_local_hold_floor;
@@ -3269,7 +3273,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     }
     const auto base = eval.measureCone(watched, local_nets);
     for (ieco::MasterId cand_m : vt_cands) {
-      if (slowBreakerTripped()) break;
+      if (budgetExhausted()) break;
       const auto* ci = candidates.info(cand_m);
       if (!ci || ci->vt_rank <= cur_info->vt_rank) continue;  // Faster VT only for setup/DRV
       analysis::LocalConeEvaluator::TrialScope trial(eval, seeds, local_nets);
@@ -3322,7 +3326,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   uint32_t ep_ff_consec_misses = 0;
   for (const auto& ep : ep_ff_queue) {
     if (res.ep_ff_probes >= kMaxEpFfProbes || ep_ff_consec_misses >= kMaxEpFfConsecutiveMisses ||
-        slowBreakerTripped() || res.swapped + res.pin_swapped + pending.size() >= max_swaps) break;
+        budgetExhausted() || res.swapped + res.pin_swapped + pending.size() >= max_swaps) break;
     const auto ep_ff = ep.ff;
     if (!design.isInstAlive(ep_ff) || design.isInstProtected(ep_ff) ||
         !tried_ep_ffs.insert(ep_ff).second) continue;
@@ -3356,7 +3360,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
   std::vector<ieco::InstId> deferred;
   uint32_t queue_consec_misses = 0;
   auto stopQueue = [&] {
-    return queue_consec_misses >= kMaxQueueConsecutiveMisses || slowBreakerTripped() ||
+    return queue_consec_misses >= kMaxQueueConsecutiveMisses || budgetExhausted() ||
            res.swapped + res.pin_swapped + pending.size() >= max_swaps;
   };
   for (int subwave = 0; subwave < 12 && !remaining.empty() && !stopQueue(); ++subwave) {
@@ -3382,7 +3386,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
         continue;
       }
       ++queue_consec_misses;
-      if (vt_only_pin_identical || design.isInstSequential(inst) || slowBreakerTripped()) continue;
+      if (vt_only_pin_identical || design.isInstSequential(inst) || budgetExhausted()) continue;
       if (!isInstNetDisjointFromWave(design, timing, inst, true, true, wave)) {
         deferred.push_back(inst);
         continue;
@@ -3404,8 +3408,9 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     remaining.swap(deferred);
   }
 
-  if (slowBreakerTripped()) {
-    std::clog << "[POLISH-CIRCUIT] slow_trials=" << eval.slowTrialEvaluations() - polish_slow_start
+  if (budgetExhausted()) {
+    std::clog << "[POLISH-CIRCUIT] trials=" << eval.trialEvaluations() - polish_trial_start
+              << " full_trials=" << eval.fullTrialEvaluations() - polish_full_start
               << " ep_ff_probes=" << res.ep_ff_probes << " queue_probes=" << res.queue_probes << '\n';
   }
   if (res.swapped > 0 || res.pin_swapped > 0) {

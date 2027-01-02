@@ -223,7 +223,7 @@ std::vector<at::Tensor> cell_aat_forward_cpu(
   for (int i = 0; i < 20; ++i) {
     requireTensor(tables[i], ra, i % 5 < 3 ? ra.scalar_type() : at::kLong);
     TORCH_CHECK(tables[i].dim() == (i % 5 < 3 ? 2 : 1), "cell AAT LUT shape mismatch");
-    TORCH_CHECK(tables[i].size(0) == tables[i - i % 5].size(0), "cell AAT LUT row mismatch");
+    TORCH_CHECK(tables[i].size(0) == tables[0].size(0), "cell AAT LUT row mismatch");
   }
   checkCpuArcIndices(arcs, ra.numel());
   checkCpuLutRowIndices(arcs.select(1, 3), tables[0].size(0));
@@ -256,7 +256,7 @@ at::Tensor cell_aat_values_cpu(
   for (int i = 0; i < 20; ++i) {
     requireTensor(tables[i], ra, i % 5 < 3 ? ra.scalar_type() : at::kLong);
     TORCH_CHECK(tables[i].dim() == (i % 5 < 3 ? 2 : 1), "cell AAT LUT shape mismatch");
-    TORCH_CHECK(tables[i].size(0) == tables[i - i % 5].size(0), "cell AAT LUT row mismatch");
+    TORCH_CHECK(tables[i].size(0) == tables[0].size(0), "cell AAT LUT row mismatch");
   }
   checkCpuArcIndices(arcs, ra.numel());
   checkCpuLutRowIndices(arcs.select(1, 3), tables[0].size(0));
@@ -301,7 +301,7 @@ std::vector<at::Tensor> cell_aat_action_values_cpu(
   for (int i = 0; i < 20; ++i) {
     requireTensor(tables[i], ra, i % 5 < 3 ? ra.scalar_type() : at::kLong);
     TORCH_CHECK(tables[i].dim() == (i % 5 < 3 ? 2 : 1), "cell AAT LUT shape mismatch");
-    TORCH_CHECK(tables[i].size(0) == tables[i - i % 5].size(0), "cell AAT LUT row mismatch");
+    TORCH_CHECK(tables[i].size(0) == tables[0].size(0), "cell AAT LUT row mismatch");
   }
   checkCpuArcIndices(arcs, ra.numel());
   const int64_t row_count = tables[0].size(0);
@@ -374,7 +374,7 @@ std::vector<at::Tensor> cell_aat_action_backward_cpu(
   for (int i = 0; i < 20; ++i) {
     requireTensor(tables[i], ra, i % 5 < 3 ? ra.scalar_type() : at::kLong);
     TORCH_CHECK(tables[i].dim() == (i % 5 < 3 ? 2 : 1), "cell AAT LUT shape mismatch");
-    TORCH_CHECK(tables[i].size(0) == tables[i - i % 5].size(0), "cell AAT LUT row mismatch");
+    TORCH_CHECK(tables[i].size(0) == tables[0].size(0), "cell AAT LUT row mismatch");
   }
   checkCpuArcIndices(arcs, ra.numel());
   const int64_t row_count = tables[0].size(0);

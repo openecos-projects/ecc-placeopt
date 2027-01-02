@@ -108,7 +108,7 @@ struct RepairSetupOptions {
   bool unlock_aggressive_ops = false;
   // Per-pass limits on actual timing evaluations. Zero disables the respective limit.
   uint32_t max_eval_trials_per_pass = 1024u;
-  uint32_t max_slow_trials_per_pass = 16u;
+  uint32_t max_full_trials_per_pass = 16u;
 };
 
 namespace detail {
@@ -420,7 +420,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     analysis::LocalConeEvaluator& eval, const CellCandidates& candidates,
     float hold_margin_s = 0.0f, uint32_t max_swaps = 200,
     float slack_cutoff_s = 0.0f, bool vt_only_pin_identical = false,
-    bool enforce_local_hold_floor = false);
+    bool enforce_local_hold_floor = false, uint32_t max_eval_trials = 0u);
 
 struct ForwardSlewOptions {
   bool zero_displacement_only = false;

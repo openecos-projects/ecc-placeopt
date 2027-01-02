@@ -1184,48 +1184,60 @@ void testDaboulHeldEdgeWeightsAndRound2Options() {
     // Zero-area hold chunk bisection: 1 bad swap inside a 32-swap chunk must skip ONLY
     // the offending culprit and commit the other 31 swaps (and handle 2 culprits + cumulative cap).
     {
+      using ecc_placeopt::opt::detail::HoldBisectAttemptResult;
+      using ecc_placeopt::opt::detail::HoldBisectReplayBudget;
+      using ecc_placeopt::opt::detail::bisectReplayHoldRange;
+
       std::vector<size_t> committed_indices;
-      uint32_t eval_calls = 0;
-      const auto [committed_1, culprits_1] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
-          32u,
-          [&](size_t lo, size_t hi) {
-            ++eval_calls;
-            if (lo <= 17u && 17u < hi) return false;
-            for (size_t i = lo; i < hi; ++i) committed_indices.push_back(i);
-            return true;
-          },
-          28u);
-      check(committed_1 == 31u && culprits_1 == 1u && committed_indices.size() == 31u &&
-                eval_calls <= 12u,
+      HoldBisectReplayBudget budget_1;
+      budget_1.max_failed_attempts = 28u;
+      budget_1.max_failed_gr_attempts = 28u;
+      auto try_1 = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+        if (lo <= 17u && 17u < hi) return HoldBisectAttemptResult::kFailedSta;
+        for (size_t i = lo; i < hi; ++i) committed_indices.push_back(i);
+        committed_out = static_cast<uint32_t>(hi - lo);
+        return HoldBisectAttemptResult::kCommitted;
+      };
+      const uint32_t committed_1 =
+          bisectReplayHoldRange(0u, 32u, /*skip_full_range=*/true, budget_1, try_1);
+      check(committed_1 == 31u && committed_indices.size() == 31u && budget_1.attempts <= 12u,
             "Bisecting a 32-swap chunk with 1 culprit (#17) must commit 31 swaps and skip only #17");
       for (size_t idx : committed_indices) {
         check(idx != 17u, "Culprit swap #17 must not be committed");
       }
 
       std::vector<size_t> committed_2_indices;
-      const auto [committed_2, culprits_2] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
-          32u,
-          [&](size_t lo, size_t hi) {
-            if ((lo <= 5u && 5u < hi) || (lo <= 17u && 17u < hi)) return false;
-            for (size_t i = lo; i < hi; ++i) committed_2_indices.push_back(i);
-            return true;
-          },
-          28u);
-      check(committed_2 == 30u && culprits_2 == 2u && committed_2_indices.size() == 30u,
+      HoldBisectReplayBudget budget_2;
+      budget_2.max_failed_attempts = 28u;
+      budget_2.max_failed_gr_attempts = 28u;
+      auto try_2 = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+        if ((lo <= 5u && 5u < hi) || (lo <= 17u && 17u < hi)) {
+          return HoldBisectAttemptResult::kFailedSta;
+        }
+        for (size_t i = lo; i < hi; ++i) committed_2_indices.push_back(i);
+        committed_out = static_cast<uint32_t>(hi - lo);
+        return HoldBisectAttemptResult::kCommitted;
+      };
+      const uint32_t committed_2 =
+          bisectReplayHoldRange(0u, 32u, /*skip_full_range=*/true, budget_2, try_2);
+      check(committed_2 == 30u && committed_2_indices.size() == 30u,
             "Bisecting a 32-swap chunk with 2 culprits (#5, #17) must commit 30 swaps");
 
       // Cumulative threshold: any <=20 total swaps pass, 21st trips the global guard.
       size_t cum_applied = 0;
-      const auto [committed_cum, culprits_cum] = ecc_placeopt::opt::detail::bisectValidChunkEdits(
-          32u,
-          [&](size_t lo, size_t hi) {
-            const size_t n = hi - lo;
-            if (cum_applied + n > 20u) return false;
-            cum_applied += n;
-            return true;
-          },
-          28u);
-      check(committed_cum == 20u && cum_applied == 20u && culprits_cum >= 1u,
+      HoldBisectReplayBudget budget_cum;
+      budget_cum.max_failed_attempts = 28u;
+      budget_cum.max_failed_gr_attempts = 28u;
+      auto try_cum = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+        const size_t n = hi - lo;
+        if (cum_applied + n > 20u) return HoldBisectAttemptResult::kFailedSta;
+        cum_applied += n;
+        committed_out = static_cast<uint32_t>(n);
+        return HoldBisectAttemptResult::kCommitted;
+      };
+      const uint32_t committed_cum =
+          bisectReplayHoldRange(0u, 32u, /*skip_full_range=*/true, budget_cum, try_cum);
+      check(committed_cum == 20u && cum_applied == 20u && budget_cum.failed_attempts >= 1u,
             "Cumulative-threshold bisection must preserve the maximal valid prefix (20/32 swaps)");
     }
 
@@ -6146,14 +6158,31 @@ void testHoldChunkReplay() {
       {90e-12f, 90e-12f, 350e-12f, 350e-12f}};
   std::vector<SwapTier> tiers;
   auto replay = [&](SwapTier original) {
-    return replayHoldEdits(edits, original, 80e-12f, 45e-12f, mandatory, mandatory,
-        [&](const auto&) { return live; },
-        [&](const auto& edit, const auto&, SwapTier tier, const auto& floor) {
-          tiers.push_back(tier);
-          if (!floor.preserved(edit.setup, edit.r2r)) return false;
-          live = edit;
-          return true;
-        });
+    HoldBisectReplayBudget budget;
+    budget.max_failed_attempts = 16u;
+    budget.max_failed_gr_attempts = 16u;
+    auto try_range = [&](size_t lo, size_t hi, uint32_t& committed_out) {
+      if (hi - lo > 1u) return HoldBisectAttemptResult::kFailedSta;
+      const auto& edit = edits[lo];
+      if (!std::isfinite(live.endpoint_hold) || live.endpoint_hold >= 80e-12f) {
+        committed_out = 0u;
+        return HoldBisectAttemptResult::kCommitted;
+      }
+      const auto tier = holdSwapTier(live.endpoint_hold, live.global_hold, 45e-12f);
+      if (original == SwapTier::kOptional && tier != SwapTier::kOptional) {
+        committed_out = 0u;
+        return HoldBisectAttemptResult::kCommitted;
+      }
+      tiers.push_back(tier);
+      const auto floor = tier == SwapTier::kOptional
+                             ? mandatory.withLiveBaseline(live.setup, live.r2r)
+                             : mandatory;
+      if (!floor.preserved(edit.setup, edit.r2r)) return HoldBisectAttemptResult::kFailedSta;
+      live = edit;
+      committed_out = 1u;
+      return HoldBisectAttemptResult::kCommitted;
+    };
+    return bisectReplayHoldRange(0u, edits.size(), /*skip_full_range=*/true, budget, try_range);
   };
   check(replay(SwapTier::kMandatory) == 2 && live.endpoint_hold == 80e-12f &&
             tiers == std::vector<SwapTier>{SwapTier::kMandatory, SwapTier::kOptional,
@@ -6166,13 +6195,17 @@ void testHoldChunkReplay() {
 
   auto replayEndpointGain = [&](float global_before, float global_after) {
     const HoldReplayBaseline before{10e-12f, global_before, 350e-12f, 350e-12f};
-    const std::vector<HoldReplayBaseline> trial{{30e-12f, global_after, before.setup, before.r2r}};
-    return replayHoldEdits(trial, SwapTier::kMandatory, 80e-12f, 45e-12f, mandatory, mandatory,
-        [&](const auto&) { return before; },
-        [](const auto& edit, const auto& baseline, SwapTier, const auto& floor) {
-          return floor.preserved(edit.setup, edit.r2r) &&
-                 holdReplayEditAccepted(baseline, edit.endpoint_hold, edit.global_hold);
-        });
+    const HoldReplayBaseline edit{30e-12f, global_after, before.setup, before.r2r};
+    HoldBisectReplayBudget budget;
+    auto try_range = [&](size_t, size_t, uint32_t& committed_out) {
+      if (mandatory.preserved(edit.setup, edit.r2r) &&
+          holdReplayEditAccepted(before, edit.endpoint_hold, edit.global_hold)) {
+        committed_out = 1u;
+        return HoldBisectAttemptResult::kCommitted;
+      }
+      return HoldBisectAttemptResult::kFailedSta;
+    };
+    return bisectReplayHoldRange(0u, 1u, /*skip_full_range=*/false, budget, try_range);
   };
   check(replayEndpointGain(10e-12f, -5e-12f) == 0,
         "A 10 to 30 ps endpoint gain must not introduce a hold violation elsewhere");

@@ -773,8 +773,11 @@ UsefulSkewResult runDualCornerUsefulSkew(ieco::EcoSession& session,
 
       // Filter candidates via full downstream BFS: never accelerate a trunk that also feeds a
       // critical capture FF or a launch FF without outgoing hold headroom.
+      std::vector<ieco::InstId> sorted_launch_drv_cands(
+          launch_drv_cands.begin(), launch_drv_cands.end());
+      std::sort(sorted_launch_drv_cands.begin(), sorted_launch_drv_cands.end());
       std::vector<std::pair<ieco::InstId, ieco::MasterId>> upsize_plan;
-      for (ieco::InstId di : launch_drv_cands) {
+      for (ieco::InstId di : sorted_launch_drv_cands) {
         const ieco::MasterId cur_m_id = design.instMaster(di);
         const float cur_r = timing.masterDriveResistance(cur_m_id, ieco::CornerMode::kLate);
         const double cur_a = static_cast<double>(design.masterSize(cur_m_id).area());

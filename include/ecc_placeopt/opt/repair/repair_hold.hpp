@@ -502,24 +502,6 @@ inline bool holdReplayEditAccepted(const HoldReplayBaseline& live,
   return endpoint_gain || global_gain;
 }
 
-/// Each attempt must finish its commit or rollback before reading the next baseline.
-template <typename Edit, typename Measure, typename TryEdit>
-uint32_t replayHoldEdits(const std::vector<Edit>& edits, SwapTier original_tier,
-                         float target, float safety_floor, HoldCushionSetupFloor mandatory,
-                         HoldCushionSetupFloor optional, Measure measure, TryEdit try_edit) {
-  uint32_t committed = 0;
-  for (const auto& edit : edits) {
-    const auto live = measure(edit);
-    if (!std::isfinite(live.endpoint_hold) || live.endpoint_hold >= target) continue;
-    const auto tier = holdSwapTier(live.endpoint_hold, live.global_hold, safety_floor);
-    if (original_tier == SwapTier::kOptional && tier != SwapTier::kOptional) continue;
-    const auto floor = tier == SwapTier::kOptional
-                           ? optional.withLiveBaseline(live.setup, live.r2r) : mandatory;
-    if (try_edit(edit, live, tier, floor)) ++committed;
-  }
-  return committed;
-}
-
 struct HoldBisectReplayBudget {
   uint32_t max_failed_attempts = 8u;
   uint32_t max_failed_gr_attempts = 4u;
@@ -671,41 +653,6 @@ inline float computeClockSkewHoldBoostS(float launch_clk_early_s, float cap_clk_
   const float boost = kRcCornerSpreadFactor * pos_skew_early + 0.35f * extra_late_skew;
   if (!(boost > 0.0f) || !std::isfinite(boost)) return 0.0f;
   return std::min(boost, std::max(0.0f, max_boost_s));
-}
-
-/// Binary-search chunk bisection for zero-area hold closure: given `count` edits [0, count)
-/// whose combined batch failed a global timing/DRV guard, recursively split failing sub-ranges
-/// down to individual culprits, committing every valid sub-range via `try_commit_range(lo, hi)`
-/// and skipping ONLY offending culprit(s) (bounded by `max_evals` guard checks per chunk).
-/// Returns {committed_edits, skipped_culprits}.
-template <typename TryCommitRangeFn>
-inline std::pair<uint32_t, uint32_t> bisectValidChunkEdits(size_t count,
-                                                           TryCommitRangeFn&& try_commit_range,
-                                                           uint32_t max_evals = 28u) {
-  uint32_t committed = 0u;
-  uint32_t culprits = 0u;
-  uint32_t evals = 0u;
-  std::function<void(size_t, size_t, bool)> bisect =
-      [&](size_t lo, size_t hi, bool already_failed) {
-        if (lo >= hi || evals >= max_evals) return;
-        const size_t len = hi - lo;
-        if (!already_failed) {
-          ++evals;
-          if (try_commit_range(lo, hi)) {
-            committed += static_cast<uint32_t>(len);
-            return;
-          }
-        }
-        if (len == 1u) {
-          ++culprits;
-          return;
-        }
-        const size_t mid = lo + len / 2u;
-        bisect(lo, mid, /*already_failed=*/false);
-        bisect(mid, hi, /*already_failed=*/false);
-      };
-  bisect(0u, count, /*already_failed=*/true);
-  return {committed, culprits};
 }
 
 }  // namespace detail

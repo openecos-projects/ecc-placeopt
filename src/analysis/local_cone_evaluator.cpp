@@ -542,11 +542,7 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateTrial(
   const ieco::TimingMetrics* tm_ptr = nullptr;
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
-    const auto start = std::chrono::steady_clock::now();
     tm = timing_scope_->evaluateTrial();
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - start).count();
-    if (elapsed_ms >= eval_.slow_trial_threshold_ms_) ++eval_.slow_trial_evaluations_;
     tm_ptr = &tm;
   }
   return eval_.measureCone(watched_pins, local_nets, tm_ptr);
@@ -601,11 +597,8 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateFullIncremental(
   const ieco::TrialTimingResult* det_ptr = nullptr;
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
-    const auto start = std::chrono::steady_clock::now();
+    ++eval_.full_trial_evaluations_;
     detailed = timing_scope_->evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - start).count();
-    if (elapsed_ms >= eval_.slow_trial_threshold_ms_) ++eval_.slow_trial_evaluations_;
     det_ptr = &detailed;
   }
   return eval_.measureCone(watched_pins, local_nets,
@@ -630,11 +623,7 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::evaluateSteinerBaseline(
   const ieco::TimingMetrics* tm_ptr = nullptr;
   if (timing_scope_) {
     ++eval_.trial_evaluations_;
-    const auto start = std::chrono::steady_clock::now();
     tm = timing_scope_->evaluateTrial();
-    const double elapsed_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - start).count();
-    if (elapsed_ms >= eval_.slow_trial_threshold_ms_) ++eval_.slow_trial_evaluations_;
     tm_ptr = &tm;
   }
   return eval_.measureCone(watched_pins, local_nets, tm_ptr);
@@ -732,8 +721,9 @@ void LocalConeEvaluator::TrialScope::commit() {
     }
   }
 
-  // Release timing trial sandbox first (restores pre-trial frozen state before full incremental
-  // propagation marks all committed nets dirty).
+  // Mark the timing trial scope committed before destroying it so backends
+  // flush committed edits/parasitics instead of rolling back before eco_tx_.commit().
+  if (timing_scope_) timing_scope_->commit();
   timing_scope_.reset();
   if (abacus_tx_active_) {
     eval_.abacus()->commitTx();

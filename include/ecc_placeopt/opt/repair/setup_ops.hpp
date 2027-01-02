@@ -117,17 +117,17 @@ inline bool isAnalyticallyDominatedUpsize(uint32_t base_local_drv, float base_de
 // Copies of SetupOpOptions share the same counter baselines, even inside compound probes.
 struct SetupTrialBudget {
   uint64_t trial_start = 0;
-  uint64_t slow_trial_start = 0;
+  uint64_t full_trial_start = 0;
   uint32_t max_trials = 0;
-  uint32_t max_slow_trials = 0;
+  uint32_t max_full_trials = 0;
 
-  bool slowBreakerTripped(const analysis::LocalConeEvaluator& eval) const {
-    return max_slow_trials && eval.slowTrialEvaluations() - slow_trial_start >= max_slow_trials;
+  bool fullBreakerTripped(const analysis::LocalConeEvaluator& eval) const {
+    return max_full_trials && eval.fullTrialEvaluations() - full_trial_start >= max_full_trials;
   }
 
   bool exhausted(const analysis::LocalConeEvaluator& eval) const {
     return (max_trials && eval.trialEvaluations() - trial_start >= max_trials) ||
-           slowBreakerTripped(eval);
+           fullBreakerTripped(eval);
   }
 };
 

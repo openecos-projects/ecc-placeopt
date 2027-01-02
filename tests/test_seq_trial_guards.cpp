@@ -251,6 +251,20 @@ void checkOperators(analysis::LocalConeEvaluator& eval, const opt::CellCandidate
   const auto before = eval.trialEvaluations();
   check(before > start, "Ordinary data FF never reached upsize trials");
 
+  // S1-10: Fixed instances must be skipped cleanly by tryUpsizeInst (zero trials).
+  check(design.moveInst(data, design.instLocation(data), design.instOrient(data),
+                        ieco::PlacementStatus::kFixed),
+        "Failed to mark data FF fixed for S1-10 test");
+  check(design.isInstFixed(data), "Data FF must report isInstFixed");
+  const auto fixed_before = eval.trialEvaluations();
+  const auto fixed_out = opt::tryUpsizeInst(data, eval, cells, nullptr, opts);
+  check(fixed_out.chosen_master == ieco::kInvalidId && eval.trialEvaluations() == fixed_before &&
+            design.instMaster(data) == mid,
+        "S1-10: tryUpsizeInst must skip FIXED instances without running trials");
+  check(design.moveInst(data, design.instLocation(data), design.instOrient(data),
+                        ieco::PlacementStatus::kPlaced),
+        "Failed to restore data FF placed status");
+
   opt::detail::RejectedTrialCache cache;
   opts.rejected_trial_cache = &cache;
   const auto first = opt::tryEndpointFFMove(data, d, eval, cells, nullptr, opts);
@@ -272,7 +286,6 @@ void checkBudgets(analysis::LocalConeEvaluator& eval, const opt::CellCandidates&
     else if (path.slack_s < 100e-12f) ++positive;
   }
   check(negative > 70 && positive > 0, "Expected mixed setup slack on the data endpoints");
-  eval.setSlowTrialThresholdMs(std::numeric_limits<double>::infinity());
   const auto polish = opt::runZeroDispSameFootprintPolish(eval, cells, -1.0f, 100, 100e-12f);
   check(!polish.swapped && !polish.pin_swapped && polish.ep_ff_probes == 24 &&
             polish.queue_probes == 64, "Polish miss limits were not respected");
@@ -294,7 +307,7 @@ void checkBudgets(analysis::LocalConeEvaluator& eval, const opt::CellCandidates&
   opts.zero_displacement_only = true;
   opts.max_passes = 1;
   opts.max_eval_trials_per_pass = 2;
-  opts.max_slow_trials_per_pass = 0;
+  opts.max_full_trials_per_pass = 0;
   for (bool bonn : {true, false}) {
     opts.enable_bonn_roi = bonn;
     const auto start = eval.trialEvaluations();
@@ -302,43 +315,37 @@ void checkBudgets(analysis::LocalConeEvaluator& eval, const opt::CellCandidates&
     check(eval.trialEvaluations() - start == 2, "Pass limit must stop inside a five-candidate FF");
   }
 
-  eval.setSlowTrialThresholdMs(0.0);
-  opts.enable_bonn_roi = true;
-  opts.max_passes = 4;
-  opts.max_eval_trials_per_pass = 0;
-  opts.max_slow_trials_per_pass = 3;
-  opt::SetupProgress progress;
-  opts.progress = &progress;
-  const auto slow = eval.slowTrialEvaluations();
-  opt::runRepairSetup(eval, scale, cells, nullptr, opts);
-  check(eval.slowTrialEvaluations() - slow == 3 && progress.passes == 1,
-        "Slow setup trials must stop the outer pass loop");
-
-  // The lower-ID positive endpoints have no legal replacements. Reaching 12
-  // trials in three probes requires the negative endpoints to go first.
+  // Deterministic trial-count budget stops polish after 12 trials (3 negative endpoints first).
   const auto start = eval.trialEvaluations();
-  const auto stopped = opt::runZeroDispSameFootprintPolish(eval, cells, -1.0f, 100, 100e-12f);
+  const auto stopped = opt::runZeroDispSameFootprintPolish(
+      eval, cells, -1.0f, 100, 100e-12f, /*vt_only_pin_identical=*/false,
+      /*enforce_local_hold_floor=*/false, /*max_eval_trials=*/12u);
   check(eval.trialEvaluations() - start == 12 && stopped.ep_ff_probes == 3 &&
-            stopped.queue_probes == 0, "Polish priority or slow breaker failed");
+            stopped.queue_probes == 0, "Polish priority or deterministic trial budget failed");
 
-  // Full-incremental and Steiner-baseline evaluations must also increment slowTrialEvaluations.
+  // Full-incremental evaluations must increment fullTrialEvaluations deterministically,
+  // while local/Steiner evaluations only increment trialEvaluations.
   const auto data = eval.design().findInst("ff12");
   check(data != ieco::kInvalidId && eval.design().isInstAlive(data),
-        "Expected live ff12 instance for slow-trial counter test");
-  const auto slow_before_full = eval.slowTrialEvaluations();
+        "Expected live ff12 instance for full-trial counter test");
+  const auto full_before = eval.fullTrialEvaluations();
+  const auto trials_before_full = eval.trialEvaluations();
   {
     analysis::LocalConeEvaluator::TrialScope scope(eval, {&data, 1});
     (void)scope.evaluateFullIncremental({}, {});
   }
-  check(eval.slowTrialEvaluations() == slow_before_full + 1,
-        "evaluateFullIncremental did not update slowTrialEvaluations");
-  const auto slow_before_steiner = eval.slowTrialEvaluations();
+  check(eval.fullTrialEvaluations() == full_before + 1 &&
+            eval.trialEvaluations() == trials_before_full + 1,
+        "evaluateFullIncremental did not update deterministic trial counters");
+  const auto full_before_steiner = eval.fullTrialEvaluations();
+  const auto trials_before_steiner = eval.trialEvaluations();
   {
     analysis::LocalConeEvaluator::TrialScope scope(eval, {&data, 1});
     (void)scope.evaluateSteinerBaseline({}, {});
   }
-  check(eval.slowTrialEvaluations() == slow_before_steiner + 1,
-        "evaluateSteinerBaseline did not update slowTrialEvaluations");
+  check(eval.fullTrialEvaluations() == full_before_steiner &&
+            eval.trialEvaluations() == trials_before_steiner + 1,
+        "evaluateSteinerBaseline must count as a trial without bumping fullTrialEvaluations");
 }
 
 void checkVtHoldPolishGuards(const fs::path& root) {
@@ -388,7 +395,7 @@ END )LEF" << cell_name << "\n";
   };
   writeDffVariant("vt_lvt", "DFFX1_LVT", "lvt.lib", 25, 100.0);
   writeDffVariant("vt_rvt", "DFFX1_RVT", "rvt.lib", 70, 10.0);
-  writeDffVariant("vt_hvt", "DFFX1_HVT", "hvt.lib", 110, 1.0);
+  writeDffVariant("vt_hvt", "DFFX1_HVT", "hvt.lib", 90, 1.0);
   lef << "END LIBRARY\n";
   writeText(sub / "cells.lef", lef.str());
 
@@ -468,42 +475,70 @@ set_input_delay -clock clk 200 [get_ports div_in]
   check(opt::detail::isProtectedClockComb(design, session.timing(), div_ff),
         "Clock-driving divider FF must be protected");
 
-  // 1. Deterministic max_eval_trials cap stops inside the available paths.
-  eval.setSlowTrialThresholdMs(std::numeric_limits<double>::infinity());
+  // 1. S1-10: Mark launch0 FIXED and verify runZeroDispVtHoldPolish skips it cleanly
+  //    while respecting deterministic max_eval_trials cap.
+  const auto launch0 = design.findInst("launch0");
+  check(design.moveInst(launch0, design.instLocation(launch0), design.instOrient(launch0),
+                        ieco::PlacementStatus::kFixed),
+        "Failed to mark launch0 fixed for S1-10 test");
   const uint64_t eval_before = eval.trialEvaluations();
   const uint32_t capped_swaps = flows::runZeroDispVtHoldPolish(
       session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
-      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/2u, /*max_slow_trials=*/0u);
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/2u, /*max_full_trials=*/0u);
   check(eval.trialEvaluations() - eval_before == 2u && capped_swaps >= 1u && capped_swaps <= 2u &&
-            design.instMaster(div_ff) == lvt,
-        "runZeroDispVtHoldPolish max_eval_trials cap or divider guard failed");
+            design.instMaster(div_ff) == lvt && design.instMaster(launch0) == lvt,
+        "runZeroDispVtHoldPolish max_eval_trials cap or fixed/divider guard failed");
 
-  // 2. Slow-trial circuit breaker stops early even with generous max_eval_trials.
-  eval.setSlowTrialThresholdMs(0.0);
-  const uint64_t slow_before = eval.slowTrialEvaluations();
-  const uint32_t slow_swaps = flows::runZeroDispVtHoldPolish(
-      session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
-      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/2u);
-  check(eval.slowTrialEvaluations() - slow_before == 2u && slow_swaps >= 1u && slow_swaps <= 2u &&
-            design.instMaster(div_ff) == lvt,
-        "runZeroDispVtHoldPolish max_slow_trials circuit breaker failed");
-
-  // 3. With ample budget, remaining normal data launch FFs swap to slower VT while divider stays LVT.
-  eval.setSlowTrialThresholdMs(std::numeric_limits<double>::infinity());
+  // 2. With ample budget, remaining placed data launch FFs swap to slower VT while
+  //    FIXED launch0 and divider FF stay LVT.
   const uint32_t rest_swaps = flows::runZeroDispVtHoldPolish(
       session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
-      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/16u);
-  check(capped_swaps + slow_swaps + rest_swaps >= static_cast<uint32_t>(kDataPaths),
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_full_trials=*/16u);
+  check(capped_swaps + rest_swaps >= static_cast<uint32_t>(kDataPaths - 1),
         "Normal data launch FFs should still be swapped when budget allows");
-  check(design.instMaster(div_ff) == lvt,
-        "Clock-driving divider FF was illegally swapped by runZeroDispVtHoldPolish");
-  for (int i = 0; i < kDataPaths; ++i) {
+  check(design.instMaster(div_ff) == lvt && design.instMaster(launch0) == lvt,
+        "Divider or FIXED launch0 FF was illegally swapped by runZeroDispVtHoldPolish");
+  for (int i = 1; i < kDataPaths; ++i) {
     const auto li = design.findInst("launch" + std::to_string(i));
     check(design.instMaster(li) != lvt,
           "Data launch FF launch" + std::to_string(i) + " was not slowed down");
   }
+  check(design.moveInst(launch0, design.instLocation(launch0), design.instOrient(launch0),
+                        ieco::PlacementStatus::kPlaced),
+        "Failed to restore launch0 placed status");
 
-  // 4. Positive-hold cushion endpoints (now at RVT/HVT) still respect the slow-trial breaker
+  // 3. S1-13: Pure RC-only edit committed through LocalConeEvaluator::TrialScope::commit()
+  //    must mark timing_scope_ committed before destroying it (must NOT roll back RC!).
+  {
+    const auto dnet0 = design.findNet("dnet0");
+    const auto l0_q = design.findInstPin(launch0, "Q");
+    const auto c0_d = design.findInstPin(design.findInst("cap0"), "D");
+    const float base_elm =
+        session.timing().elmoreDelay(c0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+    const float base_arr =
+        session.timing().pinArrival(c0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+    ieco::NetRcTree heavy_rc;
+    heavy_rc.net = dnet0;
+    heavy_rc.node_pins = {l0_q, c0_d};
+    heavy_rc.node_cap_f = {10e-15, 25e-15};
+    heavy_rc.segments = {{0, 1, 2000.0, 20e-15}};
+    {
+      analysis::LocalConeEvaluator::TrialScope scope(eval, {&launch0, 1}, {&dnet0, 1});
+      session.timing().setNetRcTree(heavy_rc);
+      (void)scope.evaluateTrial({&c0_d, 1}, {&dnet0, 1});
+      scope.commit();
+    }
+    const float after_elm =
+        session.timing().elmoreDelay(c0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+    const float after_arr =
+        session.timing().pinArrival(c0_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+    check(after_elm > base_elm + 20e-12f && after_arr > base_arr + 20e-12f,
+          "S1-13: LocalConeEvaluator::TrialScope::commit() lost committed RC edit!");
+    session.timing().clearNetParasitics(dnet0);
+    session.timing().updateIncremental();
+  }
+
+  // 4. Positive-hold cushion endpoints (now at RVT) respect deterministic max_full_trials
   //    through the full-incremental confirmation path when hold_margin exceeds current cushion.
   const auto rvt = design.findMaster("DFFX1_RVT");
   for (int i = 0; i < kDataPaths; ++i) {
@@ -512,15 +547,15 @@ set_input_delay -clock clk 200 [get_ports div_in]
     session.timing().markDirtyInst(li);
   }
   session.timing().updateIncremental();
-  eval.setSlowTrialThresholdMs(0.0);
-  const uint64_t cushion_slow_before = eval.slowTrialEvaluations();
+  const uint64_t cushion_full_before = eval.fullTrialEvaluations();
   const uint32_t cushion_swaps = flows::runZeroDispVtHoldPolish(
       session, eval, cells, /*hold_margin_s=*/45e-12f, scale.d_fo4, /*max_swaps=*/64u,
-      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_slow_trials=*/3u);
-  const uint64_t cushion_slow_used = eval.slowTrialEvaluations() - cushion_slow_before;
-  check(cushion_slow_used == 3u && design.instMaster(div_ff) == lvt,
-        "Cushion-only full-incremental VT hold polish did not respect slow-trial breaker (used=" +
-            std::to_string(cushion_slow_used) + ", swaps=" + std::to_string(cushion_swaps) +
+      /*setup_margin_s=*/0.0f, /*max_eval_trials=*/1024u, /*max_full_trials=*/2u);
+  const uint64_t cushion_full_used = eval.fullTrialEvaluations() - cushion_full_before;
+  check(cushion_full_used == 2u && cushion_swaps >= 1u && cushion_swaps <= 2u &&
+            design.instMaster(div_ff) == lvt,
+        "Cushion-only full-incremental VT hold polish did not respect deterministic max_full_trials (used=" +
+            std::to_string(cushion_full_used) + ", swaps=" + std::to_string(cushion_swaps) +
             ", rvt_cands=" + std::to_string(cells.sameDriveVtCandidates(rvt).size()) + ")");
 
   // 5. runZeroAreaHoldClosure: deterministic full_eval cap + clock-driving divider protection.

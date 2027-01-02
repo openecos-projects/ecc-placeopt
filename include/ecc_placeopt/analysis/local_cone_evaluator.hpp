@@ -123,8 +123,7 @@ class LocalConeEvaluator {
 
   // Actual calls into a reversible STA evaluation, including reference trials.
   uint64_t trialEvaluations() const { return trial_evaluations_; }
-  uint64_t slowTrialEvaluations() const { return slow_trial_evaluations_; }
-  void setSlowTrialThresholdMs(double ms) { slow_trial_threshold_ms_ = ms; }
+  uint64_t fullTrialEvaluations() const { return full_trial_evaluations_; }
 
   ieco::EcoSession& session() { return session_; }
   ieco::DesignView& design() { return session_.design(); }
@@ -137,8 +136,7 @@ class LocalConeEvaluator {
 
  private:
   uint64_t trial_evaluations_ = 0;
-  uint64_t slow_trial_evaluations_ = 0;
-  double slow_trial_threshold_ms_ = 100.0;
+  uint64_t full_trial_evaluations_ = 0;
   ieco::EcoSession& session_;
   ParasiticEstimator& parasitics_;
   legalizer::IncrementalAbacus* abacus_ = nullptr;

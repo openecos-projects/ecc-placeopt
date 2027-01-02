@@ -13,7 +13,7 @@ inputs:
   ecc_tools_ref:
     description: Git ref of openecos-projects/ecc-tools to build EccToolsPlaceopt from
     required: false
-    default: 3337fff52e9104cffe8d3495f912a18627c57e9a
+    default: cdc266a598df288c14ac50cd99337f290a2eba3b
   torch_version:
     description: Official PyTorch C++ LibTorch version (C++11 ABI)
     required: false

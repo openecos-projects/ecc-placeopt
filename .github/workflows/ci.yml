@@ -6,7 +6,7 @@ on:
       ecc_tools_ref:
         description: Git ref of openecos-projects/ecc-tools
         required: false
-        default: 3337fff52e9104cffe8d3495f912a18627c57e9a
+        default: cdc266a598df288c14ac50cd99337f290a2eba3b
       run_cuda:
         description: Force CUDA compile check
         required: false
@@ -147,7 +147,7 @@ jobs:
         id: cpu
         uses: ./.github/actions/package-cpu-release
         with:
-          ecc_tools_ref: ${{ inputs.ecc_tools_ref || '3337fff52e9104cffe8d3495f912a18627c57e9a' }}
+          ecc_tools_ref: ${{ inputs.ecc_tools_ref || 'cdc266a598df288c14ac50cd99337f290a2eba3b' }}
           run_tests: "true"
           build_tarball: "true"
           dist_dir: dist
@@ -495,7 +495,7 @@ jobs:
       - name: Resolve ecc-tools commit
         id: ecctools-ref
         env:
-          ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref || '3337fff52e9104cffe8d3495f912a18627c57e9a' }}
+          ECC_TOOLS_REF: ${{ inputs.ecc_tools_ref || 'cdc266a598df288c14ac50cd99337f290a2eba3b' }}
         run: |
           set -euo pipefail
           if [[ ! "$ECC_TOOLS_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then

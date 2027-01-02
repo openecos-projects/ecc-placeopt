@@ -325,6 +325,101 @@ void check_extrapolation(torch::ScalarType dtype, bool coefficients) {
   }
 }
 
+void check_lut_dim_validation() {
+  auto axes = torch::tensor({{0.0f, 1.0f}}, torch::kFloat32).repeat({2, 1});
+  auto values = torch::tensor({{1.0f, 2.0f, 3.0f, 4.0f}}, torch::kFloat32).repeat({2, 1});
+  auto t = torch::tensor({0.25f, 0.75f}, torch::kFloat32);
+  auto c = torch::tensor({0.5f, 0.5f}, torch::kFloat32);
+  auto idx = torch::tensor({0, 1}, torch::kLong);
+
+  auto make_info = [&](const torch::Tensor& ta, const torch::Tensor& ca,
+                       const torch::Tensor& vals, const torch::Tensor& nt,
+                       const torch::Tensor& nc) {
+    ecc_placeopt::ops::LutsInfo info;
+    info.flat_luts_trans_table = ta;
+    info.flat_luts_cap_table = ca;
+    info.flat_luts_values = vals;
+    info.trans_dims_actual = nt;
+    info.cap_dims_actual = nc;
+    return info;
+  };
+
+  auto expect_throw = [](const auto& fn, const char* label) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const c10::Error&) {
+      threw = true;
+    }
+    TORCH_CHECK(threw, label);
+  };
+
+  auto good = torch::tensor({2, 2}, torch::kLong);
+
+  // S1-01: Non-contiguous nt/nc must be rejected cleanly by checkCpuLutTableDims.
+  auto strided = torch::tensor({2, 2, 2, 2}, torch::kLong).slice(0, 0, 4, 2);
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, strided, good));
+  }, "non-contiguous nt must fail TORCH_CHECK");
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, good, strided));
+  }, "non-contiguous nc must fail TORCH_CHECK");
+
+  // S1-01: Too-short nt/nc (< rows) must be rejected cleanly.
+  auto short_dims = torch::tensor({2}, torch::kLong);
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, short_dims, good));
+  }, "short nt (< rows) must fail TORCH_CHECK");
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, good, short_dims));
+  }, "short nc (< rows) must fail TORCH_CHECK");
+
+  // S1-01: Axis tables with fewer rows than values must be rejected cleanly.
+  auto short_axes = torch::tensor({{0.0f, 1.0f}}, torch::kFloat32);
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(short_axes, axes, values, good, good));
+  }, "short trans_axes row count must fail TORCH_CHECK");
+  expect_throw([&] {
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, short_axes, values, good, good));
+  }, "short cap_axes row count must fail TORCH_CHECK");
+
+  // S1-01: Weak owner check must prevent ABA reuse after freeing a validated tensor,
+  // and inference-mode in-place mutation must never bypass validation via a stale cache entry.
+  for (int iter = 0; iter < 16; ++iter) {
+    auto tmp_nt = torch::tensor({2, 2}, torch::kLong);
+    auto tmp_nc = torch::tensor({2, 2}, torch::kLong);
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, tmp_nt, tmp_nc));
+  }
+  {
+    auto bad_nt = torch::tensor({9, 2}, torch::kLong);
+    auto ok_nc = torch::tensor({2, 2}, torch::kLong);
+    expect_throw([&] {
+      (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, bad_nt, ok_nc));
+    }, "reallocated out-of-range nt must never hit stale ValidatedLutKey cache");
+  }
+  {
+    c10::InferenceMode inference;
+    auto inf_nt = torch::tensor({2, 2}, torch::kLong);
+    auto inf_nc = torch::tensor({2, 2}, torch::kLong);
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, inf_nt, inf_nc));
+    inf_nt.index_put_({0}, 9);
+    expect_throw([&] {
+      (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, inf_nt, inf_nc));
+    }, "in-place mutated inference nt must not bypass LUT validation");
+  }
+  {
+    int64_t raw_nt[2] = {2, 2};
+    int64_t raw_nc[2] = {2, 2};
+    auto blob_nt = torch::from_blob(raw_nt, {2}, torch::kLong);
+    auto blob_nc = torch::from_blob(raw_nc, {2}, torch::kLong);
+    (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, blob_nt, blob_nc));
+    raw_nt[0] = 9;
+    expect_throw([&] {
+      (void)ecc_placeopt::ops::lut_entry_indexed(t, c, idx, make_info(axes, axes, values, blob_nt, blob_nc));
+    }, "unversioned from_blob mutation must not hit cached LUT validation");
+  }
+}
+
 }  // namespace
 
 int run() {
@@ -337,6 +432,7 @@ int run() {
       for (const std::string mode : {"off", "on"}) check_mixed(dtype, mode);
       for (bool coeff : {false, true}) check_extrapolation(dtype, coeff);
     }
+    check_lut_dim_validation();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

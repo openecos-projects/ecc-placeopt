@@ -172,7 +172,9 @@ RepairBufferingStageResult run_repair_buffering_stage(
 
 #if ECC_PLACEOPT_HAS_CUDA
   // Iron Law #3: release PyTorch GP CUDA allocator cache before discrete CUDA/CPU opt.
-  c10::cuda::CUDACachingAllocator::emptyCache();
+  if (torch::cuda::is_available()) {
+    c10::cuda::CUDACachingAllocator::emptyCache();
+  }
 #endif
 
   if (!sync_from_idb) {

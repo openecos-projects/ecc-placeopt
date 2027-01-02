@@ -543,7 +543,7 @@ SetupOpOutcome tryUpsizeInst(ieco::InstId inst, analysis::LocalConeEvaluator& ev
                              const SetupOpOptions& opts) {
   SetupOpOutcome out;
   auto& design = eval.design();
-  if (!design.isInstAlive(inst) || design.isInstProtected(inst) ||
+  if (!design.isInstAlive(inst) || design.isInstProtected(inst) || design.isInstFixed(inst) ||
       detail::isProtectedClockComb(design, eval.timing(), inst)) {
     return out;
   }
